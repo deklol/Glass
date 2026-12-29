@@ -220,7 +220,7 @@ impl Desktop {
             .then(|| Box::new(crate::panels::history::History::open(&self.cfg)));
         self.settings_search = Default::default();
         self.chatgpt
-            .sync(&self.cfg, panel == "chatgpt", false, self.codex_running);
+            .sync(&self.cfg, panel, false, self.codex_running);
         if panel == "clips" {
             self.home.command("home:find")
         }

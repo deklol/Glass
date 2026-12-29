@@ -80,6 +80,16 @@ pub struct Gmail {
 }
 
 impl Gmail {
+    /// A stored sign-in alone needs no work. Even an expired session can
+    /// retain a history cursor and a scheduled retry until the pill pauses.
+    pub fn active(&self) -> bool {
+        !self.client.is_empty()
+            || self.busy()
+            || self.session.is_some()
+            || self.next.is_some()
+            || self.unseen
+    }
+
     pub fn busy(&self) -> bool {
         self.job.is_some()
     }
@@ -164,11 +174,7 @@ impl Gmail {
     pub fn resume(&mut self, client_id: &str, alerts: bool) {
         // Resume only an uninitialised or paused client. A permanent error
         // stays idle until a manual retry, regardless of frame rate.
-        if !self.client.is_empty()
-            || self.busy()
-            || self.next.is_some()
-            || !valid_client_id(client_id)
-        {
+        if self.active() || !valid_client_id(client_id) {
             return;
         }
         self.alerts = alerts;
@@ -191,26 +197,35 @@ impl Gmail {
         Ok(())
     }
 
+    /// Only signal a pill or account change. Open panels track busy state
+    /// separately so routine background checks do not redraw the desktop.
     pub fn poll(&mut self) -> bool {
         if let Some(job) = self.job.take_if(|job| job.thread.is_finished()) {
             let result = job.thread.join().unwrap_or(Err("Gmail worker stopped."));
             match result {
-                Ok(update) => self.accept(update),
+                Ok(update) => {
+                    let changed = self.accept(update);
+                    return changed || job.interactive;
+                }
                 Err(error) if job.interactive => self.message = error,
                 Err(error) => self.failure(error),
             }
             return true;
         }
         if !self.busy() && self.next.is_some_and(|time| time <= Instant::now()) {
+            let show_loading = self.unread().is_none();
             if let Err(error) = self.refresh() {
                 self.failure(error);
+                return true;
             }
-            return true;
+            return show_loading;
         }
         false
     }
 
-    fn accept(&mut self, update: Update) {
+    fn accept(&mut self, update: Update) -> bool {
+        let previous = self.unread();
+        let link_changed = self.remembered != update.session.remembered;
         self.alerts = update.session.alerts();
         if self.alerts && !update.reset && update.arrivals > 0 {
             self.arrivals = self.arrivals.saturating_add(update.arrivals);
@@ -240,6 +255,7 @@ impl Gmail {
             }
             Err(error) => self.failure(error),
         }
+        link_changed || self.arrivals > 0 || previous.is_none() || previous != self.unread()
     }
 
     fn failure(&mut self, error: &'static str) {
@@ -349,6 +365,50 @@ mod tests {
         assert!(gmail.next.is_none() && !gmail.busy());
         gmail.failure(GMAIL_REVOKED);
         assert!(!gmail.remembered() && !gmail.connected());
+    }
+
+    #[test]
+    fn background_checks_redraw_only_on_a_pill_or_account_change() {
+        let mut gmail = Gmail::default();
+        let update = |count, arrivals| Update {
+            session: Session::synthetic(true),
+            count,
+            arrivals,
+            reset: false,
+        };
+        assert!(gmail.accept(update(Ok(7), 0)));
+        assert!(!gmail.accept(update(Ok(7), 0)));
+        assert!(gmail.accept(update(Ok(7), 1)));
+        assert_eq!(gmail.take_arrivals(), 1);
+        assert!(!gmail.accept(update(Ok(7), 0)));
+        assert!(gmail.accept(update(Ok(6), 0)));
+        assert!(gmail.accept(update(Err(NETWORK), 0)));
+        assert!(gmail.accept(update(Ok(6), 0)));
+        let mut temporary = update(Ok(6), 0);
+        temporary.session.remembered = false;
+        assert!(gmail.accept(temporary));
+    }
+
+    #[test]
+    fn hidden_failed_accounts_drop_retries_without_losing_saved_sign_in() {
+        let mut gmail = Gmail::default();
+        assert!(gmail.accept(Update {
+            session: Session::synthetic(true),
+            count: Ok(0),
+            arrivals: 0,
+            reset: false,
+        }));
+        gmail.pause();
+        assert!(!gmail.active());
+        gmail.failure(NETWORK);
+        assert!(gmail.active() && !gmail.connected() && !gmail.busy());
+        gmail.pause();
+        assert!(!gmail.active() && gmail.remembered());
+        gmail.client.push_str(ID);
+        gmail.failure(crate::service_web::GMAIL_ACCESS);
+        assert!(gmail.active() && gmail.next.is_none());
+        gmail.pause();
+        assert!(!gmail.active() && gmail.client.is_empty());
     }
 
     #[test]

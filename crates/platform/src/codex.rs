@@ -30,6 +30,13 @@ const MISSING: &str = "The local Codex CLI is unavailable.";
 const FAILED: &str = "Codex could not read activity. Check your sign-in and retry.";
 const COUNT: usize = 8;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Scope {
+    #[default]
+    Activity,
+    Limits,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub threads: Vec<Thread>,
@@ -117,7 +124,7 @@ fn usage(data: &mut Snapshot, reply: &Value) {
         .and_then(|n| n.try_into().ok());
 }
 
-fn query(mut input: impl Write, output: impl Read) -> Option<Snapshot> {
+fn query(mut input: impl Write, output: impl Read, scope: Scope) -> Option<Snapshot> {
     let hello = json!({"id":1,"method":"initialize","params":{
         "clientInfo":{"name":"glass","title":"Glass","version":env!("CARGO_PKG_VERSION")},
         "capabilities":null
@@ -136,22 +143,29 @@ fn query(mut input: impl Write, output: impl Read) -> Option<Snapshot> {
         }
         match reply["id"].as_u64() {
             Some(1) if !ready && reply["result"].is_object() => {
-                let list = json!({"id":2,"method":"thread/list","params":{
-                    "limit":COUNT,"currentAccountOnly":true,"sortKey":"updated_at",
-                    "useStateDbOnly":true
-                }});
+                writeln!(input, "{{\"method\":\"initialized\"}}").ok()?;
+                if scope == Scope::Activity {
+                    let list = json!({"id":2,"method":"thread/list","params":{
+                        "limit":COUNT,"currentAccountOnly":true,"sortKey":"updated_at",
+                        "useStateDbOnly":true
+                    }});
+                    writeln!(input, "{list}").ok()?;
+                }
                 let read = json!({"id":3,"method":"account/rateLimits/read",
                     "params":{"excludeResetCreditDetails":true}});
-                writeln!(input, "{{\"method\":\"initialized\"}}\n{list}\n{read}").ok()?;
+                writeln!(input, "{read}").ok()?;
                 ready = true;
             }
-            Some(2) if ready && !listed => {
+            Some(2) if ready && !listed && scope == Scope::Activity => {
                 let rows = reply["result"]["data"].as_array()?;
                 data.threads = rows.iter().take(COUNT).filter_map(recent).collect();
                 listed = true;
             }
             Some(3) if ready && !limits => {
                 usage(&mut data, &reply["result"]);
+                if scope == Scope::Limits {
+                    return reply["result"].is_object().then_some(data);
+                }
                 limits = true;
             }
             _ => return None,
@@ -213,13 +227,15 @@ impl Drop for SnapshotRequest {
     }
 }
 
-pub fn snapshot_request() -> (
+pub fn snapshot_request(
+    scope: Scope,
+) -> (
     SnapshotRequest,
     impl FnOnce() -> Result<Snapshot, &'static str>,
 ) {
     let (send, receive) = sync_channel(1);
     (SnapshotRequest(send.clone()), move || {
-        snapshot(send, receive)
+        snapshot(send, receive, scope)
     })
 }
 
@@ -228,6 +244,7 @@ pub fn snapshot_request() -> (
 fn snapshot(
     send: SyncSender<Option<Snapshot>>,
     receive: Receiver<Option<Snapshot>>,
+    scope: Scope,
 ) -> Result<Snapshot, &'static str> {
     if receive.try_recv().is_ok() {
         return Err(FAILED);
@@ -256,7 +273,7 @@ fn snapshot(
     let reader = thread::Builder::new()
         .name("Glass Codex protocol".into())
         .spawn(move || {
-            let _ = send.try_send(query(input, output));
+            let _ = send.try_send(query(input, output, scope));
         })
         .map_err(|_| FAILED)?;
     let reply = receive.recv_timeout(Duration::from_secs(7));
@@ -291,6 +308,14 @@ mod tests {
 
     const ID: &str = "01910000-0000-7000-8000-000000000001";
 
+    fn methods(requests: &[u8]) -> Vec<Value> {
+        requests
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice::<Value>(line).unwrap()["method"].clone())
+            .collect()
+    }
+
     #[test]
     fn strict_thread_ids_only() {
         assert!(valid_id(ID));
@@ -316,14 +341,9 @@ mod tests {
             ]}}),
         ].map(|reply| reply.to_string()).join("\n");
         let mut requests = Vec::new();
-        let data = query(&mut requests, stream.as_bytes()).unwrap();
-        let methods = requests
-            .split(|&byte| byte == b'\n')
-            .filter(|s| !s.is_empty())
-            .map(|line| serde_json::from_slice::<Value>(line).unwrap()["method"].clone())
-            .collect::<Vec<_>>();
+        let data = query(&mut requests, stream.as_bytes(), Scope::Activity).unwrap();
         assert_eq!(
-            methods,
+            methods(&requests),
             [
                 "initialize",
                 "initialized",
@@ -342,8 +362,31 @@ mod tests {
     }
 
     #[test]
+    fn limits_read_does_not_request_or_wait_for_threads() {
+        let hello = "{\"id\":1,\"result\":{}}\n";
+        let reply = json!({"id":3,"result":{"rateLimits":{"primary":{"usedPercent":27}}}});
+        let stream = format!("{hello}{reply}\n");
+        let mut requests = Vec::new();
+        let data = query(&mut requests, stream.as_bytes(), Scope::Limits).unwrap();
+        assert_eq!(data.primary.unwrap().used_percent, 27);
+        assert!(data.threads.is_empty());
+        assert_eq!(
+            methods(&requests),
+            ["initialize", "initialized", "account/rateLimits/read"]
+        );
+        for line in [
+            "",
+            r#"{"id":3,"error":{}}"#,
+            r#"{"id":2,"result":{"data":[]}}"#,
+        ] {
+            let bad = format!("{hello}{line}\n");
+            assert!(query(Vec::new(), bad.as_bytes(), Scope::Limits).is_none());
+        }
+    }
+
+    #[test]
     fn rejects_missing_handshake_and_preserves_unknown_quotas() {
-        assert!(query(Vec::new(), b"{}\n".as_slice()).is_none());
+        assert!(query(Vec::new(), b"{}\n".as_slice(), Scope::Activity).is_none());
         assert!(limit(&json!({"usedPercent":-1})).is_none());
         let mut data = Snapshot::default();
         usage(&mut data, &Value::Null);
@@ -365,7 +408,7 @@ mod tests {
     #[test]
     #[ignore = "reads signed-in Codex metadata via an on-demand local CLI"]
     fn installed_codex_snapshot() {
-        let (_request, read) = snapshot_request();
+        let (_request, read) = snapshot_request(Scope::Activity);
         let data = read().expect("local protocol snapshot");
         assert!(data.threads.len() <= COUNT);
         assert!(data.threads.iter().all(|t| valid_id(&t.id)));

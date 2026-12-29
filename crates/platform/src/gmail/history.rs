@@ -3,7 +3,7 @@
 use super::{INTERVAL, INVALID, Outcome, account::unread};
 use crate::service_web::{Endpoint, GMAIL_HISTORY_GAP};
 use serde::Deserialize;
-use std::{collections::HashSet, time::Instant};
+use std::{borrow::Cow, collections::HashSet, time::Instant};
 
 #[derive(Clone, Copy)]
 pub(super) struct Snapshot {
@@ -21,17 +21,19 @@ pub(super) struct Reading {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Page {
-    history_id: String,
+struct Page<'a> {
+    #[serde(borrow)]
+    history_id: Cow<'a, str>,
     next_page_token: Option<String>,
-    #[serde(default)]
-    history: Vec<Record>,
+    #[serde(default, borrow)]
+    history: Vec<Record<'a>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Record {
-    id: String,
+struct Record<'a> {
+    #[serde(borrow)]
+    id: Cow<'a, str>,
     #[serde(default)]
     messages_added: Vec<Added>,
 }
@@ -44,19 +46,51 @@ struct Added {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Message {
-    id: String,
-    label_ids: Option<Vec<String>>,
+    id: Box<str>,
+    label_ids: Option<Inbox>,
 }
 
-impl Message {
-    fn inbox(&self) -> bool {
-        // History can return IDs alone. The request also filters by INBOX.
-        self.label_ids.as_ref().is_none_or(|labels| {
-            labels.iter().any(|l| l == "INBOX")
-                && !labels
-                    .iter()
-                    .any(|l| matches!(l.as_str(), "DRAFT" | "SPAM" | "TRASH"))
-        })
+// Classify labels as they arrive. Even a large set of user labels costs one
+// boolean per message; the actual names never need to be stored.
+struct Inbox(bool);
+
+impl<'de> Deserialize<'de> for Inbox {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "UPPERCASE")]
+        enum Label {
+            Inbox,
+            Draft,
+            Spam,
+            Trash,
+            #[serde(other)]
+            Other,
+        }
+
+        struct Labels;
+        impl<'de> serde::de::Visitor<'de> for Labels {
+            type Value = Inbox;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an array of Gmail labels")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Inbox, A::Error> {
+                let (mut inbox, mut excluded) = (false, false);
+                while let Some(label) = seq.next_element()? {
+                    match label {
+                        Label::Inbox => inbox = true,
+                        Label::Spam | Label::Trash | Label::Draft => excluded = true,
+                        Label::Other => {}
+                    }
+                }
+                Ok(Inbox(inbox && !excluded))
+            }
+        }
+        decoder.deserialize_seq(Labels)
     }
 }
 
@@ -93,7 +127,11 @@ fn additions(
                 if !(1..=128).contains(&message.id.len()) {
                     return Err(INVALID);
                 }
-                if message.inbox() && ids.insert(message.id) && ids.len() > 1024 {
+                // Gmail sometimes supplies IDs alone. The request filters by INBOX.
+                if message.label_ids.is_none_or(|inbox| inbox.0)
+                    && ids.insert(message.id)
+                    && ids.len() > 1024
+                {
                     return Err(GMAIL_HISTORY_GAP);
                 }
             }
@@ -185,6 +223,21 @@ mod tests {
             }
         );
         state
+    }
+
+    #[test]
+    fn label_order_and_custom_labels_do_not_change_delivery() {
+        for (labels, expected) in [
+            (json!(["Label_44", "INBOX", "UNREAD"]), true),
+            (json!(["IMPORTANT", "INBOX", "TRASH"]), false),
+            (json!(["SPAM", "INBOX"]), false),
+            (json!(["DRAFT", "Label_44", "INBOX"]), false),
+            (json!(["Label_44"]), false),
+            (json!([]), false),
+        ] {
+            assert_eq!(serde_json::from_value::<Inbox>(labels).unwrap().0, expected);
+        }
+        assert!(serde_json::from_value::<Inbox>(json!([false])).is_err());
     }
 
     #[test]

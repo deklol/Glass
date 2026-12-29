@@ -2,7 +2,7 @@
 //! come from a separate, rate-limited read through the installed Codex CLI.
 use glass_platform::{
     codex::{
-        self, Limit, Snapshot, Thread,
+        self, Limit, Scope, Snapshot, Thread,
         bridge::{Event, Inbox, Kind},
     },
     sources::{at_local_time, local_time},
@@ -22,7 +22,7 @@ const LOOKUP_DELAY: Duration = Duration::from_secs(60);
 const HISTORY: usize = 32;
 const REFRESH: &str = "chatgpt:refresh";
 type Response = Result<Snapshot, &'static str>;
-type Pending = (Receiver<Response>, codex::SnapshotRequest);
+type Pending = (Receiver<Response>, codex::SnapshotRequest, Scope);
 
 struct Turn {
     event: Event,
@@ -154,6 +154,8 @@ pub(crate) struct State {
     activity: Activity,
     lookup: bool,
     pending: Option<Pending>,
+    scope: Scope,
+    percentages: [Option<u8>; 2],
     snapshot: Option<Snapshot>,
     checked: Option<Instant>,
     stamp: String,
@@ -167,9 +169,26 @@ pub(crate) struct State {
 
 impl State {
     pub(crate) fn limits(&self) -> [Option<u8>; 2] {
-        self.snapshot.as_ref().map_or([None; 2], |data| {
-            [&data.primary, &data.secondary].map(|v| v.as_ref().map(|v| v.used_percent))
-        })
+        self.percentages
+    }
+
+    // Keep the two readings when the last consumer of thread details closes.
+    // A warm limits check alone cannot satisfy a request for recent activity.
+    fn select_scope(&mut self, scope: Scope) -> bool {
+        if self.scope == scope {
+            return false;
+        }
+        self.scope = scope;
+        if scope == Scope::Activity {
+            return self.pending.is_none() && self.checked.is_some();
+        }
+        self.snapshot = None;
+        self.selected = None;
+        self.expanded = false;
+        self.unseen = false;
+        self.stamp = String::new();
+        self.caption = String::new();
+        false
     }
 
     fn refresh(&mut self) {
@@ -178,8 +197,8 @@ impl State {
         }
         self.lookup = false;
         let (send, result) = sync_channel(1);
-        let (request, read) = codex::snapshot_request();
-        self.pending = Some((result, request));
+        let (request, read) = codex::snapshot_request(self.scope);
+        self.pending = Some((result, request, self.scope));
         // A failed spawn or interrupted worker disconnects the channel.
         let _ = thread::Builder::new()
             .name("Glass Codex".into())
@@ -191,7 +210,7 @@ impl State {
     pub(crate) fn sync(
         &mut self,
         cfg: &crate::settings::Settings,
-        open: bool,
+        panel: &str,
         background: bool,
         running: bool,
     ) -> bool {
@@ -202,6 +221,7 @@ impl State {
         }
         let chat = cfg.pill_active("chatgpt");
         let usage = cfg.pill_active("ai");
+        let open = matches!(panel, "chatgpt" | "widget:ai");
         let enabled = open || chat || usage;
         let mut changed = false;
         if chat && cfg.enabled("codexBridge") {
@@ -218,6 +238,15 @@ impl State {
                 inbox.poll(now, false);
             }
             return self.tick(false, false) || changed;
+        }
+        let scope = if chat || panel == "chatgpt" {
+            Scope::Activity
+        } else {
+            Scope::Limits
+        };
+        if self.select_scope(scope) {
+            self.refresh();
+            changed = true;
         }
         if let Some(inbox) = &mut self.inbox {
             changed |= self.activity.expire(now);
@@ -303,7 +332,7 @@ impl State {
         if entered && self.checked.is_none_or(|at| at.elapsed() >= CACHE) {
             self.refresh();
         }
-        let Some((pending, _request)) = &self.pending else {
+        let Some((pending, _request, scope)) = &self.pending else {
             return false;
         };
         let result = match pending.try_recv() {
@@ -311,11 +340,30 @@ impl State {
             Err(TryRecvError::Empty) => return entered,
             Err(TryRecvError::Disconnected) => Err("Codex could not complete this check."),
         };
+        let scope = *scope;
         self.pending = None;
+        if self.accept(scope, result) {
+            self.refresh();
+        }
+        true
+    }
+
+    // A request may finish after the panel changes. Only start a follow-up
+    // read once the previous worker has closed its own stdio session.
+    fn accept(&mut self, scope: Scope, result: Response) -> bool {
         self.checked = Some(Instant::now());
+        self.percentages = result.as_ref().map_or([None; 2], |data| {
+            [&data.primary, &data.secondary].map(|v| v.as_ref().map(|v| v.used_percent))
+        });
+        if self.scope == Scope::Limits || scope == Scope::Limits {
+            self.error = result.err();
+            return self.scope == Scope::Activity;
+        }
         match result {
             Ok(mut data) => {
-                if !open && let Some(previous) = &self.snapshot {
+                if !self.open
+                    && let Some(previous) = &self.snapshot
+                {
                     self.unseen |= data.threads.iter().any(|new| {
                         !previous
                             .threads
@@ -343,7 +391,7 @@ impl State {
                 self.error = Some(message);
             }
         }
-        true
+        false
     }
 
     pub(crate) fn command(&mut self, arg: &str) -> Result<(), &'static str> {
@@ -846,7 +894,11 @@ mod tests {
     use glass_ui::view::{Paint, target};
 
     fn synthetic(receiver: Receiver<Response>) -> Pending {
-        (receiver, codex::snapshot_request().0)
+        (
+            receiver,
+            codex::snapshot_request(Scope::Activity).0,
+            Scope::Activity,
+        )
     }
 
     fn ready(snapshot: Snapshot) -> State {
@@ -858,6 +910,55 @@ mod tests {
         };
         assert!(state.tick(true, true));
         state
+    }
+
+    #[test]
+    fn limits_keep_only_percentages_and_reopening_activity_bypasses_a_warm_cache() {
+        let snapshot = Snapshot {
+            threads: vec![Thread {
+                id: "a".into(),
+                name: "Example".into(),
+                preview: Some("Private".into()),
+                ..Default::default()
+            }],
+            primary: Some(Limit {
+                used_percent: 18,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut state = ready(snapshot.clone());
+        state.command("summary:a").unwrap();
+        let mut cfg = crate::settings::Settings::default();
+        cfg.set_text("display.chatgpt", "None");
+        // This panel is already open, so no live request should be needed.
+        state.sync(&cfg, "widget:ai", false, true);
+        assert!(state.scope == Scope::Limits && state.pending.is_none());
+        assert!(state.snapshot.is_none() && state.selected.is_none() && !state.expanded);
+        assert_eq!(state.limits(), [Some(18), None]);
+        // A late full snapshot after switching away cannot restore thread previews.
+        assert!(!state.accept(Scope::Activity, Ok(snapshot)));
+        assert!(state.snapshot.is_none());
+        assert!(state.select_scope(Scope::Activity));
+        assert!(!state.select_scope(Scope::Activity));
+    }
+
+    #[test]
+    fn opening_activity_waits_for_a_pending_limits_check_before_requesting_threads() {
+        let mut state = State::default();
+        assert!(!state.select_scope(Scope::Limits));
+        let (_send, receive) = sync_channel(1);
+        state.pending = Some((
+            receive,
+            codex::snapshot_request(Scope::Limits).0,
+            Scope::Limits,
+        ));
+        assert!(!state.select_scope(Scope::Activity));
+        assert!(state.pending.is_some());
+        state.pending = None;
+        assert!(state.accept(Scope::Limits, Ok(Snapshot::default())));
+        assert!(!state.accept(Scope::Activity, Ok(Snapshot::default())));
+        assert!(state.snapshot.is_some());
     }
 
     fn render(state: &State) -> View {
@@ -1171,12 +1272,12 @@ mod tests {
         state
             .activity
             .record(event("a", "1", Kind::Start), Instant::now());
-        assert!(state.sync(&cfg, true, true, true));
+        assert!(state.sync(&cfg, "chatgpt", true, true));
         assert!(!state.open && state.inbox.is_none() && state.pending.is_none());
         assert!(state.activity.0.is_empty() && state.stamp.is_empty());
         assert!(send.try_send(Ok(Snapshot::default())).is_err());
         assert_eq!(state.limits(), [None; 2]);
         assert!(state.command("refresh").is_err());
-        assert!(!state.sync(&cfg, true, true, true));
+        assert!(!state.sync(&cfg, "widget:ai", true, true));
     }
 }

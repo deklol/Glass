@@ -143,11 +143,14 @@ impl Session {
 }
 
 pub(super) fn unread(bytes: &[u8]) -> Outcome<u32> {
-    let body: Value = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
-    body["messagesUnread"]
-        .as_u64()
-        .and_then(|n| n.try_into().ok())
-        .ok_or(INVALID)
+    #[derive(serde::Deserialize)]
+    struct Count {
+        #[serde(rename = "messagesUnread")]
+        unread: u32,
+    }
+    serde_json::from_slice::<Count>(bytes)
+        .map(|c| c.unread)
+        .map_err(|_| INVALID)
 }
 
 fn exchange(

@@ -87,9 +87,11 @@ impl Desktop {
             && (self.gmail.interactive()
                 || self.cfg.pill_active("gmail") && !self.suppressed("gmail"));
         if wanted {
-            if self.cfg.enabled("gmailLink") {
+            let busy = self.gmail.busy();
+            if !self.gmail.active() && self.cfg.enabled("gmailLink") {
                 self.gmail
                     .resume(self.cfg.text("gmailApp"), self.cfg.enabled("gmailAlerts"));
+                changed |= self.gmail.active();
             }
             let interactive = self.gmail.interactive();
             if self.gmail.poll() {
@@ -103,7 +105,9 @@ impl Desktop {
                 }
                 changed = true;
             }
-        } else if self.gmail.busy() || self.gmail.connected() || self.gmail.unseen() {
+            changed |=
+                busy != self.gmail.busy() && matches!(self.panel.as_str(), "gmail" | "settings");
+        } else if self.gmail.active() {
             self.gmail.pause();
             self.clear_gmail_alerts();
             changed = true;

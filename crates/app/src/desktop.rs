@@ -865,7 +865,7 @@ impl Desktop {
         redraw |= self.insights.poll(&self.cfg, &self.panel);
         redraw |= self.chatgpt.sync(
             &self.cfg,
-            matches!(self.panel.as_str(), "chatgpt" | "widget:ai"),
+            &self.panel,
             !self.game_active && !self.suspended,
             self.codex_running,
         );

@@ -95,7 +95,7 @@ The helper runs [Test-GlassSetup.ps1](Test-GlassSetup.ps1) in read-only kit mode
 - `GlassSetup.exe`, `Setup-Glass.ps1`, `Manage-Glass.ps1` and `New-GlassRestorePoint.ps1`
 - `Test-GlassDeployment.ps1`, `Glass.msix`, `Release.json` and the matching [accounts.html](../docs/accounts.html)
 
-The version comes from the release record. For example, `0.1.30.0` produces `Glass-0.1.30-Windows-x64.zip`. An existing archive is never overwritten. The helper prints the ZIP’s SHA-256. Publish that value, the launcher and record hashes and the expected publisher separately through a trusted channel. Share only the verified ZIP. Keep staging folders, certificates, keys, settings and recovery records private. Export never starts Glass or deployment. Follow the [private release workflow](../docs/updates.md#publish-a-private-build) to publish a verified kit.
+The version comes from the release record. For example, `0.1.31.0` produces `Glass-0.1.31-Windows-x64.zip`. An existing archive is never overwritten. The helper prints the ZIP’s SHA-256. Publish that value, the launcher and record hashes and the expected publisher separately through a trusted channel. Share only the verified ZIP. Keep staging folders, certificates, keys, settings and recovery records private. Export never starts Glass or deployment. Follow the [private release workflow](../docs/updates.md#publish-a-private-build) to publish a verified kit.
 
 ## Sign-in and exit
 
