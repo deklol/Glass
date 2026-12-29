@@ -1,0 +1,426 @@
+//! A pill describes text, local readings and a built-in destination. It never runs code.
+use crate::{bar, desktop::Desktop, widgets::calendar::Date};
+use glass_platform::sources::{LocalTime, MeterDemand, Stats};
+use glass_ui::{
+    style::{parse_hex, readable},
+    view::{Rect, View},
+};
+use serde::{Deserialize, Serialize, Serializer};
+use std::{fmt::Write, ops::Range};
+
+pub(crate) const SLOTS: [&str; 8] = [
+    "custom1", "custom2", "custom3", "custom4", "custom5", "custom6", "custom7", "custom8",
+];
+pub(crate) const MAX_BYTES: usize = 4096;
+pub(crate) const TEMPLATE: &str = include_str!("../../../examples/pill.json");
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Pill {
+    version: u8,
+    name: String,
+    text: Line,
+    detail: Option<Line>,
+    width: Option<u16>,
+    icon: Option<Icon>,
+    colour: Option<String>,
+    open: Option<Panel>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Icon {
+    Network,
+    Clock,
+    Calendar,
+    Cpu,
+    Memory,
+    Disk,
+    Star,
+    Apps,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Panel {
+    Home,
+    Quick,
+    Start,
+    Pills,
+    Hardware,
+    Cpu,
+    Memory,
+    Disk,
+    Network,
+}
+
+fn label(value: &str, limit: usize) -> bool {
+    !value.trim().is_empty()
+        && value.encode_utf16().count() <= limit
+        && !value.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
+}
+
+impl Pill {
+    pub fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.len() > MAX_BYTES {
+            return Err("Choose a pill file no larger than 4 KB.");
+        }
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return Err("Choose a UTF-8 JSON object made from the pill template.");
+        }
+        let pill: Self = serde_json::from_slice(bytes).map_err(
+            |_| "Check the JSON fields, icons and placeholders against the pill template.",
+        )?;
+        pill.check()?;
+        Ok(pill)
+    }
+
+    fn check(&self) -> Result<(), &'static str> {
+        if self.version != 1 {
+            return Err("This version of Glass supports version 1 pills.");
+        }
+        if !label(&self.name, 24) || self.name.trim() != self.name {
+            return Err("Give the pill a short name up to 24 characters with no outer spaces.");
+        }
+        if self.width.is_some_and(|w| !(64..=280).contains(&w)) {
+            return Err("Set the content width between 64 and 280.");
+        }
+        if let Some(colour) = &self.colour
+            && (self.icon.is_none() || parse_hex(colour).is_none())
+        {
+            return Err("Set an icon and use #RRGGBB for its colour.");
+        }
+        Ok(())
+    }
+
+    pub fn valid(&self) -> bool {
+        self.check().is_ok()
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn action(&self) -> &'static str {
+        match self.open.unwrap_or(Panel::Home) {
+            Panel::Home => "home",
+            Panel::Start => "start",
+            Panel::Quick => "quick",
+            Panel::Pills => "settings:Pills",
+            Panel::Hardware => "hardware",
+            Panel::Cpu => "widget:cpu",
+            Panel::Memory => "widget:memory",
+            Panel::Disk => "widget:disk",
+            Panel::Network => "widget:network",
+        }
+    }
+
+    pub fn add_demand(&self, demand: &mut MeterDemand) {
+        for line in std::iter::once(&self.text).chain(&self.detail) {
+            for (_, field) in &line.fields {
+                match field {
+                    Field::Cpu => demand.cpu = true,
+                    Field::Memory => demand.memory = true,
+                    Field::DiskFree => demand.disk = true,
+                    Field::Down | Field::Up => demand.network = true,
+                    Field::Time | Field::Date | Field::Windows => {}
+                }
+            }
+        }
+    }
+
+    pub fn width(&self, padding: f32) -> f32 {
+        f32::from(self.width.unwrap_or(116)) + 2. * padding
+    }
+
+    pub fn draw(&self, d: &Desktop, v: &mut View, r: Rect) {
+        let pad = d.cfg.number("padding") as f32;
+        let mut x = pad;
+        if let Some(icon) = self.icon {
+            let glyph = match icon {
+                Icon::Network => '\u{e7f4}',
+                Icon::Clock => '\u{e823}',
+                Icon::Calendar => '\u{e787}',
+                Icon::Cpu => '\u{eea1}',
+                Icon::Memory => '\u{eea0}',
+                Icon::Disk => '\u{eda2}',
+                Icon::Star => '\u{e735}',
+                Icon::Apps => '\u{e8a9}',
+                Icon::Settings => '\u{e713}',
+            };
+            let tint = self
+                .colour
+                .as_deref()
+                .and_then(parse_hex)
+                .unwrap_or(v.accent);
+            v.icon(
+                r.at(x, 0., 16., r.height),
+                glyph,
+                16.,
+                readable(tint, v.base),
+            );
+            x += 23.;
+        }
+        let width = (r.width - x - pad).max(0.);
+        let render =
+            |line: &Line| line.render(&d.stats, d.time, d.cfg.text("clock"), d.windows.len());
+        if let Some(detail) = &self.detail {
+            let mid = r.height * 0.5;
+            let h = mid.min(16.);
+            v.text(
+                r.at(x, mid - h, width, h),
+                render(&self.text),
+                12.5,
+                v.ink,
+                true,
+            );
+            v.text(r.at(x, mid, width, h), render(detail), 12., v.dim, false);
+        } else {
+            v.center(
+                r.at(x, 0., width, r.height),
+                render(&self.text),
+                13.,
+                v.ink,
+                true,
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Field {
+    Cpu,
+    Memory,
+    DiskFree,
+    Down,
+    Up,
+    Time,
+    Date,
+    Windows,
+}
+
+/// Compile the two short lines once on import or settings load. Only the
+/// original text is stored on disk, so saved offsets can never be supplied.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[serde(try_from = "String")]
+struct Line {
+    source: String,
+    fields: Vec<(Range<usize>, Field)>,
+}
+
+impl Serialize for Line {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.source)
+    }
+}
+
+impl TryFrom<String> for Line {
+    type Error = &'static str;
+
+    fn try_from(source: String) -> Result<Self, Self::Error> {
+        use serde::de::value::{Error, StrDeserializer};
+        if !label(&source, 48) {
+            return Err("Use 1 to 48 characters per line.");
+        }
+        let mut fields = Vec::new();
+        let mut braces = source.match_indices(['{', '}']);
+        while let Some((start, open)) = braces.next() {
+            let Some((end, "}")) = braces.next() else {
+                return Err("Unmatched placeholder.");
+            };
+            if open != "{" || fields.len() >= 4 {
+                return Err("Use up to four placeholders per line.");
+            }
+            let key = StrDeserializer::<Error>::new(&source[start + 1..end]);
+            let field = Field::deserialize(key).map_err(|_| "Unknown placeholder.")?;
+            fields.push((start..end + 1, field));
+        }
+        Ok(Self { source, fields })
+    }
+}
+
+impl Line {
+    fn render(&self, stats: &Stats, time: LocalTime, clock: &str, windows: usize) -> String {
+        let mut text = String::with_capacity(self.source.len() + self.fields.len() * 8);
+        let mut last = 0;
+        for (range, field) in &self.fields {
+            text.push_str(&self.source[last..range.start]);
+            last = range.end;
+            match field {
+                Field::Cpu if let Some(cpu) = stats.cpu.filter(|n| (0.0..=100.).contains(n)) => {
+                    write!(text, "{cpu:.0}%").unwrap();
+                }
+                Field::Memory
+                    if let Some((total, free)) = stats.memory
+                        && total > 0
+                        && free <= total =>
+                {
+                    let percent = ((total - free) as f64 / total as f64 * 100.).round() as u32;
+                    write!(text, "{percent}%").unwrap();
+                }
+                Field::DiskFree
+                    if let Some((free, total)) = stats.disk
+                        && total > 0
+                        && free <= total =>
+                {
+                    write!(text, "{:.0} GB", free as f64 / 1_073_741_824.).unwrap();
+                }
+                Field::Down | Field::Up if let Some((down, up)) = stats.network => {
+                    text.push_str(&bar::rate(if *field == Field::Down { down } else { up }));
+                }
+                Field::Time => text.push_str(&bar::clock(&time, clock)),
+                Field::Date if Date::new(time.year, time.month, time.day).is_some() => {
+                    write!(text, "{:02}/{:02}/{}", time.day, time.month, time.year).unwrap();
+                }
+                Field::Windows => write!(text, "{windows}").unwrap(),
+                _ => text.push('—'),
+            }
+        }
+        text.push_str(&self.source[last..]);
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn template_survives_import_and_settings_reload_with_live_values() {
+        let pill = Pill::parse(TEMPLATE.as_bytes()).unwrap();
+        assert!(pill.valid());
+        assert_eq!(pill.name(), "Network speeds");
+        assert_eq!(pill.action(), "widget:network");
+        assert_eq!(pill.width(20.), 166.);
+        let bytes = serde_json::to_vec(&pill).unwrap();
+        assert_eq!(serde_json::from_slice::<Pill>(&bytes).unwrap(), pill);
+        let stats = Stats {
+            network: Some((1 << 20, 4 << 10)),
+            ..Stats::default()
+        };
+        let show = |line: &Line| line.render(&stats, LocalTime::default(), "24 h", 0);
+        assert_eq!(show(&pill.text), "Down 1.0 MB/s");
+        assert_eq!(show(pill.detail.as_ref().unwrap()), "Up 4 KB/s");
+        let mut demand = MeterDemand {
+            memory: true,
+            ..MeterDemand::default()
+        };
+        pill.add_demand(&mut demand);
+        assert_eq!(
+            demand,
+            MeterDemand {
+                memory: true,
+                network: true,
+                ..MeterDemand::default()
+            }
+        );
+    }
+
+    #[test]
+    fn documented_examples_are_importable() {
+        let mut examples = include_str!("../../../docs/pills.md")
+            .split("```json")
+            .skip(1)
+            .map(|block| Pill::parse(block.split_once("```").unwrap().0.as_bytes()).unwrap());
+        assert_eq!(
+            examples.next().unwrap(),
+            Pill::parse(TEMPLATE.as_bytes()).unwrap()
+        );
+        let system = examples.next().unwrap();
+        assert_eq!(system.action(), "hardware");
+        assert_eq!(system.colour.as_deref(), Some("#80DBCA"));
+        assert_eq!(examples.count(), 0);
+    }
+
+    #[test]
+    fn multiple_readings_use_existing_samples_and_distinguish_zero_from_missing() {
+        let pill = Pill::parse(
+            br#"{"version":1,"name":"System","text":"{cpu} {memory} {diskFree}","detail":"{date} {time} ({windows})"}"#
+        ).unwrap();
+        let mut demand = MeterDemand::default();
+        pill.add_demand(&mut demand);
+        assert!(demand.cpu && demand.memory && demand.disk && !demand.network);
+        let time = LocalTime {
+            year: 2028,
+            month: 2,
+            day: 29,
+            hour: 13,
+            minute: 4,
+            second: 0,
+        };
+        let mut stats = Stats {
+            memory: Some((0, 0)),
+            disk: Some((3, 1)),
+            ..Stats::default()
+        };
+        assert_eq!(pill.text.render(&stats, time, "24 h", 0), "— — —");
+        stats.cpu = Some(0.);
+        stats.memory = Some((8, 7));
+        stats.disk = Some((1 << 30, 2 << 30));
+        assert_eq!(pill.text.render(&stats, time, "24 h", 0), "0% 13% 1 GB");
+        assert_eq!(
+            pill.detail.unwrap().render(&stats, time, "12 h", 8),
+            "29/02/2028 1:04 PM (8)"
+        );
+    }
+
+    #[test]
+    fn labels_are_literal_and_cannot_subscribe_to_background_work() {
+        let pill = Pill::parse(
+            "\u{FEFF}{\"version\":1,\"name\":\"Note\",\"text\":\"Café ☕\"}".as_bytes(),
+        )
+        .unwrap();
+        let mut demand = MeterDemand::default();
+        pill.add_demand(&mut demand);
+        assert_eq!(demand, MeterDemand::default());
+        assert_eq!(pill.action(), "home");
+        let line = Line::try_from("Café ☕ {windows}件".to_owned()).unwrap();
+        assert_eq!(
+            line.render(&Stats::default(), LocalTime::default(), "24 h", 3),
+            "Café ☕ 3件"
+        );
+    }
+
+    #[test]
+    fn invalid_imports_and_unsupported_actions_are_rejected() {
+        let mut file = vec![b' '; MAX_BYTES + 1];
+        file[..TEMPLATE.len()].copy_from_slice(TEMPLATE.as_bytes());
+        assert!(Pill::parse(&file).is_err());
+        assert!(
+            Pill::parse(br#"{"version":1,"name":"X","text":"ok","open":"cpu","open":"disk"}"#)
+                .is_err()
+        );
+        let template = serde_json::from_str::<serde_json::Value>(TEMPLATE).unwrap();
+        for (key, value) in [
+            ("version", json!(2)),
+            ("name", json!("👋".repeat(13))),
+            ("name", json!("  ")),
+            ("text", json!("a\nb")),
+            ("text", json!("π{time")),
+            ("text", json!("{cpu}}")),
+            ("text", json!("{time}{time}{time}{time}{time}")),
+            ("text", json!("a".repeat(49))),
+            ("detail", json!("{clipboard}")),
+            ("detail", json!("label\u{202e}")),
+            ("width", json!(63)),
+            ("width", json!(281)),
+            ("colour", json!("#abc")),
+            ("icon", json!("file:///example")),
+            ("open", json!("power:shutdown")),
+            ("command", json!("external")),
+        ] {
+            let mut data = template.clone();
+            data[key] = value;
+            assert!(
+                Pill::parse(&serde_json::to_vec(&data).unwrap()).is_err(),
+                "{data}"
+            );
+        }
+    }
+}

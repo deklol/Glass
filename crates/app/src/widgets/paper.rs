@@ -2,6 +2,7 @@
 //! model. Feed markup is always inert. Network work lives in the web module.
 use super::{Date, Effect, Panel, Rect, Value, View, Widgets, feed};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use glass_ui::style::bright;
 use serde::{Deserialize, Serialize};
 mod web;
 use std::{
@@ -920,18 +921,6 @@ fn quote_time(seconds: u64) -> String {
         seconds / 3600 % 24,
         seconds / 60 % 60
     )
-}
-
-fn bright(ink: u32) -> bool {
-    let channel = |shift: u32| {
-        let v = ((ink >> shift) & 255) as f32 / 255.;
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0) > 0.179
 }
 
 #[cfg(test)]

@@ -13,10 +13,18 @@ use windows::{
 };
 
 const REDIRECT: &str = "http%3A%2F%2F127.0.0.1%3A43817%2Fcallback";
-const DENIED: &str = "Spotify did not authorise playlist access.";
+const DENIED: &str = "Spotify did not authorise this request.";
 const LOOPBACK: &str = "Cannot receive Spotify sign-in on 127.0.0.1:43817.";
 
 pub(super) struct SignInUrl(String);
+
+fn scopes(playback: bool) -> &'static str {
+    if playback {
+        "playlist-read-private%20playlist-read-collaborative%20user-modify-playback-state"
+    } else {
+        "playlist-read-private%20playlist-read-collaborative"
+    }
+}
 
 pub(super) struct Login {
     listener: TcpListener,
@@ -41,12 +49,15 @@ impl Login {
         })
     }
 
-    pub(super) fn url(&self) -> SignInUrl {
+    pub(super) fn url(&self, playback: bool) -> SignInUrl {
         SignInUrl(format!(
             "https://accounts.spotify.com/authorize?client_id={}&response_type=code\
-             &redirect_uri={REDIRECT}&scope=playlist-read-private%20playlist-read-collaborative\
+             &redirect_uri={REDIRECT}&scope={}\
              &state={}&code_challenge_method=S256&code_challenge={}",
-            self.client, self.state, self.proof.challenge,
+            self.client,
+            scopes(playback),
+            self.state,
+            self.proof.challenge,
         ))
     }
 
@@ -190,6 +201,18 @@ fn valid_form_code(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_adds_one_explicit_grant_to_private_and_collaborative_read_access() {
+        assert_eq!(
+            scopes(false),
+            "playlist-read-private%20playlist-read-collaborative"
+        );
+        assert_eq!(
+            scopes(true),
+            format!("{}%20{}", scopes(false), super::super::PLAYBACK_SCOPE)
+        );
+    }
 
     #[test]
     fn callback_is_bound_to_the_loopback_path_host_and_transaction() {

@@ -1,4 +1,4 @@
-use super::{Control, ISLANDS, Settings, WIDGETS, control, island, valid_text};
+use super::{Control, ISLANDS, Settings, WIDGETS, control, valid_text};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -250,12 +250,13 @@ fn valid_setting(key: &str, value: &Value) -> bool {
 impl Settings {
     fn validate(&self) -> io::Result<()> {
         if self.rejected.is_some()
-            || self.order.len() > ISLANDS.len()
+            || !self.valid_custom_pills()
+            || self.order.len() > ISLANDS.len() + self.custom.len()
             || self
                 .order
                 .iter()
                 .enumerate()
-                .any(|(i, id)| !island(id) || self.order[..i].contains(id))
+                .any(|(i, id)| self.pill_name(id).is_none() || self.order[..i].contains(id))
             || ["apps", "pill", "status"]
                 .iter()
                 .any(|id| !self.order.iter().any(|item| item == id))
@@ -263,7 +264,7 @@ impl Settings {
             || self
                 .pill_opacity
                 .iter()
-                .any(|(id, &level)| !island(id) || level > 100)
+                .any(|(id, &level)| self.pill_name(id).is_none() || level > 100)
             || self.number("iconSize") > self.number("size") - 4
             || self.extra.len() > 64
             || self.extra.iter().any(|(k, v)| !valid_extra(k, v))
@@ -345,8 +346,24 @@ impl Settings {
         {
             return Err(invalid());
         }
+        // Earlier versions had two switches controlling the same alert destination.
+        match doc.settings.values.remove("quiet") {
+            Some(Value::Bool(true)) => {
+                if doc
+                    .settings
+                    .values
+                    .get("inPill")
+                    .is_some_and(|v| !v.is_boolean())
+                {
+                    return Err(invalid());
+                }
+                doc.settings.values.insert("inPill".into(), false.into());
+            }
+            None | Some(Value::Bool(false)) => {}
+            _ => return Err(invalid()),
+        }
         doc.settings.validate()?;
-        // Earlier layouts predate the voice pill. An explicit removal stores discordLink=false.
+        // Only pre-voice layouts lack an explicit link state when Discord is absent.
         if !doc.settings.values.contains_key("discordLink") {
             doc.settings.include_discord();
         }
@@ -448,6 +465,168 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn decode_preferences(settings: impl Serialize) -> io::Result<Settings> {
+        let bytes = serde_json::to_vec(&Document {
+            version: VERSION,
+            revision: 9,
+            settings,
+        })
+        .unwrap();
+        Settings::decode(&bytes)
+    }
+
+    #[test]
+    fn legacy_layouts_keep_their_colours_without_custom_definitions() {
+        let old = json!({
+            "order": Settings::default().order(),
+            "values": {"accent":"#ABC123","stripColor":"#002233","display.cpu":"Primary"},
+            "pill_opacity": {"cpu":35},
+            "extra": {}
+        });
+        let cfg = decode_preferences(old).unwrap();
+        assert_eq!(cfg.custom_pills().count(), 0);
+        assert_eq!(cfg.text("palette"), "Custom");
+        assert_eq!(cfg.text("accent"), "#ABC123");
+        assert_eq!(cfg.text("stripColor"), "#002233");
+        assert_eq!(cfg.text("display.cpu"), "Primary");
+        assert_eq!(cfg.opacity("cpu"), 35);
+        assert!(json!(cfg).get("custom").is_none());
+    }
+
+    #[test]
+    fn custom_pill_update_preserves_slot_placement_and_theme_overrides() {
+        let mut cfg = Settings::default();
+        let template = crate::extensions::TEMPLATE.as_bytes();
+        let (slot, new) = cfg.import_pill(template).unwrap();
+        assert!(new);
+        cfg.move_island(slot, 0);
+        cfg.set_text("palette", "Lagoon");
+        cfg.set_text(&format!("display.{slot}"), "Secondary");
+        cfg.set_number(&format!("opacity:{slot}"), 31);
+        let colours = [
+            ("surfaceColor", "#101415"),
+            ("textColor", "#F2F8FA"),
+            ("glowColor", "#BC128D"),
+            ("liquidColor", "#218BF0"),
+            ("underlightColor", "#3277A1"),
+            ("indicatorColor", "#3443FB"),
+            ("pillColor.cpu", "#0090FF"),
+        ];
+        for (key, colour) in colours {
+            cfg.set_text(key, colour);
+        }
+        cfg.set_text(&format!("pillColor.{slot}"), "#0aFC00");
+        let before = cfg.snapshot();
+        let updated = br##"{"version":1,"name":"Network speeds","icon":"cpu","colour":"#001144","text":"{cpu}","open":"cpu"}"##;
+        assert_eq!(cfg.import_pill(updated), Ok((slot, false)));
+        assert_eq!(before.custom_pill(slot).unwrap().action(), "widget:network");
+        cfg.validate().unwrap();
+        let mut restored = decode_preferences(cfg.snapshot()).unwrap();
+        assert_eq!(restored.order(), before.order());
+        assert_eq!(restored.order()[0], slot);
+        assert_eq!(restored.custom_pill(slot), cfg.custom_pill(slot));
+        assert_eq!(restored.custom_pill(slot).unwrap().action(), "widget:cpu");
+        assert_eq!(restored.text("palette"), "Lagoon");
+        for (key, colour) in colours {
+            assert_eq!(restored.text(key), colour);
+        }
+        assert!(!restored.shows_pill(slot, Some(true)));
+        assert!(restored.shows_pill(slot, Some(false)));
+        assert_eq!(restored.opacity(slot), 31);
+        assert_eq!(restored.pill_colour(slot), Some(0x0afc00));
+        restored.reset_colour(&format!("pillColor.{slot}"));
+        restored.reset_colour("glowColor");
+        let reset = decode_preferences(restored).unwrap();
+        assert_eq!(reset.pill_colour(slot), None);
+        assert!(!reset.values.contains_key("glowColor"));
+        assert_eq!(reset.pill_colour("cpu"), Some(0x0090ff));
+    }
+
+    #[test]
+    fn full_custom_directory_allows_replacement_and_reuses_clean_slots() {
+        let mut cfg = Settings::default();
+        let pill = |name: &str, text: &str| {
+            serde_json::to_vec(&json!({"version":1,"name":name,"text":text})).unwrap()
+        };
+        for id in crate::extensions::SLOTS {
+            assert_eq!(cfg.import_pill(&pill(id, "First")), Ok((id, true)));
+        }
+        let mut cfg = decode_preferences(cfg).unwrap();
+        let before = json!(cfg);
+        assert!(cfg.import_pill(&pill("Ninth", "Extra")).is_err());
+        assert_eq!(json!(cfg), before);
+        let id = "custom4";
+        assert_eq!(
+            cfg.import_pill(&pill("CUSTOM4", "Updated")),
+            Ok((id, false))
+        );
+        cfg.set_text("display.custom4", "None");
+        cfg.set_text("pillColor.custom4", "#FF6600");
+        cfg.set_number("opacity:custom4", 0);
+        cfg.toggle("island:custom4");
+        let mut cfg = decode_preferences(cfg).unwrap();
+        assert!(!cfg.pill_active(id));
+        assert_eq!(cfg.custom_pills().count(), 8);
+        assert!(cfg.remove_pill(id));
+        assert!(!cfg.remove_pill(id));
+        let mut cfg = decode_preferences(cfg).unwrap();
+        assert_eq!(cfg.custom_pills().count(), 7);
+        assert_eq!(cfg.import_pill(&pill("Ninth", "New")), Ok((id, true)));
+        let reused = decode_preferences(cfg).unwrap();
+        assert!(reused.pill_active(id));
+        assert_eq!(reused.text("display.custom4"), "All");
+        assert_eq!(reused.pill_colour(id), None);
+        assert!(!reused.pill_opacity.contains_key(id));
+        assert_eq!(reused.pill_name(id), Some("Ninth"));
+    }
+
+    #[test]
+    fn invalid_pill_definitions_or_orphan_preferences_block_restore() {
+        let mut cfg = Settings::default();
+        cfg.import_pill(crate::extensions::TEMPLATE.as_bytes())
+            .unwrap();
+        let mut invalid = json!(cfg);
+        let definition = invalid["custom"]["custom1"].clone();
+        for (key, value) in [
+            ("name", json!("memory")),
+            ("width", json!(0)),
+            ("text", json!("{private}")),
+            ("command", json!("run")),
+            ("colour", json!("#12345Z")),
+        ] {
+            invalid["custom"]["custom1"] = definition.clone();
+            invalid["custom"]["custom1"][key] = value;
+            assert!(decode_preferences(&invalid).is_err(), "{key}");
+        }
+        for slot in ["custom2", "custom9", "cpu"] {
+            let mut duplicate = json!(cfg);
+            duplicate["custom"][slot] = definition.clone();
+            if slot != "custom2" {
+                duplicate["custom"][slot]["name"] = json!("Distinct");
+            }
+            assert!(decode_preferences(duplicate).is_err());
+        }
+        let mut orphan = json!(cfg);
+        orphan["custom"] = json!({});
+        assert!(decode_preferences(orphan).is_err());
+        for (key, value) in [
+            ("pillColor.custom2", json!("#FFFFFF")),
+            ("display.custom2", json!("None")),
+            ("pillColor.custom1", json!("#+ABC12")),
+            ("surfaceColor", json!("#-ABC12")),
+            ("display.custom1", json!("Somewhere")),
+            ("palette", json!("Unknown palette")),
+            ("liquidColor", json!(12345)),
+        ] {
+            let mut prefs = json!(cfg);
+            prefs["values"][key] = value;
+            assert!(decode_preferences(prefs).is_err(), "{key}");
+        }
+        let mut prefs = json!(cfg);
+        prefs["pill_opacity"]["custom2"] = json!(50);
+        assert!(decode_preferences(prefs).is_err());
+    }
+
     #[test]
     fn account_ids_round_trip_and_legacy_links_wait_for_the_users_id() {
         let encode = |settings| {
@@ -502,6 +681,33 @@ mod tests {
         let cfg = Settings::decode(&encode(cfg)).unwrap();
         assert!(!cfg.enabled("island:discord"));
         assert!(!cfg.enabled("discordLink"));
+        let mut linked = cfg;
+        linked.set_text("discordApp", "123456789012345678");
+        linked.toggle("discordLink");
+        linked.toggle("island:discord");
+        let mut restored = Settings::decode(&encode(linked)).unwrap();
+        assert!(!restored.pill_active("discord"));
+        assert!(restored.enabled("discordLink"));
+        restored.toggle("island:discord");
+        assert!(restored.pill_active("discord") && restored.enabled("discordLink"));
+    }
+
+    #[test]
+    fn legacy_alert_preferences_keep_their_destination() {
+        for (quiet, in_pill) in [(true, true), (false, true), (false, false), (true, false)] {
+            let mut settings = Settings::default();
+            settings.values.insert("quiet".into(), quiet.into());
+            settings.values.insert("inPill".into(), in_pill.into());
+            let bytes = serde_json::to_vec(&Document {
+                version: VERSION,
+                revision: 1,
+                settings,
+            })
+            .unwrap();
+            let cfg = Settings::decode(&bytes).unwrap();
+            assert_eq!(cfg.enabled("inPill"), in_pill && !quiet);
+            assert!(!cfg.values.contains_key("quiet"));
+        }
     }
 
     #[test]

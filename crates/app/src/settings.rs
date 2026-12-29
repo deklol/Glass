@@ -1,5 +1,7 @@
 //! Edited preferences override the same schema that supplies the controls.
+pub(crate) mod colours;
 mod draft;
+mod pills;
 mod schema;
 pub(crate) use draft::Draft;
 mod storage;
@@ -45,6 +47,8 @@ pub struct Row {
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     order: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    custom: BTreeMap<String, crate::extensions::Pill>,
     values: BTreeMap<String, Value>,
     pill_opacity: BTreeMap<String, u8>,
     extra: BTreeMap<String, Value>,
@@ -57,6 +61,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            custom: BTreeMap::new(),
             order: ISLANDS[..6]
                 .iter()
                 .map(|&(id, _)| id)
@@ -83,7 +88,7 @@ impl Clone for Settings {
 }
 
 fn island(id: &str) -> bool {
-    ISLANDS.iter().any(|(name, _)| *name == id)
+    ISLANDS.iter().any(|(name, _)| *name == id) || crate::extensions::SLOTS.contains(&id)
 }
 
 fn widget_default(id: &str) -> Option<i32> {
@@ -94,7 +99,19 @@ fn widget_default(id: &str) -> Option<i32> {
 }
 
 pub(crate) fn text_limit(key: &str) -> usize {
-    if key == "githubUser" { 39 } else { 36 }
+    if colour_field(key) {
+        7
+    } else if key == "githubUser" {
+        39
+    } else {
+        36
+    }
+}
+
+pub(crate) fn colour_field(key: &str) -> bool {
+    matches!(key, "accent" | "stripColor")
+        || colours::OVERRIDES.contains(&key)
+        || key.strip_prefix("pillColor.").is_some_and(island)
 }
 
 fn valid_text(key: &str, value: &str) -> bool {
@@ -105,10 +122,8 @@ fn valid_text(key: &str, value: &str) -> bool {
         "spotifyApp" => return value.is_empty() || glass_platform::spotify::valid_client_id(value),
         _ => {}
     }
-    if matches!(key, "accent" | "stripColor") {
-        return value.len() == 7
-            && value.starts_with('#')
-            && value[1..].bytes().all(|b| b.is_ascii_hexdigit());
+    if colour_field(key) {
+        return glass_ui::style::parse_hex(value).is_some();
     }
     match control(key) {
         Some(Control::Choice(options, _)) => options.contains(&value),
@@ -125,6 +140,7 @@ impl Settings {
     // Only snapshots of this editing session share committed revisions.
     fn snapshot(&self) -> Self {
         Self {
+            custom: self.custom.clone(),
             order: self.order.clone(),
             values: self.values.clone(),
             pill_opacity: self.pill_opacity.clone(),
@@ -214,13 +230,16 @@ impl Settings {
 
     pub fn toggle(&mut self, key: &str) {
         if let Some(id) = key.strip_prefix("island:") {
-            if !island(id) || matches!(id, "apps" | "pill" | "status" | "tray") {
+            if self.pill_name(id).is_none() || matches!(id, "apps" | "pill" | "status" | "tray") {
                 return;
             }
             if self.enabled(key) {
                 self.order.retain(|item| item != id);
                 if id == "discord" {
-                    self.values.insert("discordLink".into(), false.into());
+                    // An explicit marker distinguishes a hidden pill from pre-voice layouts.
+                    self.values
+                        .entry("discordLink".into())
+                        .or_insert(false.into());
                 }
             } else {
                 self.order.push(id.into());
@@ -256,8 +275,27 @@ impl Settings {
     }
 
     pub fn set_text(&mut self, key: &str, value: &str) {
+        if let Some(id) = key
+            .strip_prefix("display.")
+            .or_else(|| key.strip_prefix("pillColor."))
+            && self.pill_name(id).is_none()
+        {
+            return;
+        }
         if valid_text(key, value) {
             self.values.insert(key.into(), value.into());
+        }
+    }
+
+    pub(crate) fn colour_override(&self, key: &str) -> Option<&str> {
+        self.values.get(key)?.as_str()
+    }
+
+    pub(crate) fn reset_colour(&mut self, key: &str) {
+        if key == "stripColor" || key.starts_with("pillColor.") {
+            self.values.remove(key);
+        } else {
+            colours::reset(self, key);
         }
     }
 
@@ -351,7 +389,7 @@ impl Settings {
             if id == "clock" {
                 widget["textOnly"] = false.into();
             }
-        } else if island(id) {
+        } else if self.pill_name(id).is_some() {
             if let Some(level) = value {
                 self.pill_opacity.insert(id.into(), level as u8);
             } else {
@@ -392,10 +430,14 @@ impl Settings {
             self.set_text("startIcon", "Four dots");
         } else if name == "reset" {
             self.order = Self::default().order;
+            self.order.extend(self.custom.keys().cloned());
+            colours::clear(self);
             self.pill_opacity.clear();
             self.extra.remove("widgets");
             self.values.retain(|key, _| {
                 !key.starts_with("display.")
+                    && !key.starts_with("pillColor.")
+                    && key != "palette"
                     && !matches!(
                         key.as_str(),
                         "accent"

@@ -1,8 +1,11 @@
-//! Read-only, opt-in playlist access. Only validated IDs and display names leave this module.
+//! Browser-approved playlist access with a separate optional playback grant.
 mod http;
 mod oauth;
 mod renewal;
+mod tracks;
 mod vault;
+
+pub use tracks::Song;
 
 use serde_json::Value;
 use std::{
@@ -17,7 +20,8 @@ use std::{
 
 pub const REDIRECT_URI: &str = "http://127.0.0.1:43817/callback";
 const PAGE_SIZE: usize = 50;
-const MAX_PLAYLISTS: usize = 500;
+const LIBRARY_PAGES: usize = 10;
+const PLAYBACK_SCOPE: &str = "user-modify-playback-state";
 const EXPIRED: &str = "Spotify session expired. Connect again.";
 const INVALID: &str = "Unexpected Spotify response.";
 type Outcome<T> = Result<T, &'static str>;
@@ -39,81 +43,111 @@ pub fn valid_playlist_id(id: &str) -> bool {
     id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
+#[derive(Clone)]
 struct Session {
-    token: String,
+    token: Arc<str>,
     expires: Instant,
+    playback: bool,
 }
 
 impl Session {
     fn parse(json: &Value) -> Outcome<Self> {
         let (token, expires) = crate::service_web::bearer(json, 3600).ok_or(INVALID)?;
         Ok(Self {
-            token: token.to_owned(),
+            token: token.into(),
             expires,
+            playback: has_scope(json, PLAYBACK_SCOPE),
         })
     }
+
+    fn deadline(&self) -> Instant {
+        (Instant::now() + Duration::from_secs(15)).min(self.expires)
+    }
+}
+
+fn has_scope(json: &Value, scope: &str) -> bool {
+    json["scope"]
+        .as_str()
+        .is_some_and(|s| s.split_ascii_whitespace().any(|value| value == scope))
+}
+
+fn display_name(item: &Value) -> Option<String> {
+    let name: String = item["name"]
+        .as_str()?
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+// Only follow a numeric offset we computed ourselves, never a returned URL.
+fn page(data: &Value, offset: usize, limit: usize) -> Outcome<(&[Value], Option<usize>)> {
+    let items = data["items"].as_array().ok_or(INVALID)?;
+    let total = data["total"].as_u64().ok_or(INVALID)?;
+    let end = offset.checked_add(items.len()).ok_or(INVALID)?;
+    let more = (end as u64) < total;
+    if data["offset"].as_u64() != Some(offset as u64)
+        || items.len() > limit
+        || (more && items.is_empty())
+    {
+        return Err(INVALID);
+    }
+    Ok((items, more.then_some(end)))
 }
 
 #[derive(Default)]
 struct Library {
     playlists: Vec<Playlist>,
-    truncated: bool,
+    next: Option<usize>,
+    error: Option<&'static str>,
 }
 
 impl Library {
-    fn load(session: &Session, cancel: &AtomicBool) -> Outcome<Self> {
+    fn load(session: &Session, mut offset: usize, cancel: &AtomicBool) -> Outcome<Self> {
         let deadline = (Instant::now() + Duration::from_secs(40)).min(session.expires);
         let mut library = Self::default();
         let mut seen = HashSet::new();
-        let mut offset = 0;
-        for _ in 0..MAX_PLAYLISTS / PAGE_SIZE {
-            let json = http::playlists(&session.token, offset, deadline, cancel)?;
-            let count = library.append(&json, offset, &mut seen)?;
-            offset += count;
-            if !library.truncated {
-                break;
-            }
+        for _ in 0..LIBRARY_PAGES {
+            let data = http::playlists(&session.token, offset, deadline, cancel)?;
+            library.append(&data, offset, &mut seen)?;
+            let Some(next) = library.next else { break };
+            offset = next;
         }
         Ok(library)
     }
 
     fn append(
         &mut self,
-        page: &Value,
+        data: &Value,
         offset: usize,
         seen: &mut HashSet<String>,
     ) -> Outcome<usize> {
-        let items = page["items"].as_array().ok_or(INVALID)?;
-        let total = page["total"].as_u64().ok_or(INVALID)?;
-        // Derive each offset ourselves. Never forward a bearer token to a response URL.
-        if page["offset"].as_u64() != Some(offset as u64) || items.len() > PAGE_SIZE {
-            return Err(INVALID);
-        }
-        self.truncated = ((offset + items.len()) as u64) < total;
-        if self.truncated && items.is_empty() {
-            return Err(INVALID);
-        }
+        let (items, next) = page(data, offset, PAGE_SIZE)?;
+        self.next = next;
         for item in items {
             let Some(id) = item["id"].as_str().filter(|id| valid_playlist_id(id)) else {
                 continue;
             };
-            let name: String = item["name"]
-                .as_str()
-                .unwrap_or_default()
-                .trim()
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(128)
-                .collect();
-            if name.is_empty() || !seen.insert(id.to_owned()) {
-                continue;
+            if let Some(name) = display_name(item)
+                && seen.insert(id.to_owned())
+            {
+                self.playlists.push(Playlist {
+                    id: id.to_owned(),
+                    name,
+                });
             }
-            self.playlists.push(Playlist {
-                id: id.to_owned(),
-                name,
-            });
         }
         Ok(items.len())
+    }
+
+    fn extend(&mut self, mut page: Self) {
+        let seen: HashSet<_> = self.playlists.iter().map(|p| p.id.as_str()).collect();
+        page.playlists.retain(|p| !seen.contains(p.id.as_str()));
+        self.playlists.extend(page.playlists);
+        self.next = page.next;
+        self.error = None;
     }
 }
 
@@ -123,15 +157,40 @@ struct Update {
     library: Outcome<Option<Library>>,
 }
 
+#[derive(PartialEq, Eq)]
+enum Operation {
+    Consent,
+    Session,
+    MorePlaylists,
+    Songs,
+    Play,
+}
+
+enum Reply {
+    Account(Update),
+    MorePlaylists(Library),
+    Songs(tracks::Page),
+    Played,
+}
+
 struct Job {
+    operation: Operation,
     cancel: Arc<AtomicBool>,
-    thread: JoinHandle<Outcome<Update>>,
+    thread: JoinHandle<Outcome<Reply>>,
+}
+
+impl Job {
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+        self.thread.thread().unpark();
+    }
 }
 
 #[derive(Default)]
 pub struct Spotify {
     session: Option<Session>,
     library: Library,
+    selection: tracks::Selection,
     job: Option<Job>,
     message: &'static str,
     client: String,
@@ -142,20 +201,53 @@ pub struct Spotify {
 impl Spotify {
     /// Only an explicit account action can open the browser or loopback listener.
     pub fn connect(&mut self, client_id: &str) -> Outcome<()> {
+        self.authorize(client_id, false)
+    }
+
+    pub fn connect_playback(&mut self, client_id: &str) -> Outcome<()> {
+        self.cancel_loading();
+        self.authorize(client_id, true)
+    }
+
+    fn authorize(&mut self, client_id: &str, playback: bool) -> Outcome<()> {
         self.ensure_idle()?;
         let client_id = client_id.trim();
+        if playback && !self.client.is_empty() && client_id != self.client {
+            return Err("Use your connected Spotify client ID.");
+        }
         let login = oauth::Login::new(client_id)?;
-        let url = login.url();
-        self.disconnect()?;
+        let url = login.url(playback);
+        // A declined permission upgrade must leave the existing read grant usable.
+        if !playback {
+            self.disconnect()?;
+        }
         self.client = client_id.into();
-        self.start(true, move |client, cancel| {
-            renewal::accept(client, &login.authorize(cancel)?, false, cancel)
+        self.account(Operation::Consent, true, move |client, cancel| {
+            let data = login.authorize(cancel)?;
+            if playback
+                && ![
+                    PLAYBACK_SCOPE,
+                    "playlist-read-private",
+                    "playlist-read-collaborative",
+                ]
+                .iter()
+                .all(|scope| has_scope(&data, scope))
+            {
+                return Err("Spotify did not grant playlist and playback access.");
+            }
+            renewal::accept(client, &data, false, cancel)
         })?;
         if let Err(error) = oauth::open(&url) {
-            self.cancel();
+            if let Some(job) = &self.job {
+                job.cancel();
+            }
             return Err(error);
         }
-        self.message = "Approve playlist access in your browser.";
+        self.message = if playback {
+            "Approve playback control in your browser."
+        } else {
+            "Approve playlist access in your browser."
+        };
         Ok(())
     }
 
@@ -171,7 +263,7 @@ impl Spotify {
     fn renew(&mut self, load_library: bool) {
         self.retry = None;
         self.session = None;
-        self.message = match self.start(load_library, |client, cancel| {
+        self.message = match self.account(Operation::Session, load_library, |client, cancel| {
             renewal::accept(client, &renewal::renew(client, cancel)?, true, cancel)
         }) {
             Ok(()) => "Reconnecting to Spotify…",
@@ -180,14 +272,17 @@ impl Spotify {
     }
 
     pub fn refresh(&mut self) -> Outcome<()> {
+        self.cancel_loading();
         self.ensure_idle()?;
         if !self.connected() && self.remembered {
             self.renew(true);
             return Ok(());
         }
-        let session = self.session.take().ok_or("Connect Spotify first.")?;
+        let session = self.active_session()?;
         let remembered = self.remembered;
-        self.start(true, move |_, _| Ok((session, remembered)))?;
+        self.account(Operation::Session, true, move |_, _| {
+            Ok((session, remembered))
+        })?;
         self.message = "Loading playlists…";
         Ok(())
     }
@@ -200,41 +295,104 @@ impl Spotify {
         }
     }
 
-    fn start(
+    pub fn busy_loading(&self) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| matches!(job.operation, Operation::MorePlaylists | Operation::Songs))
+    }
+
+    // A user click takes priority over speculative pagination. Only read-only
+    // workers may be detached. They cannot commit to the vault or alter playback.
+    fn cancel_loading(&mut self) {
+        if self.busy_loading()
+            && let Some(job) = self.job.take()
+        {
+            job.cancel();
+            self.message = self.status();
+        }
+    }
+
+    fn active_session(&self) -> Outcome<Session> {
+        self.ensure_idle()?;
+        self.session
+            .as_ref()
+            .filter(|s| s.expires > Instant::now())
+            .cloned()
+            .ok_or("Connect Spotify first.")
+    }
+
+    pub fn playlist_error(&self) -> Option<&'static str> {
+        self.library.error
+    }
+
+    pub fn has_more_playlists(&self) -> bool {
+        self.connected() && self.library.next.is_some() && self.library.error.is_none()
+    }
+
+    pub fn load_more_playlists(&mut self) -> Outcome<()> {
+        if self.library.next.is_none() && self.library.error.is_some() {
+            return self.refresh();
+        }
+        let session = self.active_session()?;
+        let offset = self.library.next.ok_or("All playlists loaded.")?;
+        self.start_job(Operation::MorePlaylists, move |cancel| {
+            Library::load(&session, offset, cancel).map(Reply::MorePlaylists)
+        })
+        .inspect_err(|&error| self.library.error = Some(error))?;
+        self.library.error = None;
+        self.message = "Loading playlists…";
+        Ok(())
+    }
+
+    fn account(
         &mut self,
+        operation: Operation,
         load_library: bool,
         login: impl FnOnce(&str, &AtomicBool) -> Outcome<(Session, bool)> + Send + 'static,
     ) -> Outcome<()> {
+        let client = self.client.clone();
+        self.start_job(operation, move |cancel| {
+            let (session, remembered) = login(&client, cancel)?;
+            let library = load_library
+                .then(|| Library::load(&session, 0, cancel))
+                .transpose();
+            Ok(Reply::Account(Update {
+                session,
+                remembered,
+                library,
+            }))
+        })
+    }
+
+    fn start_job(
+        &mut self,
+        operation: Operation,
+        work: impl FnOnce(&AtomicBool) -> Outcome<Reply> + Send + 'static,
+    ) -> Outcome<()> {
+        self.ensure_idle()?;
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancel);
-        let client = self.client.clone();
         let thread = thread::Builder::new()
             .name("spotify".into())
-            .spawn(move || {
-                let (session, remembered) = login(&client, &flag)?;
-                let library = load_library
-                    .then(|| Library::load(&session, &flag))
-                    .transpose();
-                Ok(Update {
-                    session,
-                    remembered,
-                    library,
-                })
-            })
+            .spawn(move || work(&flag))
             .map_err(|_| "Could not start the Spotify worker.")?;
-        self.job = Some(Job { cancel, thread });
+        self.job = Some(Job {
+            operation,
+            cancel,
+            thread,
+        });
         Ok(())
     }
 
     fn cancel(&mut self) {
         if let Some(job) = &self.job {
-            job.cancel.store(true, Ordering::Release);
-            job.thread.thread().unpark();
+            job.cancel();
         }
         self.session = None;
         self.retry = None;
         self.remembered = false;
         self.library = Library::default();
+        self.selection = tracks::Selection::default();
         self.client.clear();
         self.message = "Disconnected.";
     }
@@ -260,7 +418,7 @@ impl Spotify {
             self.renew(true);
             return true;
         }
-        if self.session.is_some() && !self.connected() {
+        if !self.busy() && self.session.is_some() && !self.connected() {
             if self.remembered {
                 // A token renewal alone doesn't need another download of up to 500 playlists.
                 self.renew(false);
@@ -275,17 +433,58 @@ impl Spotify {
         };
         let result = job.thread.join().unwrap_or(Err("Spotify worker stopped."));
         if !job.cancel.load(Ordering::Acquire) {
-            self.message = match result {
-                Ok(update) => self.accept(update),
-                Err(error) => self.failed(error),
-            };
+            self.message = self.complete(job.operation, result);
         }
         true
+    }
+
+    fn complete(&mut self, operation: Operation, result: Outcome<Reply>) -> &'static str {
+        match result {
+            Ok(Reply::Account(update)) => {
+                if operation != Operation::Consent {
+                    return self.accept(update);
+                }
+                // Browser consent may select a different account. Never reuse private rows.
+                let requested = self.selection.playlist.take();
+                self.selection = tracks::Selection::default();
+                self.library = Library::default();
+                self.retry = None;
+                let status = self.accept(update);
+                if let Some(id) = requested
+                    && self.connected()
+                {
+                    return match self.load_tracks(&id) {
+                        Ok(()) => self.message,
+                        Err(message) => message,
+                    };
+                }
+                status
+            }
+            Ok(Reply::Songs(page)) => self.selection.accept(page),
+            Ok(Reply::MorePlaylists(batch)) => {
+                self.library.extend(batch);
+                self.status()
+            }
+            Ok(Reply::Played) => "Playback requested on your active Spotify device.",
+            Err(error) => {
+                match operation {
+                    Operation::Session => return self.failed(error),
+                    Operation::Songs => self.selection.error = Some(error),
+                    Operation::MorePlaylists => self.library.error = Some(error),
+                    Operation::Play | Operation::Consent => {}
+                }
+                if error == crate::service_web::SPOTIFY_SIGN_IN && operation != Operation::Consent {
+                    return self.failed(error);
+                }
+                error
+            }
+        }
     }
 
     fn failed(&mut self, error: &'static str) -> &'static str {
         use crate::service_web::{NETWORK, SPOTIFY_LIMIT, TIMEOUT};
         self.library = Library::default();
+        self.selection = tracks::Selection::default();
         self.session = None;
         if self.remembered && matches!(error, NETWORK | TIMEOUT | SPOTIFY_LIMIT) {
             let delay = if error == SPOTIFY_LIMIT { 300 } else { 60 };
@@ -301,14 +500,25 @@ impl Spotify {
         self.remembered = update.remembered;
         self.session = Some(update.session);
         match update.library {
-            Err(reason) => return reason,
+            Err(reason) => {
+                if reason == crate::service_web::SPOTIFY_SIGN_IN {
+                    return self.failed(reason);
+                }
+                // A failed refresh must retry the first page, even when older
+                // visible rows came with a continuation offset.
+                self.library.next = None;
+                self.library.error = Some(reason);
+                return reason;
+            }
             Ok(Some(library)) => self.library = library,
             Ok(None) => {}
         }
+        self.status()
+    }
+
+    fn status(&self) -> &'static str {
         if !self.remembered {
             "Connected for this session only."
-        } else if self.library.truncated {
-            "Showing the first 10 pages of playlists."
         } else if self.library.playlists.is_empty() {
             "No available playlists."
         } else {
@@ -351,6 +561,119 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn client() -> Spotify {
+        let mut client = Spotify::default();
+        client.accept(Update {
+            session: Session::parse(&json!({
+                "token_type":"Bearer", "access_token":"synthetic",
+                "expires_in":3600, "scope":"playlist-read-private playlist-read-collaborative"
+            }))
+            .unwrap(),
+            remembered: true,
+            library: Ok(None),
+        });
+        client.selection.playlist = Some("0123456789abcdefghijAB".into());
+        client.selection.next = Some(100);
+        client
+    }
+
+    #[test]
+    fn consent_rejection_keeps_library_and_missing_grants_never_send_commands() {
+        let mut client = client();
+        assert!(!client.can_play());
+        assert!(client.play("0123456789abcdefghijAB", None).is_err());
+        assert!(!client.busy());
+        assert_eq!(
+            client.complete(Operation::Consent, Err("Declined")),
+            "Declined"
+        );
+        assert!(client.remembered() && client.connected() && client.has_more());
+        assert_eq!(client.track_playlist(), Some("0123456789abcdefghijAB"));
+        let data = json!({"scope": "user-modify-playback-state-other"});
+        assert!(!has_scope(&data, PLAYBACK_SCOPE));
+        let grant = json!({"token_type":"Bearer","access_token":"synthetic","expires_in":3600,
+            "scope":"playlist-read-private user-modify-playback-state playlist-read-collaborative"});
+        client.session = Some(Session::parse(&grant).unwrap());
+        assert!(client.can_play());
+        assert!(client.play("invalid", None).is_err());
+        assert!(
+            client
+                .play("0123456789abcdefghijAB", Some("wrong"))
+                .is_err()
+        );
+        assert!(!client.busy());
+    }
+
+    #[test]
+    fn pagination_errors_pause_search_without_forgetting_the_next_offset() {
+        let mut client = client();
+        client.library.next = Some(500);
+        assert!(client.has_more() && client.has_more_playlists());
+        client.complete(Operation::Songs, Err("Offline"));
+        client.complete(Operation::MorePlaylists, Err("Busy"));
+        assert!(!client.has_more() && !client.has_more_playlists());
+        assert_eq!(client.track_error(), Some("Offline"));
+        assert_eq!(client.playlist_error(), Some("Busy"));
+        assert_eq!(client.selection.next, Some(100));
+        assert_eq!(client.library.next, Some(500));
+        assert!(client.remembered() && client.connected());
+        client.accept(Update {
+            session: client.active_session().unwrap(),
+            remembered: true,
+            library: Err("Reload failed"),
+        });
+        assert_eq!(client.library.next, None);
+        assert_eq!(client.playlist_error(), Some("Reload failed"));
+        client.clear_tracks();
+        assert_eq!(client.track_playlist(), None);
+        assert!(client.track_error().is_none());
+        client.complete(Operation::Play, Err(crate::service_web::SPOTIFY_SIGN_IN));
+        assert!(!client.remembered() && !client.connected());
+    }
+
+    #[test]
+    fn cancelled_pages_cannot_repopulate_a_closed_or_replaced_selection() {
+        let mut client = client();
+        client
+            .start_job(Operation::Songs, |_| {
+                Ok(Reply::Songs(tracks::Page {
+                    songs: Vec::new(),
+                    next: Some(200),
+                }))
+            })
+            .unwrap();
+        assert!(client.busy_loading());
+        client.clear_tracks();
+        assert!(!client.busy() && !client.poll());
+        assert!(client.track_playlist().is_none() && !client.has_more());
+        client
+            .start_job(Operation::Play, |_| Ok(Reply::Played))
+            .unwrap();
+        client.cancel_loading();
+        assert!(client.busy() && !client.busy_loading());
+        client.cancel();
+    }
+
+    #[test]
+    fn additional_library_pages_deduplicate_without_rewinding_the_offset() {
+        let mut library = Library::default();
+        let mut next = Library::default();
+        let id = "0123456789abcdefghijAB";
+        let row = json!({"id":id,"name":"First"});
+        library
+            .append(
+                &json!({"items":[row],"offset":0,"total":4}),
+                0,
+                &mut HashSet::new(),
+            )
+            .unwrap();
+        next.append(&json!({"items":[row,{"id":"ABCDEFGHIJ9876543210ab","name":"Next"}],"offset":1,"total":4}),1,&mut HashSet::new()).unwrap();
+        library.extend(next);
+        assert_eq!(library.next, Some(3));
+        assert_eq!(library.playlists.len(), 2);
+        assert_eq!(library.playlists[1].name, "Next");
+    }
+
     #[test]
     fn invalid_tokens_and_expiry_never_reach_headers() {
         let mut body = json!({"token_type":"Bearer","expires_in":3600,"access_token":"abc-123"});
@@ -368,14 +691,16 @@ mod tests {
             session: Some(Session {
                 token: "expired".into(),
                 expires: Instant::now(),
+                playback: false,
             }),
             library: Library {
                 playlists: vec![Playlist {
                     id: "0123456789abcdefghijAB".into(),
                     name: "A".into(),
                 }],
-                truncated: false,
+                ..Library::default()
             },
+            selection: tracks::Selection::default(),
             job: None,
             message: "",
             client: String::new(),
@@ -416,6 +741,7 @@ mod tests {
         let session = || Session {
             token: "synthetic".into(),
             expires: Instant::now() + Duration::from_secs(60),
+            playback: false,
         };
         spotify.accept(Update {
             session: session(),
@@ -424,7 +750,7 @@ mod tests {
         });
         assert_eq!(spotify.playlists().len(), 1);
         spotify
-            .start(false, move |_, _| Ok((session(), true)))
+            .account(Operation::Session, false, move |_, _| Ok((session(), true)))
             .unwrap();
         spotify.cancel();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -448,7 +774,7 @@ mod tests {
         assert_eq!(library.append(&page, 0, &mut seen), Ok(3));
         assert_eq!(library.playlists.len(), 1);
         assert_eq!(library.playlists[0].name, "Testname");
-        assert!(library.truncated);
+        assert_eq!(library.next, Some(3));
         assert!(library.append(&page, 3, &mut seen).is_err());
     }
 }

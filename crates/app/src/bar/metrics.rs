@@ -127,7 +127,7 @@ impl Status {
 
 fn status_hover(v: &mut View, area: Rect, key: &str) {
     let t = v.fade(key, v.over(area));
-    let faint = if v.base > 0x808080 {
+    let faint = if v.light_surface() {
         4. / 15.
     } else {
         13. / 255.

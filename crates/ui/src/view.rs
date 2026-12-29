@@ -386,6 +386,15 @@ impl DrawBuffers {
     }
 }
 
+/// Unset channels follow the active accent, including temporary widget themes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EffectColours {
+    pub underlight: Option<u32>,
+    pub glow: Option<u32>,
+    pub liquid: Option<u32>,
+    pub indicator: Option<u32>,
+}
+
 pub struct View {
     pub media_glow: Option<MediaGlow>,
     pub width: f32,
@@ -401,6 +410,7 @@ pub struct View {
     pub dim: u32,
     pub base: u32,
     pub accent: u32,
+    pub effects: EffectColours,
     pub motion: bool,
     pub system_light: bool,
     pub pressed: Option<Rect>,
@@ -443,6 +453,7 @@ impl View {
             dim: style::DIM,
             base: style::BASE,
             accent: style::ACCENT,
+            effects: EffectColours::default(),
             motion,
             system_light: false,
             pressed: None,
@@ -678,7 +689,7 @@ impl View {
             return;
         };
         self.rect(r, radius, self.base, backing.opacity);
-        let light = self.base > 0x808080;
+        let light = self.light_surface();
         let rim = match (own_theme, light) {
             (true, true) => 145.,
             (true, false) => 51.,
@@ -704,7 +715,7 @@ impl View {
             }
             layer.shadow = backing.shadow * if light { 0.55 } else { 1. };
             if self.motion && matches!(layer.effect, Effect::Pill { .. }) {
-                layer.underlight = Some(self.accent);
+                layer.underlight = Some(self.effects.underlight.unwrap_or(self.accent));
             }
         }
     }
@@ -881,7 +892,7 @@ impl View {
 
     pub fn app_icon(&mut self, r: Rect, id: isize, fallback: impl Into<String>) {
         let name = fallback.into();
-        let invert = self.base > 0x808080 && name.eq_ignore_ascii_case("ChatGPT");
+        let invert = self.light_surface() && name.eq_ignore_ascii_case("ChatGPT");
         self.push(r, Paint::AppIcon(id, name, invert, self.ink))
     }
 
@@ -922,7 +933,7 @@ impl View {
     pub fn ring(&mut self, r: Rect, fraction: f32, glyph: char) {
         self.push(
             r,
-            Paint::Ring(fraction.clamp(0., 1.), self.accent, self.base > 0x808080),
+            Paint::Ring(fraction.clamp(0., 1.), self.accent, self.light_surface()),
         );
         self.icon(r, glyph, r.width * 0.42, self.dim)
     }
@@ -1041,12 +1052,20 @@ impl View {
         self.tween(key, 1, active, self.smooth_ms(), Curve::Ease)
     }
 
+    pub fn light_surface(&self) -> bool {
+        style::bright(self.base)
+    }
+
+    pub fn liquid_colour(&self) -> u32 {
+        self.effects.liquid.unwrap_or(self.accent)
+    }
+
+    pub fn liquid_outline(&self) -> u32 {
+        self.effects.liquid.unwrap_or_else(|| self.accent_text())
+    }
+
     pub fn accent_text(&self) -> u32 {
-        if self.base > 0x808080 {
-            style::mix(self.accent, 0, 0.48)
-        } else {
-            self.accent
-        }
+        style::accent_text(self.accent, self.base)
     }
 
     pub fn press_rect(&mut self, r: Rect, key: &str, scale: f32) -> Rect {
@@ -1107,7 +1126,7 @@ impl View {
         } else {
             self.press_rect(r, key, 0.968)
         };
-        let (hi, faint) = if self.base > 0x808080 {
+        let (hi, faint) = if self.light_surface() {
             (143. / 255., 4. / 15.)
         } else {
             (28. / 255., 13. / 255.)
@@ -1404,6 +1423,27 @@ mod tests {
         v.reset(600., 300., (-1., -1.), false);
         assert_eq!(v.position("dock", 45., 120.), 45.);
         assert!(!v.animating());
+    }
+
+    #[test]
+    fn custom_lights_are_independent_and_reset_between_frames() {
+        let mut view = View::new(600., 300., (-1., -1.), true);
+        let r = Rect::new(0., 0., 180., 44.);
+        view.effects.underlight = Some(0x44f2cc);
+        view.effects.liquid = Some(0xfd825e);
+        view.layer("bar:cpu", r);
+        view.effect(Effect::Pill {
+            hover: true,
+            pressed: false,
+            top: false,
+        });
+        view.glass(r, 22., 0.6, 0.);
+        assert_eq!(view.layers[0].underlight, Some(0x44f2cc));
+        assert_eq!(view.liquid_colour(), 0xfd825e);
+        assert_eq!(view.liquid_outline(), 0xfd825e);
+        view.reset(600., 300., (-1., -1.), true);
+        assert_eq!(view.effects, EffectColours::default());
+        assert_eq!(view.liquid_colour(), view.accent);
     }
 
     #[test]

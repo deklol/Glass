@@ -189,10 +189,10 @@ figure .provider { font-size: .79rem; color: var(--accent) }
 <main>
 <article id="spotify" aria-labelledby="spotify-title">
   <h1 id="spotify-title">Connect Spotify playlists</h1>
-  <p class="intro">Browse up to 500 playlists in Glass and open them in Spotify. For play and pause alone, skip setup and start a track in Spotify desktop.</p>
+  <p class="intro">Browse playlists and search for songs from the taskbar. To use play and pause alone, start a track in Spotify desktop and skip setup.</p>
   <div class="info">
     <svg aria-hidden="true"><use href="#shield"/></svg>
-    <p><strong>Before you start</strong> · To register your own app, use a Spotify Premium account. Spotify limits Personal apps to non-commercial use and up to five approved accounts. If Glass already has a client ID, <a href="#spotify-connect">skip to Connect</a>.</p>
+    <p><strong>Before you start</strong> · To register your own app, use a Spotify Premium account. Spotify limits Personal apps to non-commercial use and up to five additional approved accounts. If Glass already has a client ID, <a href="#spotify-connect">skip to Connect</a>.</p>
   </div>
   <p class="hint">These pictures are examples. Follow the steps in Spotify and Glass. <strong>Never paste a password, token or client secret into Glass.</strong></p>
   <ol role="list">
@@ -245,13 +245,13 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     <li id="spotify-connect">
       <div>
         <h2>Connect in Glass</h2>
-        <p>Right-click the Glass clock. Choose <strong>Settings → Weather and accounts</strong>. If you copied an ID, paste it into <strong>Spotify client ID</strong> and press <strong>Enter</strong> to save it on this PC.</p>
+        <p>Right-click the Glass clock and choose <strong>Settings → Accounts</strong>. Under <strong>Spotify</strong>, paste your public ID into <strong>Spotify client ID</strong> and press <strong>Enter</strong>. If the correct ID is already there, leave it in place.</p>
         <p>Choose <strong>Connect</strong> beside <strong>Spotify playlists</strong>. Glass opens your browser and waits up to two minutes for Spotify to respond.</p>
         <p>In installed Glass, connecting also turns on automatic reconnection for this Windows user. You can turn it off with <strong>Disconnect</strong>.</p>
       </div>
       <figure aria-hidden="true">
         <div class="panel">
-          <div class="row"><svg><use href="#glass"/></svg><b>Weather and accounts</b></div>
+          <div class="row"><svg><use href="#glass"/></svg><b>Accounts</b><span class="muted">Spotify</span></div>
           <div class="row field focus"><span>Spotify client ID</span><span>Enter ↵</span></div>
           <div class="row"><span>Spotify playlists</span><span class="button">Connect</span></div>
           <svg class="pointer"><use href="#pointer"/></svg>
@@ -275,15 +275,17 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     </li>
     <li>
       <div>
-        <h2>Try a playlist</h2>
-        <p>Open the media pill on your Glass bar and select <strong>Playlists</strong>. Type part of a playlist name to filter the list. Select it to open it in Spotify. Press play in Spotify if needed.</p>
-        <p><strong>Refresh</strong> fetches changes. When you reopen Glass, it tries to restore playlist access without opening a browser. If it asks you to sign in again, choose <strong>Connect</strong>.</p>
+        <h2>Choose a playlist or a song</h2>
+        <p>Open <strong>Now Playing → Spotify</strong>. Scroll or use <strong>Search playlists</strong>, then select a playlist. Scroll through the songs or type a title or artist. Use <strong>Load more</strong> for another page. Press <strong>Esc</strong> to clear a search, then again to return to your playlists.</p>
+        <p>To start music from Glass, choose <strong>Enable playback</strong> and review the extra permission in Spotify. This allows playback control. It doesn’t grant playlist editing. You can keep browsing without enabling it.</p>
+        <p>Check which device is active in Spotify. Choose <strong>Play playlist</strong> or select a song to start there. This requires Spotify Premium and an active device. If the device is asleep or a list is unavailable, choose <strong>Open in Spotify</strong>.</p>
       </div>
       <figure aria-hidden="true">
         <div class="panel">
-          <div class="row"><span class="muted">Pinned</span><span class="button">Playlists</span><span class="muted">+ Link</span></div>
-          <div class="field">Filter playlists</div>
-          <div class="row"><svg><use href="#music"/></svg><span>Your playlist</span><span class="provider">Open ↗</span></div>
+          <div class="row"><span class="muted">Auto</span><span class="button">Spotify</span></div>
+          <div class="row"><span>‹ Your playlist</span><span class="button">Play playlist</span></div>
+          <div class="field">Search songs or artists</div>
+          <div class="row"><svg><use href="#music"/></svg><span>Song · Artist</span><span class="provider">▶</span></div>
         </div>
       </figure>
     </li>
@@ -300,12 +302,12 @@ figure .provider { font-size: .79rem; color: var(--accent) }
       <p>Check your internet connection and try again once Spotify is available. If permission expired or was revoked, choose <strong>Connect</strong> and approve access again. To use a different Spotify account, disconnect first and check the account in your browser when you reconnect.</p>
     </details>
     <details>
-      <summary>I just want a playlist shortcut</summary>
-      <p>In Spotify, open the playlist’s menu and choose <strong>Share → Copy link to playlist</strong>. In the Glass player, choose <strong>+ Link</strong>, name the shortcut and select <strong>Paste link → Pin playlist</strong>. This works without connecting the library. Glass saves the playlist ID and the name you chose.</p>
+      <summary>Why can I see a playlist but no songs?</summary>
+      <p>Spotify can list a playlist in your library without making its contents available to apps. This can happen with Spotify editorial playlists, restricted playlists or unavailable tracks. Choose <strong>Open in Spotify</strong> to try the original.</p>
     </details>
     <details>
       <summary>Can I sign in from the player instead?</summary>
-      <p>Yes. Open the media pill and choose <strong>Playlists → Connect</strong>. If the public client ID is blank, copy it from your Spotify app overview, choose <strong>Paste ID</strong>, then <strong>Connect</strong>. Approve access in your browser. You can also save the public ID in <a href="#spotify-connect">Settings</a>.</p>
+      <p>Yes. Open the media pill and choose <strong>Spotify → Connect</strong>. If the public client ID is blank, copy it from your Spotify app overview, choose <strong>Paste ID</strong>, then <strong>Connect</strong>. Approve access in your browser. You can also save the public ID in <a href="#spotify-connect">Settings</a>.</p>
     </details>
     <details>
       <summary>The browser says “connection refused” or “invalid redirect”</summary>
@@ -313,13 +315,13 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     </details>
     <details>
       <summary>I can’t see my playlists</summary>
-      <p>Under <strong>Settings → Bar → Show pills on</strong>, assign <strong>Media and alerts</strong> to a display. Clear the filter in <strong>Playlists</strong>. For a permission error, check you used the right account, the app owner has Premium and your account has access under <strong>User Management</strong> in the developer dashboard. Reconnect after changing permissions.</p>
+      <p>Open <strong>Settings → Pills</strong>. Choose <strong>Customise</strong> beside <strong>Now Playing and alerts</strong> and select <strong>Show on → All</strong>. Clear the filter on the <strong>Spotify</strong> tab. For a permission error, check you used the right account, the app owner has Premium and your account has access under <strong>User Management</strong> in the developer dashboard. Reconnect after changing permissions.</p>
     </details>
     <details>
       <summary>How do I disconnect?</summary>
-      <p>In the player, open <strong>Playlists → Disconnect</strong>. This clears the saved refresh token and stops automatic reconnection. Changing the Spotify client ID also clears the token. To revoke permission at Spotify too, visit <a href="https://www.spotify.com/account/apps/" target="_blank" rel="noopener">Manage apps</a> and choose <strong>Remove Access</strong> for the app you authorised. Pinned shortcuts are separate.</p>
+      <p>In <strong>Settings → Accounts</strong>, select <strong>Disconnect</strong> beside Spotify. This clears the saved refresh token and stops automatic reconnection. Changing the Spotify client ID also clears the token. To revoke permission at Spotify too, visit <a href="https://www.spotify.com/account/apps/" target="_blank" rel="noopener">Manage apps</a> and choose <strong>Remove Access</strong> for the app you authorised. Pinned shortcuts are separate.</p>
     </details>
-    <p class="hint">Spotify documentation · <a href="https://developer.spotify.com/personal/documentation/web-api/concepts/apps" target="_blank" rel="noopener">App registration and limits</a> · <a href="https://developer.spotify.com/personal/documentation/web-api/concepts/redirect_uri" target="_blank" rel="noopener">Redirect addresses</a> · <a href="https://developer.spotify.com/personal/documentation/web-api/concepts/scopes" target="_blank" rel="noopener">Permissions</a> · <a href="https://support.spotify.com/article/spotify-on-other-apps/" target="_blank" rel="noopener">Remove access</a></p>
+    <p class="hint">Spotify documentation · <a href="https://developer.spotify.com/personal/documentation/web-api/concepts/apps" target="_blank" rel="noopener">App registration and limits</a> · <a href="https://developer.spotify.com/personal/documentation/web-api/concepts/redirect_uri" target="_blank" rel="noopener">Redirect addresses</a> · <a href="https://developer.spotify.com/personal/documentation/web-api/concepts/scopes" target="_blank" rel="noopener">Permissions</a> · <a href="https://developer.spotify.com/personal/documentation/web-api/reference/start-a-users-playback" target="_blank" rel="noopener">Playback requirements</a> · <a href="https://support.spotify.com/article/spotify-on-other-apps/" target="_blank" rel="noopener">Remove access</a></p>
   </section>
 </article>
 <article id="discord" aria-labelledby="discord-title">
@@ -380,12 +382,12 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     <li id="discord-connect">
       <div>
         <h2>Connect in Glass</h2>
-        <p>Open Discord desktop and sign in. Right-click the Glass clock, then choose <strong>Settings → Weather and accounts</strong>. If you copied an ID, paste it into <strong>Discord application ID</strong> and press <strong>Enter</strong> to save it on this PC.</p>
+        <p>Open Discord desktop and sign in. Right-click the Glass clock and choose <strong>Settings → Accounts</strong>. Under <strong>Discord voice</strong>, paste your public ID into <strong>Discord application ID</strong> and press <strong>Enter</strong>. If the correct ID is already there, leave it in place.</p>
         <p>Choose <strong>Connect</strong> beside <strong>Discord desktop</strong>. Discord desktop checks your permission. If you already approved this app, it can skip the prompt.</p>
       </div>
       <figure aria-hidden="true">
         <div class="panel">
-          <div class="row"><svg><use href="#glass"/></svg><b>Weather and accounts</b></div>
+          <div class="row"><svg><use href="#glass"/></svg><b>Accounts</b><span class="muted">Discord voice</span></div>
           <div class="row field focus"><span>Discord application ID</span><span>Enter ↵</span></div>
           <div class="row"><span>Discord desktop</span><span class="button">Connect</span></div>
           <svg class="pointer"><use href="#pointer"/></svg>
@@ -436,7 +438,7 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     </details>
     <details>
       <summary>I can’t find the pill or the permission request</summary>
-      <p>In <strong>Settings → Bar → Show pills on</strong>, assign <strong>Discord voice</strong> to a display. Make sure Discord desktop is running under the same Windows account. The browser version can’t answer Glass. Open the pill, choose <strong>Connect</strong> if offered and switch to Discord. Previous consent can skip the prompt.</p>
+      <p>Open <strong>Settings → Pills</strong>. Choose <strong>Customise</strong> beside <strong>Discord voice</strong>, turn on <strong>Show Discord voice</strong> and select <strong>Show on → All</strong>. Make sure Discord desktop is running under the same Windows account. The browser version can’t answer Glass. Open the pill, choose <strong>Connect</strong> if offered and switch to Discord. Previous consent can skip the prompt.</p>
     </details>
     <details>
       <summary>Discord refused access or reported an invalid scope</summary>
@@ -448,7 +450,7 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     </details>
     <details>
       <summary>How do I disconnect without leaving the call?</summary>
-      <p>Choose <strong>Glass Settings → Weather and accounts → Discord desktop → Unlink</strong>. This stops automatic reconnection and voice updates, clears the portraits and leaves your call running. To revoke access at Discord too, go to <strong>User Settings → Authorized Apps</strong>, choose the application you approved and select <strong>Deauthorize</strong>.</p>
+      <p>Choose <strong>Glass Settings → Accounts → Discord desktop → Unlink</strong>. This stops automatic reconnection and voice updates, clears the portraits and leaves your call running. To revoke access at Discord too, go to <strong>User Settings → Authorized Apps</strong>, choose the application you approved and select <strong>Deauthorize</strong>.</p>
     </details>
     <p class="hint">Discord documentation · <a href="https://docs.discord.com/developers/topics/rpc" target="_blank" rel="noopener">Desktop access and testers</a> · <a href="https://docs.discord.com/developers/topics/oauth2" target="_blank" rel="noopener">Authorisation and permissions</a></p>
   </section>

@@ -154,6 +154,7 @@ impl Desktop {
 
     pub(crate) fn open(&mut self, panel: &str) {
         self.review_removal = false;
+        self.selected_pill = None;
         if panel == "settings" && self.panel != panel {
             self.sign_in.refresh();
         }
@@ -201,6 +202,10 @@ impl Desktop {
         self.home.seek_preview = None;
         self.pressed = None;
         self.panel = panel.into();
+        if panel == "player" {
+            self.player
+                .enter(self.media.spotify_only() && !self.local.active());
+        }
         self.clip_history = (panel == "history")
             .then(|| Box::new(crate::panels::history::History::open(&self.cfg)));
         self.settings_search = Default::default();
@@ -261,6 +266,19 @@ impl Desktop {
             {
                 self.changed = true;
                 self.banner(reason);
+                return false;
+            }
+            self.changed = true;
+            return true;
+        }
+        if crate::settings::colour_field(&key) {
+            let value = self.draft.value.trim();
+            if value.is_empty() {
+                self.cfg.reset_colour(&key);
+            } else if glass_ui::style::parse_hex(value).is_some() {
+                self.cfg.set_text(&key, value);
+            } else {
+                self.banner("Use a six-digit colour like #4285FF, or clear the field to reset it.");
                 return false;
             }
             self.changed = true;
@@ -504,6 +522,7 @@ impl Desktop {
                 return Err("The app list is still loading".into());
             }
             "browseExe" => FileKind::App,
+            "importPill" => FileKind::Pill,
             "loadEdition" => FileKind::Edition,
             _ => FileKind::Picture,
         };
@@ -531,6 +550,30 @@ impl Desktop {
                 self.widgets.command(&format!("wd:add:{name}"));
                 self.widgets.command("wd:done");
                 self.widget_change();
+            }
+            "importPill" => {
+                use std::io::Read;
+                let (file, size) = files::open_file(&path, kind)?;
+                let limit = crate::extensions::MAX_BYTES as u64;
+                if size > limit {
+                    return Err("Choose a pill file no larger than 4 KB.".into());
+                }
+                let mut bytes = Vec::with_capacity(size as usize);
+                file.take(limit + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| "Glass could not read this pill file.")?;
+                let (id, new) = self.cfg.import_pill(&bytes)?;
+                if new {
+                    self.gaming.imported(id, &self.cfg);
+                }
+                self.changed = true;
+                self.command("settings:Pills");
+                self.selected_pill = Some(id);
+                self.banner(if new {
+                    "Pill imported. It appears where there is room on the bar."
+                } else {
+                    "Pill updated. Your display settings were kept."
+                });
             }
             "loadEdition" => {
                 self.widgets.load_edition(&path)?;
@@ -646,6 +689,27 @@ impl Desktop {
                     self.banner("Could not start the Windows hidden icons request.");
                 }
             }
+            "customPill" if self.cfg.pill_active(arg) => {
+                if let Some(pill) = self.cfg.custom_pill(arg) {
+                    let target = pill.action();
+                    let source = self.cfg.pill_id(arg);
+                    let panel = if target == "settings:Pills" {
+                        "settings"
+                    } else {
+                        target
+                    };
+                    if self.panel == panel && self.panel_source == source {
+                        self.open("");
+                    } else {
+                        if target == "settings:Pills" {
+                            self.command(target);
+                        } else {
+                            self.open(target);
+                        }
+                        self.panel_source = source;
+                    }
+                }
+            }
             "clockHome" | "trayQuick" => {
                 let (page, source) = if key == "clockHome" {
                     ("home", "status")
@@ -725,7 +789,7 @@ impl Desktop {
             "player" | "hardware" | "gaming" if arg.is_empty() => {
                 self.open(if self.panel == key { "" } else { key });
             }
-            "gaming" => self.changed |= self.gaming.command(arg),
+            "gaming" => self.changed |= self.gaming.command(arg, &self.cfg),
             "openDiscord" if self.cfg.pill_active("discord") => {
                 self.open(if self.panel == "discord" {
                     ""
@@ -776,7 +840,7 @@ impl Desktop {
                 let result = if arg == "connect" {
                     let id = self.cfg.text("discordApp");
                     if id.is_empty() {
-                        self.command("settings:Weather and accounts");
+                        self.command("settings:Accounts");
                         self.banner("Add your application ID. Open the Discord guide for help.");
                         return;
                     }
@@ -827,14 +891,14 @@ impl Desktop {
                 }
             }
             "device" => self.device_command(arg),
-            "pickColor" | "pickStripColor" => {
-                let field = if key == "pickColor" {
-                    "accent"
-                } else {
-                    "stripColor"
+            "pickColor" | "pickStripColor" if self.panel == "settings" => {
+                let field = match (key, arg) {
+                    ("pickStripColor", _) => "stripColor",
+                    (_, "") => "accent",
+                    (_, id) if crate::settings::colour_field(id) => id,
+                    _ => return,
                 };
-                let rgb = u32::from_str_radix(self.cfg.text(field).trim_start_matches('#'), 16)
-                    .unwrap_or(0);
+                let rgb = crate::settings::colours::preview(&self.cfg, field, self.light_mode);
                 match files::pick_color(rgb) {
                     Ok(Some(color)) => {
                         self.cfg.set_text(field, &format!("#{color:06x}"));
@@ -846,6 +910,57 @@ impl Desktop {
                     }
                 }
             }
+            "resetColour" if self.panel == "settings" && crate::settings::colour_field(arg) => {
+                self.cfg.reset_colour(arg);
+                self.changed = true;
+            }
+            "clearColours" if self.panel == "settings" => {
+                crate::settings::colours::clear(&mut self.cfg);
+                self.changed = true;
+            }
+            "openReleases" if self.panel == "settings" => {
+                let releases = glass_platform::public_web::PublicUrl::parse(
+                    "https://github.com/deklol/Glass/releases",
+                );
+                if let Some(url) = releases
+                    && url.open().is_ok()
+                {
+                    self.open("");
+                } else {
+                    self.banner("Could not open the Glass releases page in your browser.");
+                }
+            }
+            "copyPill" if self.panel == "settings" => {
+                if glass_platform::clipboard::copy_selection(crate::extensions::TEMPLATE) {
+                    self.banner("Pill template copied. Save it as a .json file to customise it.");
+                } else {
+                    self.banner("Clipboard busy. Try copying the template again.");
+                }
+            }
+            "importPill" if self.panel == "settings" => {
+                if let Err(message) = self.file(action) {
+                    self.banner(message);
+                }
+            }
+            "removePill"
+                if self.panel == "settings"
+                    && self.selected_pill == Some(arg)
+                    && self.query.is_empty() =>
+            {
+                if self.cfg.remove_pill(arg) {
+                    self.gaming.forget(arg);
+                    self.changed = true;
+                    self.command("settings:Pills");
+                    self.banner("Pill removed. Your JSON file is unchanged.");
+                }
+            }
+            "configurePill" => {
+                if let Some(id) = self.cfg.pill_id(arg) {
+                    self.command("settings:Pills");
+                    self.selected_pill = Some(id);
+                }
+            }
+            "allPills" if self.panel == "settings" => self.command("settings:Pills"),
             "dockMissing" => self.banner(format!("{arg} · Unavailable")),
             "wd" if let Some(date) = arg.strip_prefix("events:") => {
                 self.open("home");
@@ -904,7 +1019,7 @@ impl Desktop {
                     self.banner("File Explorer could not open this search.")
                 }
             }
-            "picture" if !self.overlay => {
+            "picture" if self.panel == "widget:wallpaper" => {
                 self.choose_wallpaper(arg);
                 self.open("");
             }
@@ -1006,7 +1121,7 @@ impl Desktop {
                 self.query.clear();
                 self.selected = 0;
                 self.scroll = 0.;
-                if self.panel == "settings" {
+                if matches!(self.panel.as_str(), "settings" | "player") {
                     self.draft.begin("");
                     self.focus_field("query");
                 }
@@ -1649,8 +1764,17 @@ impl Desktop {
                 self.focus = None;
             } else if self.review_removal {
                 self.command("cancelRemoval")
-            } else if self.panel == "settings" && !self.query.is_empty() {
+            } else if !self.query.is_empty()
+                && (self.panel == "settings"
+                    || self.panel == "player"
+                        && self.player.accepts_text()
+                        && self.player.submit() != Some("connect"))
+            {
                 self.command("clear")
+            } else if self.panel == "player" && self.player.browsing_tracks() {
+                self.command("music:library")
+            } else if self.panel == "settings" && self.selected_pill.is_some() {
+                self.command("allPills")
             } else if self.mixer_close.take().is_some() {
                 self.focus = None;
             } else if self.widgets.active() {
@@ -2471,11 +2595,129 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "offscreen pill and settings navigation with Windows text metrics"]
+    fn trial_pill_routes_colours_and_banner_fallback() {
+        use glass_ui::view::{Application, View};
+        let mut d = Desktop::new();
+        d.cfg = crate::settings::Settings::default();
+        let draw = |desktop: &mut Desktop| {
+            let mut view = View::new(2560., 1440., (-1., -1.), false);
+            view.collect_access = true;
+            desktop.draw(&mut view);
+        };
+        let (id, _) = d
+            .cfg
+            .import_pill(crate::extensions::TEMPLATE.as_bytes())
+            .unwrap();
+        let action = format!("customPill:{id}");
+        draw(&mut d);
+        assert!(d.actions.iter().any(|h| h.action == action));
+        d.command(&action);
+        assert_eq!(d.panel, "widget:network");
+        assert_eq!(d.panel_source, Some(id));
+        draw(&mut d);
+        assert!(
+            d.actions
+                .iter()
+                .any(|h| h.action == "configurePill:network")
+        );
+        d.command("configurePill:network");
+        assert_eq!(PAGES[d.page], "Pills");
+        assert_eq!(d.selected_pill, Some("network"));
+        d.command("configurePill:discord");
+        draw(&mut d);
+        assert!(d.actions.iter().any(|h| h.action == "settings:Accounts"));
+        d.command("settings:Accounts");
+        assert!(d.selected_pill.is_none());
+        assert_eq!(PAGES[d.page], "Accounts");
+        d.command("settings:Weather");
+        assert_eq!(PAGES[d.page], "Weather");
+        d.command("settings:Appearance");
+        d.command("set:palette:Lagoon");
+        d.focus_field("edit:accent");
+        assert!(d.save_field());
+        assert!(d.cfg.colour_override("accent").is_none());
+        d.focus_field("edit:glowColor");
+        d.draft.begin("#52AB71");
+        assert!(d.save_field());
+        assert_eq!(d.cfg.colour_override("glowColor"), Some("#52AB71"));
+        d.command("resetColour:glowColor");
+        assert!(d.cfg.colour_override("glowColor").is_none());
+        assert_eq!(d.cfg.text("palette"), "Lagoon");
+        d.command(&format!("configurePill:{id}"));
+        d.command(&format!("removePill:{id}"));
+        assert!(d.cfg.custom_pill(id).is_none() && d.selected_pill.is_none());
+        d.command("close");
+        d.notify("Glass", "visible");
+        assert!(d.toast.is_some());
+        d.command("set:display.pill:None");
+        d.notify("Glass", "hidden");
+        assert!(d.toast.is_none());
+        assert_eq!(d.notice.as_ref().unwrap().0, "hidden");
+    }
+
+    #[test]
+    #[ignore = "offscreen Spotify tab and keyboard navigation using synthetic saved playlists"]
+    fn trial_spotify_opens_playlists_directly_and_esc_clears_search() {
+        use glass_ui::view::{Application, View};
+        let mut d = Desktop::new();
+        d.cfg = crate::settings::Settings::default();
+        let pins = serde_json::json!([
+            {"id":"0123456789abcdefghijkl","name":"Morning"},
+            {"id":"abcdefghijkl0123456789","name":"Evening"}
+        ]);
+        d.player = player::Player::restore(Some(&pins));
+        let draw = |d: &mut Desktop| {
+            let mut v = View::new(1920., 1080., (-1., -1.), false);
+            v.collect_access = true;
+            d.draw(&mut v);
+            assert!(!d.player.spotify.busy());
+            assert!(d.actions.iter().all(|h| !matches!(
+                h.action.as_str(),
+                "music:pinned" | "music:add" | "music:save"
+            )));
+            d.actions
+                .iter()
+                .filter(|h| h.action.starts_with("music:external:"))
+                .count()
+        };
+        d.open("player");
+        assert_eq!(draw(&mut d), 0);
+        let spotify = d
+            .actions
+            .iter()
+            .find(|h| h.action == "music:only")
+            .unwrap()
+            .clone();
+        let (x, y) = (spotify.rect.x + 6., spotify.rect.y + 6.);
+        d.input(Event::Down(Some(spotify.clone()), x, y, None));
+        d.input(Event::Up(Some(spotify), x, y));
+        assert_eq!(draw(&mut d), 2);
+        d.focus_field("query");
+        for c in "even".chars() {
+            d.input(Event::Text(c));
+        }
+        assert_eq!(draw(&mut d), 1);
+        assert!(
+            d.actions
+                .iter()
+                .any(|h| h.action == "music:external:abcdefghijkl0123456789")
+        );
+        d.input(Event::Key(Key::Escape, false, false));
+        assert_eq!(draw(&mut d), 2);
+        assert_eq!(d.panel, "player");
+        d.command("close");
+        d.open("player");
+        assert_eq!(draw(&mut d), 2);
+        assert_eq!(d.player.save(), pins);
+    }
+
+    #[test]
     #[ignore = "offscreen account navigation without authentication"]
     fn trial_account_setup_rejects_bad_edits_and_waits_for_an_id() {
         let mut d = Desktop::new();
         d.cfg = crate::settings::Settings::default();
-        d.command("settings:Weather and accounts");
+        d.command("settings:Accounts");
         d.command("discord:connect");
         assert_eq!(d.panel, "settings");
         assert!(!d.discord.snapshot().connecting && !d.cfg.enabled("discordLink"));
@@ -2483,7 +2725,7 @@ mod tests {
         assert_eq!(d.panel, "player");
         assert_eq!(d.player.submit(), Some("connect"));
         assert!(d.query.is_empty() && !d.player.spotify.busy());
-        d.command("settings:Weather and accounts");
+        d.command("settings:Accounts");
         for (key, id) in [
             ("discordApp", "123456789012345678"),
             ("spotifyApp", "abcdef0123456789abcdef0123456789"),
@@ -2512,7 +2754,7 @@ mod tests {
         d.open("discord");
         d.command("discord:unlink");
         assert!(d.cfg.enabled("discordLink"));
-        d.command("settings:Weather and accounts");
+        d.command("settings:Accounts");
         d.query = "unlink discord".into();
         let mut view = View::new(1920., 1080., (-1., -1.), false);
         d.draw(&mut view);
@@ -2555,7 +2797,7 @@ mod tests {
         let v = draw(&mut d);
         assert_eq!(d.scroll, 0.);
         assert!(v.accessible.iter().any(|a| a.role == Role::Toggle
-            && a.name == "Spotify controls"
+            && a.name == "Playback buttons in Now Playing"
             && a.hit.action == "toggle:spotify"));
         d.input(Event::Key(Key::Tab, false, false));
         draw(&mut d);
@@ -2618,7 +2860,11 @@ mod tests {
             let pill = desktop.panel_rect(owner).unwrap();
             if action == "player" {
                 assert_eq!(panel.key, "panel:player");
-                assert!(desktop.actions.iter().any(|h| h.action == "music:library"));
+                assert!(desktop.actions.iter().any(|h| h.action == "music:only"));
+                assert!(desktop.actions.iter().all(|h| !matches!(
+                    h.action.as_str(),
+                    "music:add" | "music:pinned" | "music:save"
+                )));
                 assert!(
                     !desktop
                         .actions

@@ -406,7 +406,7 @@ impl Samples {
         v.layer(format!("tip:{key}"), r);
         v.preview_motion(r, anchor);
         let opacity =
-            (cfg.number("tint") as f32 / 100.).max(if v.base > 0x808080 { 0.76 } else { 0.77 });
+            (cfg.number("tint") as f32 / 100.).max(if v.light_surface() { 0.76 } else { 0.77 });
         let shadow = cfg.number("shadow") as f32 / 100.;
         v.glass(r, 18., opacity, shadow);
         v.hit(r, "inside");
@@ -507,7 +507,7 @@ impl Samples {
         let opacity = if cfg.text("background") == "Solid" {
             1.
         } else {
-            (cfg.number("tint") as f32 / 100.).max(if v.base > 0x808080 { 0.76 } else { 0.77 })
+            (cfg.number("tint") as f32 / 100.).max(if v.light_surface() { 0.76 } else { 0.77 })
         };
         let mut depth = 0.;
         for window in &mut self.windows {

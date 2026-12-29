@@ -219,6 +219,7 @@ fn geometry(
             }
             "wallpaper" => 30. + 2. * pad,
             "screen" => 23. + 2. * pad + glass_platform::text_width("0000:00", 13., false).ceil(),
+            _ if let Some(custom) = cfg.custom_pill(id) => custom.width(pad),
             _ => crate::insights::pill_width(cfg, id),
         };
         let h = if id == "pill" && !cfg.enabled("equal") {
@@ -256,7 +257,7 @@ fn fit(
         let floor = (190. + 2. * num("padding")).min(voice.1);
         voice.1 = (voice.1 - over.min(crate::panels::discord::LABEL_SHRINK)).max(floor);
     }
-    for id in [
+    for id in crate::extensions::SLOTS.into_iter().rev().chain([
         "github",
         "screen",
         "wallpaper",
@@ -269,7 +270,7 @@ fn fit(
         "memory",
         "cpu",
         "hardware",
-    ] {
+    ]) {
         if total(&parts) * minimum <= avail {
             break;
         }
@@ -450,7 +451,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
         &status,
         &mut meters,
     );
-    // If every visible group is disabled everywhere, keep a route back to Bar settings.
+    // With every pill hidden, keep its display controls reachable.
     if d.bar.is_empty()
         && d.cfg
             .visible_order(d.tray_count() > 0)
@@ -460,7 +461,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
         let y = if d.top() { edge } else { v.height - edge - 32. };
         let button = Rect::new((v.width - 32.) / 2., y, 32., 32.);
         v.layer("bar:recover", button);
-        v.tool(button, '\u{e713}', "settings:Bar");
+        v.tool(button, '\u{e713}', "settings:Pills");
     }
     d.layout =
         (!d.panel.is_empty() && d.panel != "overflow").then(|| crate::panels::placement(d, v));
@@ -508,6 +509,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
             "discord" => "openDiscord".into(),
             "tray" => "trayQuick".into(),
             "status" => "clockHome".into(),
+            _ if cfg.custom_pill(name).is_some() => format!("customPill:{name}"),
             _ => format!("widget:{name}"),
         };
         let hover = v.over(r) && name != "apps";
@@ -529,8 +531,12 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
         if cfg.text("background") == "Wallpaper" {
             v.blur = None
         }
-        let base = v.base;
-        if name == "pill"
+        let (base, ink, dim) = (v.base, v.ink, v.dim);
+        if let Some(tint) = cfg.pill_colour(name) {
+            v.base = tint;
+            v.ink = glass_ui::style::readable(ink, tint);
+            v.dim = glass_ui::style::readable(dim, tint);
+        } else if name == "pill"
             && cfg.enabled("album")
             && let Some(tint) = visible_track(d).and_then(|track| track.tint)
         {
@@ -548,12 +554,11 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
             && media_visible(d)
         {
             v.media_glow = Some(glass_ui::view::MediaGlow {
-                color: v.accent,
+                color: v.effects.glow.unwrap_or(v.accent),
                 radius,
                 intensity: cfg.number("mediaPulseStrength") as f32 * 0.01,
             });
         }
-        v.base = base;
         v.blur = saved_blur;
         v.hit(r, action);
         match name.as_str() {
@@ -602,8 +607,12 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
                     v.icon(r, '\u{EB9F}', 19. * scale, v.ink);
                 }
             }
+            _ if let Some(custom) = cfg.custom_pill(name) => {
+                v.page(r, scale, |v, r| custom.draw(d, v, r));
+            }
             _ => {}
         }
+        (v.base, v.ink, v.dim) = (base, ink, dim);
         let wave = Wave::new(origin, r, range, d.top());
         for layer in &mut v.layers[start..] {
             layer.wave = Some(wave);
@@ -710,7 +719,11 @@ fn launcher(
             v.rect(
                 marker,
                 1.5 * scale,
-                if active { v.accent_text() } else { v.dim },
+                if active {
+                    v.effects.indicator.unwrap_or_else(|| v.accent_text())
+                } else {
+                    v.dim
+                },
                 1.,
             );
         }

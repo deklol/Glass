@@ -2,17 +2,19 @@
 use super::{Kind, Row, Settings};
 use Control::*;
 
-pub const PAGES: [&str; 12] = [
+pub const PAGES: [&str; 14] = [
     "General",
     "Appearance",
     "Backgrounds",
     "Bar",
+    "Pills",
     "Home panel",
     "Start and search",
     "Notifications",
     "Shortcuts",
     "AI limits",
-    "Weather and accounts",
+    "Accounts",
+    "Weather",
     "Privacy",
     "About",
 ];
@@ -23,13 +25,13 @@ pub(crate) const ISLANDS: [(&str, &str); 16] = [
     ("disk", "Disks"),
     ("network", "Network"),
     ("apps", "App launcher"),
-    ("pill", "Media and alerts"),
+    ("pill", "Now Playing and alerts"),
     ("status", "Clock and status"),
     ("tray", "Tray icons"),
     ("ai", "AI limits"),
     ("github", "GitHub"),
     ("screen", "Screen time"),
-    ("wallpaper", "Wallpaper"),
+    ("wallpaper", "Preview wallpaper"),
     ("weather", "Weather"),
     ("hardware", "Hardware monitor"),
     ("chatgpt", "ChatGPT"),
@@ -42,7 +44,7 @@ pub(crate) const WIDGETS: [(&str, &str, i32); 4] = [
     ("paper", "News", 76),
 ];
 pub const WALLPAPERS: &[&str] = &["Ronda", "Dawn", "Glow", "Bloom"];
-const PILL_DISPLAYS: &[&str] = &["All", "Primary", "Secondary", "None"];
+pub(super) const PILL_DISPLAYS: &[&str] = &["All", "Primary", "Secondary", "None"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Control {
@@ -55,16 +57,55 @@ pub(super) enum Control {
     Action(&'static str),
     Pills,
     Widgets,
-    Islands,
-    Displays,
+    Directory,
 }
 
 type Field = (&'static str, &'static str, Control);
+const NOW_PLAYING: &[Field] = &[
+    ("spotify", "Playback buttons in Now Playing", Toggle(true)),
+    ("", "Audio glow", Heading),
+    (
+        "mediaPulse",
+        "Light up Now Playing with audio",
+        Toggle(true),
+    ),
+    (
+        "mediaPulseStrength",
+        "Audio glow intensity (%)",
+        Range(0, 100, 80),
+    ),
+    ("mediaBands", "Analyse bass, mids and treble", Toggle(false)),
+    (
+        "mediaFollowPlayer",
+        "Prefer Now Playing for audio glow",
+        Toggle(true),
+    ),
+    (
+        "settings:Appearance",
+        "Glow and highlight colours",
+        Action("Appearance"),
+    ),
+    (
+        "settings:Home panel",
+        "Player, playlists and audio files",
+        Action("Home panel"),
+    ),
+    (
+        "settings:Notifications",
+        "Alerts in this pill",
+        Action("Notifications"),
+    ),
+    (
+        "settings:Accounts",
+        "Spotify connection",
+        Action("Accounts"),
+    ),
+];
 const FORMS: [&[Field]; PAGES.len()] = [
     &[
         ("", "Basics", Heading),
-        ("name", "What to call you", Text("")),
-        ("scale", "Interface size", Range(75, 130, 100)),
+        ("name", "Display name in Start and greetings", Text("")),
+        ("scale", "Taskbar and menu size", Range(75, 130, 100)),
         ("clock", "Clock", Choice(&["12 h", "24 h"], 0)),
         ("monday", "Week starts on Monday", Toggle(true)),
         ("game", "Gaming mode", Toggle(false)),
@@ -73,24 +114,50 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ("", "Preview", Heading),
         ("showTools", "Preview controls", Toggle(true)),
         ("game", "Fullscreen layout", Action("Preview")),
-        ("suspend", "Return to the desktop", Action("Quit preview")),
+        (
+            "suspend",
+            "Hide Glass and pause local audio",
+            Action("Pause preview"),
+        ),
         ("", "Layout", Heading),
-        ("reset", "Start over", Action("Reset layout")),
+        ("reset", "Restore default layout", Action("Reset layout")),
     ],
     &[
-        ("", "Glass", Heading),
+        ("", "Theme and colours", Heading),
         (
             "settings:Backgrounds",
             "Pill and widget opacity",
             Action("Backgrounds"),
         ),
-        ("theme", "Theme", Choice(&["Dark", "Light", "System"], 0)),
+        (
+            "theme",
+            "Colour mode",
+            Choice(&["Dark", "Light", "System"], 0),
+        ),
+        (
+            "palette",
+            "Colour palette",
+            Choice(super::colours::PALETTES, 0),
+        ),
+        (
+            "",
+            "Your custom colours stay in place when you switch palettes. Reset a colour with its arrow or restore all palette colours below.",
+            Note,
+        ),
+        (
+            "clearColours",
+            "Restore palette colours",
+            Action("Reset colours"),
+        ),
+        ("", "Surfaces", Heading),
+        ("surfaceColor", "Glass colour", Text("")),
+        ("textColor", "Text colour", Text("")),
         (
             "background",
             "Background",
             Choice(&["Live", "Wallpaper", "Solid"], 0),
         ),
-        ("tint", "Tint", Range(30, 95, 58)),
+        ("tint", "Glass opacity", Range(30, 95, 58)),
         ("blur", "Backdrop blur", Range(0, 54, 28)),
         ("shadow", "Drop shadow strength", Range(0, 140, 65)),
         (
@@ -103,14 +170,24 @@ const FORMS: [&[Field]; PAGES.len()] = [
                 0,
             ),
         ),
-        ("accent", "Custom colour", Text("#f4b489")),
+        ("accent", "Custom accent", Text("#f4b489")),
+        ("", "Effect colours", Heading),
+        ("underlightColor", "Light under hovered pills", Text("")),
+        ("glowColor", "Now Playing audio glow", Text("")),
+        ("liquidColor", "Thumbnail and Alt+Tab highlight", Text("")),
+        ("indicatorColor", "Active app indicator", Text("")),
+        (
+            "",
+            "Select a colour square or enter #RRGGBB. Glass adjusts text contrast for readability.",
+            Note,
+        ),
         ("", "Motion", Heading),
         ("switchBlur", "Alt + Tab blur intensity", Range(0, 100, 32)),
         ("switchTint", "Alt + Tab tint strength", Range(0, 100, 55)),
-        ("style", "Character", Choice(&["Springy", "Calm"], 0)),
+        ("style", "Animation style", Choice(&["Springy", "Calm"], 0)),
         (
             "speed",
-            "Speed",
+            "Animation speed",
             Choice(&["Relaxed", "Normal", "Snappy"], 1),
         ),
         ("animate", "Animations", Toggle(true)),
@@ -128,13 +205,17 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ("scrollTitle", "Scroll long titles", Toggle(true)),
         ("scrollSpeed", "Title scroll speed", Range(10, 60, 24)),
         ("album", "Colour from the album cover", Toggle(true)),
-        ("reveal", "Bar arrival", Action("Replay")),
+        ("reveal", "Taskbar entrance", Action("Replay")),
         ("wallpaper", "Wallpaper", Choice(WALLPAPERS, 0)),
         ("customWall", "Wallpaper", Action("Browse…")),
     ],
     &[
         ("", "Background opacity", Heading),
-        ("unifiedOpacity", "Use one opacity for all", Toggle(false)),
+        (
+            "unifiedOpacity",
+            "Override all pill and widget backgrounds",
+            Toggle(false),
+        ),
         ("sharedOpacity", "All pills and widgets", Range(0, 100, 58)),
         (
             "",
@@ -151,6 +232,11 @@ const FORMS: [&[Field]; PAGES.len()] = [
     ],
     &[
         ("", "Layout", Heading),
+        (
+            "settings:Pills",
+            "Pill visibility and displays",
+            Action("Choose pills"),
+        ),
         ("preset:equal", "Style presets", Action("Equal heights")),
         ("preset:original", "Style presets", Action("Original")),
         (
@@ -164,15 +250,27 @@ const FORMS: [&[Field]; PAGES.len()] = [
             "Alignment",
             Choice(&["Left", "Centre", "Right"], 1),
         ),
-        ("floating", "Floating panels", Toggle(false)),
+        (
+            "floating",
+            "Open panels with a gap from the bar",
+            Toggle(false),
+        ),
         (
             "hide",
-            "Hide by itself",
+            "Hide the taskbar",
             Choice(&["Never", "When in the way", "Always"], 0),
         ),
-        ("reserve", "Keep space for the bar", Toggle(true)),
+        (
+            "reserve",
+            "Centre pills in the Windows taskbar space",
+            Toggle(true),
+        ),
         ("", "Taskbar glass", Heading),
-        ("stripEnabled", "Frost the wallpaper strip", Toggle(true)),
+        (
+            "stripEnabled",
+            "Frost the area behind the bar",
+            Toggle(true),
+        ),
         ("stripBlur", "Taskbar blur intensity", Range(0, 100, 48)),
         ("stripTint", "Taskbar tint strength", Range(0, 100, 24)),
         (
@@ -182,26 +280,30 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ),
         ("", "Pill sizes", Heading),
         ("equal", "Equal heights", Toggle(true)),
-        ("size", "All heights", Range(32, 72, 44)),
-        ("pillHeight", "Media pill height", Range(32, 86, 46)),
-        ("pillWidth", "Media pill width", Range(0, 460, 0)),
+        ("size", "Pill height", Range(32, 72, 44)),
+        ("pillHeight", "Now Playing height", Range(32, 86, 46)),
+        ("pillWidth", "Now Playing width", Range(0, 460, 0)),
         ("padding", "Horizontal padding", Range(2, 32, 20)),
-        ("spacing", "Gap between pills", Range(0, 34, 8)),
+        ("spacing", "Space between pills", Range(0, 34, 8)),
         ("edge", "Distance from edge", Range(0, 54, 8)),
         ("radius", "Corner radius", Range(0, 38, 24)),
         ("uniform", "Equal meter widths", Toggle(false)),
-        ("units", "Meter width", Range(132, 232, 154)),
+        ("units", "Width of each meter", Range(132, 232, 154)),
         ("", "Apps", Heading),
         ("iconSize", "App icon size", Range(16, 44, 26)),
         ("slot", "Icon spacing", Range(26, 72, 42)),
         ("magnify", "Magnify icons", Toggle(true)),
         ("zoom", "Magnification", Range(105, 170, 140)),
-        ("labels", "Show names while pointing", Toggle(true)),
-        ("middle", "Middle-click to close an app", Toggle(false)),
+        (
+            "labels",
+            "Show names for Start and inactive apps",
+            Toggle(true),
+        ),
+        ("middle", "Middle-click to close a window", Toggle(false)),
         ("quick:Tray", "Tray icons", Action("Choose")),
         ("restoreApps", "Hidden apps", Action("Show all")),
         ("", "Monitors", Heading),
-        ("both", "On every screen", Toggle(true)),
+        ("both", "Show the bar on every display", Toggle(true)),
         (
             "role",
             "Preview",
@@ -209,40 +311,47 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ),
         (
             "screenMode",
-            "Open apps",
+            "Windows shown on each bar",
             Choice(&["All", "All on main", "Only its own"], 0),
         ),
-        ("", "Show pills on", Displays),
-        ("", "Islands", Islands),
-        ("disk", "Disks", Choice(&["Free space", "Used"], 0)),
+    ],
+    &[
+        ("", "Custom pills", Heading),
+        ("importPill", "Pill template", Action("Import pill")),
+        ("copyPill", "Pill template", Action("Copy template")),
+        (
+            "",
+            "Save the template as a .json file, edit it and import it here. Importing the same name updates that pill. Up to eight custom pills.",
+            Note,
+        ),
+        ("", "On the taskbar", Directory),
+        ("", "Pill layout", Heading),
+        (
+            "settings:Bar",
+            "Height, spacing and corners",
+            Action("Open Bar"),
+        ),
+        (
+            "settings:Backgrounds",
+            "All background opacities",
+            Action("Backgrounds"),
+        ),
     ],
     &[
         ("", "Shown in Home", Heading),
-        ("media", "Music", Toggle(true)),
-        (
-            "mediaPulse",
-            "Light up Now Playing with audio",
-            Toggle(true),
-        ),
-        (
-            "mediaPulseStrength",
-            "Audio glow intensity (%)",
-            Range(0, 100, 80),
-        ),
-        ("mediaBands", "Analyse bass, mids and treble", Toggle(false)),
-        (
-            "mediaFollowPlayer",
-            "Prefer Now Playing for audio glow",
-            Toggle(true),
-        ),
-        ("timer", "Timer", Toggle(true)),
-        ("focus", "Timer length", Range(1, 120, 25)),
+        ("media", "Show media in Home and Now Playing", Toggle(true)),
+        ("timer", "Show focus timer", Toggle(true)),
+        ("focus", "Default focus time", Range(1, 120, 25)),
         ("stash", "Stash", Toggle(true)),
         ("tasks", "To-do", Toggle(true)),
         ("notifications", "Notifications", Toggle(true)),
         ("calendar", "Calendar", Toggle(true)),
-        ("", "Player", Heading),
-        ("spotify", "Spotify controls", Toggle(true)),
+        ("", "Playback", Heading),
+        (
+            "configurePill:pill",
+            "Now Playing audio glow",
+            Action("Customise"),
+        ),
         ("player", "Player and playlists", Action("Open")),
         ("loadAudio", "Local audio", Action("Choose file")),
         ("home", "Open Home", Action("Open")),
@@ -253,15 +362,14 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ("recent", "Recent apps", Toggle(true)),
         ("allApps", "All apps", Toggle(true)),
         ("start", "Start menu", Action("Open Start")),
-        ("clearRecent", "Recent app history", Action("Clear")),
+        ("clearRecent", "Recent apps in Glass", Action("Clear")),
     ],
     &[
-        ("", "In the pill", Heading),
-        ("quiet", "Do not disturb", Toggle(false)),
-        ("inPill", "Show in the pill", Toggle(true)),
-        ("seconds", "Shown for", Range(2, 15, 5)),
+        ("", "Now Playing alerts", Heading),
+        ("inPill", "Show alerts in Now Playing", Toggle(true)),
+        ("seconds", "Show alerts for", Range(2, 15, 5)),
         ("notification", "Notification", Action("Test")),
-        ("sampleShot", "Screenshot", Action("Test flight")),
+        ("sampleShot", "Screenshot animation", Action("Preview")),
         ("", "Windows alerts · This session", Heading),
         ("alertsOn", "App names only", Action("Allow")),
         ("alertsOff", "Stop and clear Windows alerts", Action("Stop")),
@@ -270,9 +378,9 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ("", "While Glass is running", Heading),
         ("altKey", "Use Glass for Alt + Tab", Toggle(true)),
         ("", "While Glass has focus", Heading),
-        ("startKey", "Start and search", Toggle(true)),
+        ("startKey", "Open Start and search", Toggle(true)),
         ("quickKey", "Quick settings", Toggle(true)),
-        ("clipsKey", "Preview stash", Toggle(true)),
+        ("clipsKey", "Open Stash", Toggle(true)),
         ("", "Close · Esc", Heading),
         ("", "Preview controls · F1", Heading),
         (
@@ -296,12 +404,12 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ),
         (
             "",
-            "Check recent Codex threads, previews, usage and resets. Select a thread to show its title. Live status loads titles when Codex starts. Choose screens under Bar.",
+            "Check recent Codex threads, previews, usage and resets. Select a thread to show its title. Live status loads titles when Codex starts. Choose displays under Pills.",
             Note,
         ),
         ("", "Codex usage", Heading),
-        ("aiNumber", "Numbers", Choice(&["Left", "Used"], 0)),
-        ("aiDetail", "On the bar", Choice(&["Rings", "Text"], 0)),
+        ("aiNumber", "Usage percentage", Choice(&["Left", "Used"], 0)),
+        ("aiDetail", "Usage display", Choice(&["Rings", "Text"], 0)),
         ("widget:ai", "Usage limits", Action("View")),
         (
             "",
@@ -339,11 +447,21 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ),
         (
             "",
-            "Enter public IDs only and press Enter. Installed Glass protects Spotify sign-in on this PC to reconnect after restart. Disconnect removes it. Playback controls work without playlist access.",
+            "Enter a public client ID and press Enter. Connect allows browsing. In a playlist, Enable playback adds permission to play songs on your active Spotify Premium device. Disconnect clears the saved sign-in.",
             Note,
         ),
-        ("", "Weather", Heading),
-        ("themeCity", "Town", Text("")),
+        ("", "GitHub", Heading),
+        ("githubUser", "GitHub username", Text("")),
+        ("widget:github", "Public activity", Action("Open")),
+        (
+            "",
+            "Only public activity is shown. Refresh sends the username to GitHub. No sign-in is needed.",
+            Note,
+        ),
+    ],
+    &[
+        ("", "Forecast location", Heading),
+        ("themeCity", "Town or city", Text("")),
         ("temp", "Temperature", Choice(&["°C", "°F"], 0)),
         ("widget:weather", "Local weather", Action("Open")),
         (
@@ -351,51 +469,56 @@ const FORMS: [&[Field]; PAGES.len()] = [
             "Refresh sends your town to Open-Meteo. Weather by Open-Meteo, locations by GeoNames. Free service for non-commercial use.",
             Note,
         ),
-        ("", "GitHub", Heading),
-        ("githubUser", "Public username", Text("")),
-        ("widget:github", "Public activity", Action("Open")),
-        (
-            "",
-            "Refresh sends this public username to GitHub and retrieves the latest page of public events.",
-            Note,
-        ),
-        ("home", "Local calendar", Action("Open Home")),
     ],
     &[
-        ("", "On this PC", Heading),
-        ("", "News and market refresh · On request", Heading),
-        ("", "Clipboard monitoring · Off", Heading),
+        ("", "Clipboard and captures", Heading),
         (
             "history",
             "Clipboard history · ShareX and Windows",
             Action("Open"),
         ),
+        ("clearClips", "Clear Stash items", Action("Clear")),
+        ("clearWindows", "Preview windows", Action("Close all")),
         (
             "storage",
             "Settings and lists · Local settings file",
             Heading,
         ),
-        ("clearClips", "Temporary stash", Action("Clear")),
-        ("clearWindows", "Temporary windows", Action("Close all")),
         (
             "",
             "Meters, the clock and timers use this PC. Local audio, custom wallpaper and Stash stay in this session. Windows alerts need a packaged build and your permission.",
             Note,
         ),
+        ("", "Online services", Heading),
         (
             "",
-            "Loading a web feed contacts its provider. Using a relay shares the feed address. Spotify playlists require a separate sign-in.",
+            "Refreshing news and markets contacts the selected providers. A relay receives the feed address. Glass can cache up to 8 MB of public news pictures.",
             Note,
         ),
+        (
+            "",
+            "Manage Discord, Spotify and public GitHub activity in Accounts. Choose your forecast location in Weather.",
+            Note,
+        ),
+        ("settings:Accounts", "Accounts", Action("Open")),
+        ("settings:Weather", "Weather", Action("Open")),
     ],
     &[
         ("", "Glass", Heading),
-        ("", "About this build", Heading),
-        ("guide", "Controls and limits", Action("Open guide")),
-        ("", "Interaction reference · Smooth 0.5.0", Heading),
-        ("", "Runtime · Rust", Heading),
-        ("", "Automatic updates · Off", Heading),
-        ("suspend", "Exit this preview", Action("Quit preview")),
+        ("", "Updates", Heading),
+        ("openReleases", "GitHub releases", Action("View updates")),
+        (
+            "",
+            "Sign in to GitHub with repository access to see published versions. Compare the version above, then use the signed Glass Setup to update. Nothing installs automatically.",
+            Note,
+        ),
+        ("", "Help and exit", Heading),
+        ("guide", "Controls and shortcuts", Action("Open guide")),
+        (
+            "suspend",
+            "Pause the windowed preview",
+            Action("Pause preview"),
+        ),
         ("quit", "Exit Glass", Action("Quit")),
         (
             "",
@@ -409,7 +532,11 @@ pub(super) fn control(key: &str) -> Option<Control> {
     // Sort references once. Stable sorting preserves the first form's default
     // when multiple pages expose the same value.
     static INDEX: std::sync::LazyLock<Box<[&Field]>> = std::sync::LazyLock::new(|| {
-        let mut fields: Vec<_> = FORMS.iter().flat_map(|page| page.iter()).collect();
+        let mut fields: Vec<_> = FORMS
+            .iter()
+            .flat_map(|page| page.iter())
+            .chain(NOW_PLAYING)
+            .collect();
         fields.sort_by_key(|field| field.0);
         fields.dedup_by_key(|field| field.0);
         fields.into_boxed_slice()
@@ -418,6 +545,7 @@ pub(super) fn control(key: &str) -> Option<Control> {
         return super::island(id).then_some(Choice(PILL_DISPLAYS, 0));
     }
     match key {
+        "disk" => Some(Choice(&["Free space", "Used"], 0)),
         "discordLink" | "spotifyLink" => Some(Toggle(false)),
         "playerVolume" => Some(Range(0, 100, 76)),
         "codes" | "updates" => Some(Toggle(false)),
@@ -446,6 +574,10 @@ impl Row {
         match self.key.as_str() {
             "accounts:library" if self.label == "Saved Spotify connection" => return "Playlists",
             "system:startup" => return "Open Windows",
+            key if key.starts_with("configurePill:") => return "Customise",
+            key if key.starts_with("removePill:") => return "Remove",
+            "allPills" => return "Back",
+            key if key.starts_with("settings:") && key[9..] == self.label => return "Open",
             "uninstall" => return "Review",
             "cancelRemoval" => return "Cancel",
             "confirmRemoval" => return "Exit and open",
@@ -455,6 +587,7 @@ impl Row {
         FORMS
             .iter()
             .flat_map(|page| page.iter())
+            .chain(NOW_PLAYING)
             .find_map(|&(key, label, field)| match field {
                 Action(button) if self.key == key && self.label == label => Some(button),
                 _ => None,
@@ -473,8 +606,16 @@ impl Settings {
         let Some(fields) = FORMS.get(page) else {
             return Vec::new();
         };
+        self.form_rows(fields, has_tray)
+    }
+
+    pub(super) fn media_rows(&self) -> Vec<Row> {
+        self.form_rows(NOW_PLAYING, false)
+    }
+
+    fn form_rows(&self, fields: &[Field], has_tray: bool) -> Vec<Row> {
         let mut rows = Vec::with_capacity(fields.len());
-        for &(key, mut label, field) in *fields {
+        for &(key, mut label, field) in fields {
             match key {
                 "accounts:library" if self.enabled("spotifyLink") => {
                     label = "Saved Spotify connection"
@@ -482,6 +623,13 @@ impl Settings {
                 "accounts:disconnect" if !self.enabled("spotifyLink") => continue,
                 "discord:unlink" if !self.enabled("discordLink") => continue,
                 "discord:connect" if self.enabled("discordLink") => continue,
+                "mediaPulseStrength" | "mediaBands" if !self.enabled("mediaPulse") => continue,
+                "seconds" if !self.enabled("inPill") => continue,
+                "mediaFollowPlayer"
+                    if !self.enabled("mediaPulse") || !self.enabled("mediaBands") =>
+                {
+                    continue;
+                }
                 "scrollSpeed" if !self.enabled("scrollTitle") => continue,
                 "sharedOpacity" if !self.enabled("unifiedOpacity") => continue,
                 "reserve" if self.text("hide") != "Never" => continue,
@@ -490,7 +638,7 @@ impl Settings {
                 "units" if !self.enabled("uniform") => continue,
                 "zoom" if !self.enabled("magnify") => continue,
                 "restoreApps" if !self.has_items("hidden") => continue,
-                "role" if !self.enabled("both") => continue,
+                "role" | "screenMode" if !self.enabled("both") => continue,
                 _ => {}
             }
             let kind = match field {
@@ -508,7 +656,7 @@ impl Settings {
                 kind,
                 unavailable: match key {
                     "discord:connect" if !self.shows_pill("discord", None) => {
-                        Some("Choose a display for Discord voice in Bar first")
+                        Some("Choose a display for Discord voice under Pills first")
                     }
                     "clearWindows" => Some("No preview windows"),
                     "altKey" if glass_platform::diagnostics::trial_alt_tab() == Some(false) => {
@@ -526,26 +674,10 @@ impl Settings {
                 })
             };
             match field {
-                Displays => {
-                    let choices = if self.enabled("both") {
-                        PILL_DISPLAYS
-                    } else {
-                        &["All", "None"]
-                    };
-                    for id in self.visible_order(has_tray) {
-                        if let Some((_, title)) = ISLANDS.iter().find(|(k, _)| *k == id) {
-                            rows.push(Row {
-                                key: format!("display.{id}"),
-                                label: (*title).into(),
-                                kind: Kind::Choice(choices),
-                                unavailable: None,
-                            });
-                        }
-                    }
-                }
+                Directory => self.pill_directory(&mut rows, has_tray),
                 Pills => {
                     for id in self.visible_order(has_tray) {
-                        if let Some((_, title)) = ISLANDS.iter().find(|(k, _)| *k == id) {
+                        if let Some(title) = self.pill_name(id) {
                             opacity(id, title);
                         }
                     }
@@ -553,18 +685,6 @@ impl Settings {
                 Widgets => {
                     for (id, title, _) in WIDGETS {
                         opacity(id, title);
-                    }
-                }
-                Islands => {
-                    for (id, title) in ISLANDS {
-                        if !matches!(id, "apps" | "pill" | "status" | "tray") {
-                            rows.push(Row {
-                                label: title.into(),
-                                unavailable: None,
-                                key: format!("island:{id}"),
-                                kind: Kind::Toggle,
-                            });
-                        }
                     }
                 }
                 _ => {}

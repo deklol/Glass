@@ -1,10 +1,13 @@
-//! Bounded WinHTTP for the fixed native OAuth endpoints. No automatic redirects or cookies.
+//! Bounded WinHTTP for fixed service endpoints. No automatic redirects or cookies.
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::Value;
 use std::{
     ffi::c_void,
     ptr::{null, null_mut},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use windows::{
@@ -24,6 +27,8 @@ pub(crate) const DISCORD_LIMIT: &str = "Discord rate limit reached. Retrying lat
 pub(crate) const DISCORD_REJECTED: &str = "Discord rejected the request. Connect again.";
 pub(crate) const SPOTIFY_LIMIT: &str = "Spotify rate limit reached. Try again later.";
 pub(crate) const SPOTIFY_REVOKED: &str = "Spotify authorisation expired. Connect again.";
+pub(crate) const SPOTIFY_SIGN_IN: &str = "Spotify rejected the sign-in. Connect again.";
+static SPOTIFY_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
 const CRYPTO: &str = "Windows could not secure the sign-in.";
 
 pub(crate) fn random_token() -> Outcome<String> {
@@ -97,6 +102,24 @@ impl Handle {
         unsafe { WinHttpSetOption(Some(self.0), option, Some(&value.to_ne_bytes())) }
             .map_err(|_| NETWORK)
     }
+
+    fn header_number(&self, header: u32) -> Option<u32> {
+        let mut value = 0u32;
+        let mut size = size_of::<u32>() as u32;
+        // SAFETY: Numeric queries write one DWORD into the caller's live value slot.
+        unsafe {
+            WinHttpQueryHeaders(
+                self.0,
+                header | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some((&raw mut value).cast()),
+                &mut size,
+                null_mut(),
+            )
+        }
+        .ok()
+        .map(|()| value)
+    }
 }
 
 impl Drop for Handle {
@@ -113,6 +136,16 @@ pub(crate) enum Endpoint<'a> {
         offset: usize,
         limit: usize,
     },
+    SpotifyItems {
+        token: &'a str,
+        id: &'a str,
+        offset: usize,
+        limit: usize,
+    },
+    SpotifyPlay {
+        token: &'a str,
+        body: &'a str,
+    },
     DiscordToken(&'a str),
     DiscordAvatar {
         id: &'a str,
@@ -121,6 +154,33 @@ pub(crate) enum Endpoint<'a> {
 }
 
 impl<'a> Endpoint<'a> {
+    fn spotify_api(&self) -> bool {
+        matches!(
+            self,
+            Self::SpotifyPlaylists { .. } | Self::SpotifyItems { .. } | Self::SpotifyPlay { .. }
+        )
+    }
+
+    fn spotify_status(&self, status: u32) -> Outcome<()> {
+        match (self, status) {
+            (Self::SpotifyPlay { .. }, 204) => Ok(()),
+            (Self::SpotifyPlay { .. }, 200 | 400) => Err("Spotify could not play this selection."),
+            (Self::SpotifyPlay { .. }, 403) => {
+                Err("Playback blocked. Check Premium and device access.")
+            }
+            (Self::SpotifyPlay { .. }, 404) => {
+                Err("Start music on a Spotify device, then try again.")
+            }
+            (Self::SpotifyItems { .. }, 403 | 404) => {
+                Err("Songs unavailable here. Open the playlist in Spotify.")
+            }
+            (Self::SpotifyItems { .. }, 400) => {
+                Err("Spotify rejected the playlist. Refresh and try again.")
+            }
+            _ => spotify_status(status),
+        }
+    }
+
     pub fn send(self, deadline: Instant, cancel: &AtomicBool) -> Outcome<Vec<u8>> {
         let check = || {
             if cancel.load(Ordering::Acquire) {
@@ -132,6 +192,14 @@ impl<'a> Endpoint<'a> {
             }
         };
         check()?;
+        if self.spotify_api()
+            && SPOTIFY_RETRY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|until| Instant::now() < until)
+        {
+            return Err(SPOTIFY_LIMIT);
+        }
         let form_post = |host, path: &str, form: &'a str| {
             (
                 host,
@@ -164,6 +232,30 @@ impl<'a> Endpoint<'a> {
                 format!("Authorization: Bearer {token}\r\n"),
                 None,
                 1024 * 1024,
+            ),
+            Self::SpotifyItems {
+                token,
+                id,
+                offset,
+                limit,
+            } => (
+                w!("api.spotify.com"),
+                w!("GET"),
+                HSTRING::from(format!(
+                    "/v1/playlists/{id}/items?limit={limit}&offset={offset}\
+                    &fields=offset,total,items(is_local,item(id,type,name,is_local,is_playable,artists(name)))"
+                )),
+                format!("Authorization: Bearer {token}\r\n"),
+                None,
+                1024 * 1024,
+            ),
+            Self::SpotifyPlay { token, body } => (
+                w!("api.spotify.com"),
+                w!("PUT"),
+                HSTRING::from("/v1/me/player/play"),
+                format!("Authorization: Bearer {token}\r\nContent-Type: application/json\r\n"),
+                Some(body.as_bytes()),
+                0,
             ),
         };
         let headers: Vec<u16> = headers.encode_utf16().collect();
@@ -221,24 +313,24 @@ impl<'a> Endpoint<'a> {
             WinHttpReceiveResponse(request.0, null_mut()).map_err(|_| NETWORK)?;
             (session, connection, request)
         };
-        let mut status = 0u32;
-        let mut size = std::mem::size_of::<u32>() as u32;
-        // SAFETY: Numeric query writes one DWORD into the caller's live status slot.
-        unsafe {
-            WinHttpQueryHeaders(
-                request.0,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                none,
-                Some((&raw mut status).cast()),
-                &mut size,
-                null_mut(),
-            )
+        let status = request
+            .header_number(WINHTTP_QUERY_STATUS_CODE)
+            .ok_or(NETWORK)?;
+        if self.spotify_api() && status == 429 {
+            // Pause both quota and rate-limit errors. Never replay playback requests.
+            let seconds = request
+                .header_number(WINHTTP_QUERY_RETRY_AFTER)
+                .unwrap_or(60)
+                .max(1);
+            *SPOTIFY_RETRY.lock().unwrap_or_else(|e| e.into_inner()) =
+                Instant::now().checked_add(Duration::from_secs(seconds.into()));
+            return Err(SPOTIFY_LIMIT);
         }
-        .map_err(|_| NETWORK)?;
         let token_error = matches!(self, Self::SpotifyToken(_)) && status == 400;
         match self {
             _ if token_error => {}
-            Self::SpotifyToken(_) | Self::SpotifyPlaylists { .. } => spotify_status(status)?,
+            Self::SpotifyToken(_) => spotify_status(status)?,
+            _ if self.spotify_api() => self.spotify_status(status)?,
             _ if status == 429 => return Err(DISCORD_LIMIT),
             _ if status == 408 || (500..=599).contains(&status) => return Err(NETWORK),
             _ if status != 200 => return Err(DISCORD_REJECTED),
@@ -288,7 +380,7 @@ fn spotify_status(status: u32) -> Outcome<()> {
         200 => Ok(()),
         300..=399 => Err("Blocked a Spotify redirect."),
         400 => Err("Spotify rejected the request. Check the client ID and redirect URI."),
-        401 => Err("Spotify rejected the sign-in. Connect again."),
+        401 => Err(SPOTIFY_SIGN_IN),
         403 => Err("This Spotify account lacks playlist access."),
         408 | 500..=599 => Err(NETWORK),
         429 => Err(SPOTIFY_LIMIT),
@@ -318,6 +410,32 @@ mod tests {
         assert!(spotify_status(200).is_ok());
         for status in [204, 301, 302, 303, 307, 308, 401, 403, 429, 500] {
             assert!(spotify_status(status).is_err());
+        }
+    }
+
+    #[test]
+    fn playback_needs_no_content_and_has_its_own_device_errors() {
+        let play = Endpoint::SpotifyPlay {
+            token: "",
+            body: "",
+        };
+        let songs = Endpoint::SpotifyItems {
+            token: "",
+            id: "",
+            offset: 0,
+            limit: 100,
+        };
+        assert!(play.spotify_status(204).is_ok());
+        assert!(play.spotify_status(200).is_err());
+        assert!(songs.spotify_status(204).is_err());
+        assert!(songs.spotify_status(200).is_ok());
+        assert!(play.spotify_status(404).unwrap_err().contains("device"));
+        assert!(play.spotify_status(403).unwrap_err().contains("Premium"));
+        assert!(songs.spotify_status(404).unwrap_err().contains("playlist"));
+        for endpoint in [play, songs] {
+            assert_eq!(endpoint.spotify_status(401), Err(SPOTIFY_SIGN_IN));
+            assert_eq!(endpoint.spotify_status(429), Err(SPOTIFY_LIMIT));
+            assert!(endpoint.spotify_status(307).is_err());
         }
     }
 }

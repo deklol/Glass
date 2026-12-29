@@ -195,7 +195,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
         } else {
             v.layer(format!("panel:{}", d.panel), r);
             v.effect(effect);
-            let minimum = if v.base > 0x808080 {
+            let minimum = if v.light_surface() {
                 0.76_f32
             } else {
                 0.77_f32
@@ -235,11 +235,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
                         .monitor
                         .draw(v, r, d.scroll, d.cfg.enabled("island:hardware"))
                 }
-                "gaming" => {
-                    d.max_scroll =
-                        d.gaming
-                            .draw(v, r, d.scroll, d.cfg.enabled("game"), d.game_active)
-                }
+                "gaming" => d.max_scroll = d.gaming.draw(v, r, d.scroll, &d.cfg, d.game_active),
                 "player" => player::draw(d, v, r),
                 "quick:Mixer" => mixer::draw(d, v, r),
                 "switch" => switcher::draw(d, v, r),

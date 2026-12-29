@@ -2,7 +2,7 @@ use super::walls;
 use crate::{
     bar::start_icon::draw as mark,
     desktop::Desktop,
-    settings::{Draft, Kind, PAGES, Row, Settings},
+    settings::{Draft, Kind, PAGES, Row, Settings, colour_field, colours},
 };
 use glass_platform::{alerts::Status, startup::Status as Startup};
 use glass_ui::{
@@ -11,11 +11,11 @@ use glass_ui::{
 };
 
 const ICONS: [char; PAGES.len()] = [
-    '\u{E713}', '\u{E790}', '\u{ECA5}', '\u{E8A9}', '\u{E80F}', '\u{E721}', '\u{EA8F}', '\u{E765}',
-    '\u{E945}', '\u{E753}', '\u{EA18}', '\u{E946}',
+    '\u{E713}', '\u{E790}', '\u{ECA5}', '\u{E8A9}', '\u{E8A5}', '\u{E80F}', '\u{E721}', '\u{EA8F}',
+    '\u{E765}', '\u{E945}', '\u{E779}', '\u{E753}', '\u{EA18}', '\u{E946}',
 ];
 const BRAND: f32 = 50.;
-const TAB: f32 = 40.;
+const TAB: f32 = 38.;
 
 #[derive(Default)]
 pub(crate) struct Search {
@@ -64,6 +64,9 @@ impl Session {
                     } else {
                         "Listening for this session"
                     });
+                }
+                "alertsOn" if self.startup == Startup::Portable => {
+                    row.unavailable = Some("Windows alerts require installed Glass")
                 }
                 "alertsOff" if self.alerts == Status::Off => {
                     row.unavailable = Some("Listening is off")
@@ -144,7 +147,7 @@ impl Search {
         query.clone_into(&mut self.query);
         self.session = Some(session);
         self.rows.clear();
-        let query = query.to_lowercase();
+        let query = query.to_lowercase().replace("colour", "color");
         let mut terms: Vec<_> = query
             .split(|c: char| c.is_whitespace() || matches!(c, '+' | '-'))
             .filter(|piece| !piece.is_empty())
@@ -156,7 +159,22 @@ impl Search {
         for (i, page) in PAGES.iter().enumerate() {
             let mut group = page.to_string();
             let mut shown = false;
-            for mut row in session.rows(cfg, i) {
+            let mut rows = session.rows(cfg, i);
+            if *page == "Pills" {
+                for id in crate::settings::ISLANDS
+                    .into_iter()
+                    .map(|p| p.0)
+                    .chain(cfg.custom_pills().map(|p| p.0))
+                {
+                    if id == "tray" && !session.tray {
+                        continue;
+                    }
+                    rows.extend(cfg.pill_rows(id).into_iter().filter(|row| {
+                        row.key != "allPills" && !row.key.starts_with("removePill:")
+                    }));
+                }
+            }
+            for mut row in rows {
                 if row.kind == Kind::Heading {
                     group = format!("{page} · {}", row.label);
                     shown = false;
@@ -176,7 +194,7 @@ impl Search {
                     _ if row.key.starts_with("opacity:") => text.push_str(" opacity reset"),
                     _ => {}
                 }
-                let text = text.to_lowercase();
+                let text = text.to_lowercase().replace("colour", "color");
                 if !terms.iter().all(|term| text.contains(term)) {
                     continue;
                 }
@@ -185,7 +203,9 @@ impl Search {
                     self.rows.push(row);
                     continue;
                 }
-                if row.kind == Kind::Action && !actions.insert(row.key.clone()) {
+                if (row.kind == Kind::Action || row.key.starts_with("opacity:"))
+                    && !actions.insert(row.key.clone())
+                {
                     continue;
                 }
                 if !shown {
@@ -401,7 +421,11 @@ pub fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
         review = removal_rows(d.remove_via_setup);
         &review
     } else if browsing {
-        page = session.rows(&d.cfg, d.page);
+        page = if let Some(id) = d.selected_pill {
+            d.cfg.pill_rows(id)
+        } else {
+            session.rows(&d.cfg, d.page)
+        };
         &page
     } else {
         d.settings_search.update(&d.cfg, query, session);
@@ -442,7 +466,8 @@ fn desktop_rows(rows: &mut Vec<Row>) {
             row.label = "Exit Glass".into();
             true
         }
-        "showTools" | "clearWindows" | "sampleShot" => false,
+        "showTools" | "clearWindows" | "sampleShot" | "role" | "wallpaper" | "customWall" => false,
+        "" if row.label == "Preview controls · F1" => false,
         "game" if row.kind == Kind::Action => false,
         "" if row.label == "Preview" => {
             row.label = "Desktop".into();
@@ -483,11 +508,15 @@ fn hint(row: &Row) -> Option<&'static str> {
             "Restore the Windows taskbar and Alt + Tab."
         }
         "quit" => "Your Windows taskbar stays unchanged.",
-        "reset" => "Keeps your notes and pins.",
+        "reset" => "Restores bar layout and colours. Keeps notes, pins and imported pills.",
         "unifiedOpacity" => "Turn off to restore individual settings.",
-        "floating" => "Keep icons still when panels open",
+        "floating" => "Keep neighbouring pills still when a panel opens.",
+        "hide" => "When in the way hides the bar when any window is maximised.",
         "equal" => "Keep every group at the same height",
         "pillWidth" => "Zero fits the contents",
+        "mediaPulse" => {
+            "Requires media, animations and a visible background. Calm motion turns off the glow."
+        }
         "mediaPulseStrength" => "Beat response on the Now Playing pill. Zero turns off the glow.",
         "mediaBands" => {
             "Local playback analysis while visible. No microphone or saved audio. Off uses the output meter."
@@ -495,18 +524,35 @@ fn hint(row: &Row) -> Option<&'static str> {
         "mediaFollowPlayer" => {
             "Band analysis follows the playing app, including its tabs. When idle or off, all output counts, including calls."
         }
-        "stripEnabled" => "Blur and tint only on screens with a maximised or full-screen app.",
+        "stripEnabled" => {
+            "Blur the taskbar space on screens with a maximised window. Full-screen video hides the bar."
+        }
         "switchBlur" | "switchTint" => "Relative to the theme on the live window switcher.",
-        "slot" => "Centre to centre",
+        "slot" => "Distance from the centre of one app icon to the next.",
         "reserve" => {
             "Centre the bar in the available Windows strip. Turn off for manual edge spacing."
         }
-        "both" => "Filter open apps by display. Single displays always show all apps.",
+        "both" => "Turn off to keep Glass on your primary display.",
         "role" => "Windowed simulation only. Desktop bars use the actual screen.",
-        "spotify" => "Hover over the speaker for volume when the player supports it.",
+
         "loadAudio" => "Choose local tracks for this session.",
         "start" => "Right-click an app to pin it or remove it from Start.",
-        "quiet" => "Alerts still appear as banners and in Home.",
+        "inPill" => {
+            "Glass uses banners when this is off or Now Playing is hidden. Windows notifications stay unchanged."
+        }
+        "screenMode" => {
+            "Show all windows, show all on the primary display, or show each display’s own windows."
+        }
+        "spotify" => "Show playback controls for Spotify, browsers and other media players.",
+        "openReleases" => "Opens the private Glass repository in your browser.",
+        "palette" => "Each palette has light and dark colours.",
+        "importPill" => "Import a local JSON file or copy the starter text to your clipboard.",
+        _ if row.key.starts_with("display.") => {
+            "None hides this pill and stops work used only by it."
+        }
+        _ if row.key.starts_with("pillColor.") => {
+            "Overrides this pill’s background. Reset to use the theme."
+        }
         "sampleShot" => "Uses the preview wallpaper without taking a screen capture.",
         "alertsOn" => {
             "Requires a packaged build and Windows permission. No message bodies are shown or saved."
@@ -587,7 +633,10 @@ impl<'a> Line<'a> {
             }
             Kind::Note => (0., 34. + extra),
             Kind::Toggle | Kind::Startup(_) => (39., 22.),
-            Kind::Text => ((room * 0.43).max(120.), 32.),
+            Kind::Text => (
+                (room * 0.43).max(if colour_field(&row.key) { 164. } else { 120. }),
+                32.,
+            ),
             Kind::Range(..) => (
                 if compact {
                     room
@@ -618,7 +667,9 @@ impl<'a> Line<'a> {
                             step - 2.
                         }
                     } else {
-                        segment_width(item, compact, swatches).min(room - 6.)
+                        (segment_width(item, compact, swatches)
+                            + if row.key == "palette" { 17. } else { 0. })
+                        .min(room - 6.)
                     };
                     let new_row = icons && index >= 5 && (index - 5).is_multiple_of(columns);
                     if x > 3. && (x + w + 3. > room || new_row) {
@@ -741,7 +792,7 @@ fn range_label(key: &str, value: i32) -> String {
         "scale" | "tint" | "shadow" | "zoom" | "sharedOpacity" | "stripBlur" | "stripTint"
         | "switchBlur" | "switchTint" | "mediaPulseStrength" => "%",
         "seconds" => " sec",
-        "scrollSpeed" => " DIP/s",
+        "scrollSpeed" => " px/s",
         "focus" => " min",
         _ if key.starts_with("opacity:") => "%",
         _ => "px",
@@ -813,7 +864,11 @@ fn choice(v: &mut View, r: Rect, line: &Line<'_>, cfg: &Settings, items: &[&str]
     for (item, pos) in items.iter().zip(&line.options) {
         let button = r.at(pos.x, pos.y, pos.width, pos.height);
         let cmd = format!("set:{key}:{item}");
-        let selected = cfg.choice_selected(key, item);
+        let selected = if swatches {
+            glass_ui::style::parse_hex(item) == Some(v.accent)
+        } else {
+            cfg.choice_selected(key, item)
+        };
         let t = v.fade(&cmd, selected);
         let face = if available {
             let face = v.button_face(button, &cmd, false);
@@ -841,6 +896,21 @@ fn choice(v: &mut View, r: Rect, line: &Line<'_>, cfg: &Settings, items: &[&str]
                 let x = ((face.width - size) * 0.5).floor();
                 let y = ((face.height - size) * 0.5).floor();
                 mark(v, face.at(x, y, size, size), item);
+            } else if key == "palette" {
+                let shade = colours::sample(item, colours::light(cfg, v.system_light));
+                v.rect(
+                    face.at(7., (face.height - 10.) * 0.5, 10., 10.),
+                    5.,
+                    shade,
+                    1.,
+                );
+                v.center(
+                    face.at(17., 0., face.width - 17., face.height),
+                    *item,
+                    12.5,
+                    ink,
+                    false,
+                );
             } else {
                 v.center(face, *item, 12.5, ink, false);
             }
@@ -850,7 +920,7 @@ fn choice(v: &mut View, r: Rect, line: &Line<'_>, cfg: &Settings, items: &[&str]
 
 pub(super) fn segment_face(v: &mut View, face: Rect, t: f32, available: bool) {
     if t > 0. {
-        let hi = if v.base > 0x808080 { 0.56 } else { 0.11 };
+        let hi = if v.light_surface() { 0.56 } else { 0.11 };
         v.rect(face, 9., 0xffffff, t * hi);
         v.outline(face.inset(0.5), 8.5, v.ink, t * 0.15, 1.);
         v.rect(
@@ -862,6 +932,20 @@ pub(super) fn segment_face(v: &mut View, face: Rect, t: f32, available: bool) {
     }
 }
 
+fn colour_name(key: &str) -> &'static str {
+    match key {
+        "accent" => "accent",
+        "stripColor" => "taskbar tint",
+        "surfaceColor" => "glass",
+        "textColor" => "text",
+        "underlightColor" => "underlight",
+        "glowColor" => "audio glow",
+        "liquidColor" => "thumbnail highlight",
+        "indicatorColor" => "active app indicator",
+        _ => "background",
+    }
+}
+
 fn field(v: &mut View, r: Rect, cfg: &Settings, key: &str, edit: (&str, &Draft), available: bool) {
     let editing = available && edit.0 == key;
     let value = if editing {
@@ -870,11 +954,12 @@ fn field(v: &mut View, r: Rect, cfg: &Settings, key: &str, edit: (&str, &Draft),
         cfg.text(key)
     };
     let placeholder = value.is_empty() && key == "name";
+    let mut display = None;
     v.rect(
         r,
         9.,
         0xffffff,
-        if v.base > 0x808080 { 0.267 } else { 0.051 },
+        if v.light_surface() { 0.267 } else { 0.051 },
     );
     v.outline(r.inset(0.5), 8.5, v.ink, 0.15, 1.);
     if editing {
@@ -887,32 +972,56 @@ fn field(v: &mut View, r: Rect, cfg: &Settings, key: &str, edit: (&str, &Draft),
     }
     let mut input = r;
     let mut label = r.at(13., 0., r.width - 26., r.height);
-    if matches!(key, "accent" | "stripColor") {
-        let (action, name) = if key == "accent" {
-            ("pickColor", "Pick custom colour")
-        } else {
-            ("pickStripColor", "Pick taskbar tint colour")
+    if colour_field(key) {
+        let action = match key {
+            "accent" => "pickColor".to_owned(),
+            "stripColor" => "pickStripColor".to_owned(),
+            _ => format!("pickColor:{key}"),
         };
         let pick = r.at(2., 0., 32., 32.);
         let face = if available {
+            let reset = format!("resetColour:{key}");
             if v.collect_access {
-                v.labels.insert(action.into(), name.into());
+                let name = if let Some(id) = key.strip_prefix("pillColor.") {
+                    cfg.pill_name(id).unwrap_or("pill")
+                } else {
+                    colour_name(key)
+                };
+                v.labels
+                    .insert(action.clone(), format!("Pick {name} colour"));
+                v.labels
+                    .insert(reset.clone(), format!("Reset {name} colour"));
             }
-            let face = v.button_face(pick, action, false);
+            let face = v.button_face(pick, &action, false);
             v.button_hit(pick, action, 9.);
+            v.tool(r.at(r.width - 32., 0., 32., 32.), '\u{e777}', reset);
             face
         } else {
             pick
         };
-        let color = u32::from_str_radix(value.trim_start_matches('#'), 16).unwrap_or(v.accent);
-        v.rect(face.inset(6.), 5., color, 1.);
-        input = r.at(34., 0., r.width - 34., r.height);
-        label = r.at(34., 0., r.width - 40., r.height);
+        let colour = colours::preview(cfg, key, colours::light(cfg, v.system_light));
+        let rgb = if editing {
+            glass_ui::style::parse_hex(value).unwrap_or(colour)
+        } else {
+            colour
+        };
+        let swatch = face.inset(6.);
+        v.rect(swatch, 5., rgb, 1.);
+        v.outline(swatch.inset(0.5), 4.5, v.ink, 0.28, 1.);
+        input = r.at(34., 0., r.width - 66., r.height);
+        label = input.inset(2.);
+        if !editing && cfg.colour_override(key).is_none() {
+            display = Some(format!("#{colour:06X}"));
+        }
     }
     if !editing || placeholder {
         v.text(
             label,
-            if placeholder { "Your name" } else { value },
+            if placeholder {
+                "Your name"
+            } else {
+                display.as_deref().unwrap_or(value)
+            },
             13.,
             if available && !placeholder {
                 v.ink
@@ -964,7 +1073,7 @@ fn action(v: &mut View, r: Rect, row: &Row) {
     } else {
         r
     };
-    let light = v.base > 0x808080;
+    let light = v.light_surface();
     v.rect(face, 10., 0xffffff, if light { 0.56 } else { 0.11 });
     v.center(
         face,
@@ -1075,7 +1184,7 @@ fn draw_rows(
     let limit = (total - viewport.height).max(0.);
     let scroll = scroll.clamp(0., limit);
     let mut y = -scroll;
-    let faint = if v.base > 0x808080 { 0.267 } else { 0.051 };
+    let faint = if v.light_surface() { 0.267 } else { 0.051 };
     v.clip(Some(viewport));
     for (i, line) in lines.iter().enumerate() {
         if y >= viewport.height {
@@ -1202,6 +1311,84 @@ mod tests {
     }
 
     #[test]
+    fn settings_pages_own_their_controls_and_link_to_real_destinations() {
+        let mut cfg = Settings::default();
+        let (custom, _) = cfg
+            .import_pill(crate::extensions::TEMPLATE.as_bytes())
+            .unwrap();
+        let page = |name| PAGES.iter().position(|p| *p == name).unwrap();
+        let accounts = page("Accounts");
+        let weather = page("Weather");
+        let pills = page("Pills");
+        for desktop in [false, true] {
+            let session = Session {
+                desktop,
+                tray: true,
+                ..SESSION
+            };
+            let mut rows = Vec::new();
+            for (i, &name) in PAGES.iter().enumerate() {
+                assert_eq!(page(name), i);
+                let group = session.rows(&cfg, i);
+                for key in [
+                    "discordApp",
+                    "spotifyApp",
+                    "githubUser",
+                    "accounts:discord",
+                    "accounts:spotify",
+                ] {
+                    assert_eq!(
+                        group.iter().any(|r| r.key == key),
+                        i == accounts,
+                        "{name} {key}"
+                    );
+                }
+                for key in ["themeCity", "temp", "widget:weather"] {
+                    assert_eq!(
+                        group.iter().any(|r| r.key == key),
+                        i == weather,
+                        "{name} {key}"
+                    );
+                }
+                assert_eq!(group.iter().any(|r| r.key == "importPill"), i == pills);
+                if i == pills {
+                    for (id, _) in crate::settings::ISLANDS.into_iter().chain([(custom, "")]) {
+                        assert!(
+                            group.iter().any(|r| r.key == format!("configurePill:{id}")),
+                            "{id}"
+                        );
+                        rows.extend(cfg.pill_rows(id));
+                    }
+                }
+                rows.extend(group);
+            }
+            for row in rows.iter().filter(|r| r.kind == Kind::Action) {
+                assert!(!row.button().is_empty(), "Missing button for {row:?}");
+                if let Some(name) = row.key.strip_prefix("settings:") {
+                    assert!(PAGES.contains(&name), "{name}");
+                }
+            }
+        }
+        let mut search = Search::default();
+        for query in ["network speeds color", "network speeds colour"] {
+            search.update(&cfg, query, SESSION);
+            assert!(
+                search
+                    .rows
+                    .iter()
+                    .any(|r| r.key == format!("pillColor.{custom}"))
+            );
+        }
+        search.update(&cfg, "network speeds", SESSION);
+        assert!(
+            search
+                .rows
+                .iter()
+                .all(|r| !r.key.starts_with("removePill:"))
+        );
+    }
+
+    #[test]
     fn settings_search_matches_page_section_choice_action_hint_and_live_rows() {
         let cfg = Settings::default();
         let mut search = Search::default();
@@ -1251,7 +1438,19 @@ mod tests {
             ("Town", "edit:themeCity"),
             ("Exit Glass", "quit"),
         ] {
-            search.update(&cfg, query, SESSION);
+            let preview = matches!(action, "customWall" | "set:wallpaper:Bloom");
+            if preview {
+                search.update(&cfg, query, SESSION);
+                assert!(search.rows.iter().all(|row| !wallpaper(row)));
+            }
+            search.update(
+                &cfg,
+                query,
+                Session {
+                    desktop: !preview,
+                    ..SESSION
+                },
+            );
             let mut v = View::new(390., 520., (-1., -1.), false);
             v.collect_access = true;
             let r = Rect::new(0., 0., 205., 5000.);
@@ -1311,7 +1510,7 @@ mod tests {
         let cfg = Settings::default();
         for writable in [true, false] {
             for reduced in [true, false] {
-                let mut rows = cfg.rows(10);
+                let mut rows = cfg.rows(PAGES.iter().position(|page| *page == "Privacy").unwrap());
                 session_status(&mut rows, writable, reduced);
                 let storage = rows.iter().find(|row| row.key == "storage").unwrap();
                 assert_eq!(storage.label.ends_with("This session"), !writable);
@@ -1330,7 +1529,7 @@ mod tests {
         let area = Rect::new(0., 0., 205., 5000.);
         let mut v = View::new(390., 520., (0., 0.), false);
         v.collect_access = true;
-        for page in [1, 2, 11] {
+        for page in [1, 2, PAGES.len() - 1] {
             v.layer(PAGES[page], area);
             draw_rows(
                 &mut v,
@@ -1354,7 +1553,7 @@ mod tests {
             v.labels["resetOpacity:paper"],
             "Restore default opacity for News"
         );
-        let mut rows = cfg.rows(10);
+        let mut rows = cfg.rows(PAGES.iter().position(|page| *page == "Privacy").unwrap());
         session_status(&mut rows, false, false);
         let disclosure = rows.iter().find(|row| row.kind == Kind::Note).unwrap();
         let line = Line::new(disclosure, None, area.width, true);
@@ -1389,7 +1588,7 @@ mod tests {
             };
             assert!(view.hits.iter().any(|hit| hit.action == "range:0:54:blur"));
             assert!(visible("Codex usage"));
-            assert!(visible("Weather"));
+            assert!(visible("Forecast location"));
             assert!(!visible("Example data only · Offline"));
             assert!(!visible("68% left"));
             {
@@ -1448,7 +1647,7 @@ mod tests {
         let r = Rect::new(8., 10., 374., height);
         v.layer("panel:settings", r);
         navigation(&mut v, r, last, scroll, "Windows");
-        assert!(v.hits.iter().any(|h| h.action == "page:11"));
+        assert!(v.hits.iter().any(|h| h.action == format!("page:{last}")));
         assert!(!v.hits.iter().any(|h| h.action == "page:0"));
         for h in &v.hits {
             assert!(h.rect.x + h.rect.width <= r.x + sidebar(v.width));
@@ -1563,7 +1762,7 @@ mod tests {
         );
         assert_eq!(range_label("pillWidth", 0), "Auto");
         assert_eq!(range_label("seconds", 6), "6 sec");
-        assert_eq!(range_label("scrollSpeed", 24), "24 DIP/s");
+        assert_eq!(range_label("scrollSpeed", 24), "24 px/s");
         assert_eq!(range_label("zoom", 130), "130%");
     }
 

@@ -2,6 +2,22 @@
 
 The checklist follows the historical HTML sidebar. Each box preserves a comparison under [F01–F18](acceptance.md). Record evidence and differences alongside the applicable ID. Examples and browser permissions here describe the reference only. The [desktop guide](../crates/app/README.md) describes current behaviour.
 
+## Current Glass settings
+
+In the desktop app, locate a setting by typing words from its title or description. Use the following checks for native additions alongside the historical cases below.
+
+| Page | What to verify |
+| --- | --- |
+| **Appearance** | Compare **Custom**, **Cobalt**, **Lagoon**, **Orchid**, **Ember**, **Sage**, **Rose** and **Graphite** in Dark, Light and System modes. Change glass, text and accent colours. A saved override should survive a palette switch. Reset one with its arrow, then use **Reset colours**. Check per-pill tints and the strip tint stay intact. |
+| **Appearance → Effect colours** | Give each of the four effects a different hue. Check hovered pill light, Now Playing glow, thumbnail and Alt+Tab selections, and the active app’s indicator independently. Confirm colours persist without re-enabling suppressed effects. Test invalid hex and low-contrast text on both warm and cool backgrounds. |
+| **Bar** | Check size, spacing, screen edge, launcher and monitor settings. Follow the link to **Pills** to adjust a single item. |
+| **Pills** | For each **Customise** page compare display, visibility, opacity, tint and available shortcuts. Test **None** and restoration on one and two screens. Check shared opacity in **Backgrounds** leaves the saved values intact. |
+| **Pills → Copy template** | [Create a pill](pills.md), import the JSON and test its live values and panel action. Reimport the same name, restart, hide and remove it. Reject invalid input without losing existing pills. |
+| **Weather** | Enter a town, switch between °C and °F and open the weather panel. Test empty input, refresh and failure with the appropriate network permission. |
+| **Accounts** | Verify the illustrated Spotify and Discord guides, connection and revocation. Check the public GitHub username and activity panel separately from software updates. |
+
+## Historical HTML comparison
+
 The labels and order come from `work/src/settings.js`. Keys below refer to `cfg` in `base.js` unless qualified. Defaults refer to a fresh HTML preview. Each range includes both ends and advances by **one displayed unit** unless another step is given. For each range, test both ends, an intermediate value, its live readout and reopening. For each switch and choice, exercise every state, including transitions that hide dependent controls.
 
 ## Navigation and shared behaviour · F01–F03
@@ -234,9 +250,9 @@ For current builds, compare the two locally reported Codex usage windows and che
 - [ ] `SET-133` **T3 Code** · fixed example meter, **84% left**.
 - [ ] `SET-134` **View example limits** → **View**. Open the example flyout even with the island off. Verify the three Settings rows stay in remaining units. No account files, API keys or usage history are accessed.
 
-## Weather and accounts · F07, F08
+## Weather and accounts in the HTML preview · F07, F08
 
-In current builds use **Step-by-step guide** for [Spotify](accounts.html#spotify) and [Discord](accounts.html#discord). Verify saving a public ID with Enter, connecting, cancelling provider consent, failure messages and disconnecting. Check that credentials stay out of preferences and logs. With permission, test a weather refresh for an entered town and a public GitHub events refresh for an entered username. Check empty fields, failed requests and missing values.
+In current builds use **Settings → Accounts → Step-by-step guide** for [Spotify](accounts.html#spotify) and [Discord](accounts.html#discord). Verify saving a public ID with Enter, connecting, cancelling provider consent, failure messages and disconnecting. Check that credentials stay out of preferences and logs. Weather now has a separate page.
 
 ### Historical weather preview
 

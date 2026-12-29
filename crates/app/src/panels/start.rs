@@ -78,7 +78,7 @@ impl Files {
     }
 }
 
-fn matches_query(text: &str, lower: &str) -> bool {
+pub(super) fn matches_query(text: &str, lower: &str) -> bool {
     if lower.is_empty() {
         return true;
     }
@@ -260,7 +260,7 @@ fn field(d: &Desktop, v: &mut View, r: Rect) {
     } else {
         "Search apps and settings"
     };
-    let light = v.base > 0x808080;
+    let light = v.light_surface();
     v.rect(r, 16., 0xffffff, if light { 0.267 } else { 0.051 });
     v.outline(r.inset(0.5), 15.5, v.ink, 0.15, 1.);
     if d.focus.is_none() {
@@ -292,7 +292,7 @@ fn app_tile(v: &mut View, tile: Rect, clip: Rect, section: &str, index: usize, n
         r,
         13.,
         0xffffff,
-        hover * if v.base > 0x808080 { 0.56 } else { 0.11 },
+        hover * if v.light_surface() { 0.56 } else { 0.11 },
     );
     let side = 37. * r.height / tile.height;
     let top = (r.height - side - 23.) / 2.;
@@ -407,7 +407,7 @@ fn detail(d: &Desktop, v: &mut View, card: Rect, title: &str, cmd: &str) {
         card,
         15.,
         0xffffff,
-        if v.base > 0x808080 { 0.267 } else { 0.051 },
+        if v.light_surface() { 0.267 } else { 0.051 },
     );
     let app = app_index(cmd);
     let rows = if app.is_some() { 3. } else { 1. };

@@ -49,7 +49,7 @@ impl<T> Default for Source<T> {
 impl<T: Send + 'static> Source<T> {
     fn start(&mut self, key: &str, fetch: fn(&str, &AtomicBool) -> Reading<T>) -> Reading<()> {
         if key.is_empty() {
-            return Err("Set the town or GitHub username in Weather and accounts first.");
+            return Err("Enter a location or public username before refreshing.");
         }
         if self.key != key {
             *self = Self::default();
@@ -122,6 +122,12 @@ pub(crate) struct Insights {
 impl Insights {
     pub fn refresh(&mut self, cfg: &Settings, id: &str) -> Reading<()> {
         match id {
+            "weather" if cfg.text("themeCity").trim().is_empty() => {
+                Err("Enter your town under Settings → Weather.")
+            }
+            "github" if cfg.text("githubUser").trim().is_empty() => {
+                Err("Enter a GitHub username under Settings → Accounts.")
+            }
             "weather" => self
                 .weather
                 .start(cfg.text("themeCity").trim(), fetch::weather),
@@ -344,7 +350,11 @@ pub fn details(d: &Desktop, v: &mut View, area: Rect, id: &str) {
     v.button(
         area.at(0., area.height - 34., w * 0.48, 34.),
         "Settings",
-        "settings:Weather and accounts",
+        if id == "weather" {
+            "settings:Weather"
+        } else {
+            "settings:Accounts"
+        },
         false,
     );
     v.button(

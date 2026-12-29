@@ -560,7 +560,7 @@ impl Launch {
                 let file = entry.program()?.path.file_name()?;
                 (entry.name.eq_ignore_ascii_case("Firefox")
                     && file.eq_ignore_ascii_case("firefox.exe"))
-                .then_some(w!("--new-window about:blank"))
+                .then_some(w!("--new-window about:newtab"))
             }
         }
     }
@@ -742,14 +742,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn firefox_parameters_require_the_expected_app_and_program() {
-        let mut firefox = entry("Firefox", 1);
-        assert!(Launch::Default.parameters(&firefox).unwrap().is_null());
-        let args = Launch::FirefoxWindow.parameters(&firefox).unwrap();
+    fn assert_firefox_new_tab(firefox: &Entry) {
+        assert!(Launch::Default.parameters(firefox).unwrap().is_null());
+        let args = Launch::FirefoxWindow.parameters(firefox).unwrap();
         // SAFETY: The launcher only returns a static, terminated string for Firefox.
         let argument = unsafe { args.to_string() }.unwrap();
-        assert_eq!(argument, "--new-window about:blank");
+        assert_eq!(argument, "--new-window about:newtab");
+    }
+
+    #[test]
+    fn firefox_new_window_requests_new_tab_only_for_the_expected_app_and_program() {
+        let mut firefox = entry("Firefox", 1);
+        assert_firefox_new_tab(&firefox);
         firefox.name = "Other".into();
         assert!(Launch::FirefoxWindow.parameters(&firefox).is_none());
         let mut impostor = entry("Other", 2);
@@ -769,7 +773,7 @@ mod tests {
             .unwrap();
         let apps = APPS.get().unwrap().read().unwrap();
         let entry = &apps[index];
-        assert!(Launch::FirefoxWindow.parameters(entry).is_some());
+        assert_firefox_new_tab(entry);
         let program = entry.program().unwrap();
         assert!(checked(&program.path).is_some_and(|(_, id)| id == program.identity));
         if let Some((link, expected)) = &program.shortcut {

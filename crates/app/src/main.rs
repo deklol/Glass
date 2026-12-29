@@ -4,6 +4,7 @@
 mod bar;
 mod desktop;
 mod drag;
+mod extensions;
 mod gaming;
 mod hardware;
 mod input;

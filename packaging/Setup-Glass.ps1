@@ -379,7 +379,7 @@ function Complete-SetupStep {
         $ui.Intro.Text = 'The package was removed from this Windows account. Keep the signed setup kit with your private receipt for recovery.'
     } else {
         $ui.TitleText.Text = 'Glass is ready'
-        $ui.Intro.Text = 'Open Glass from Start. In Glass Settings, go to Weather and accounts and select Step-by-step guide for Spotify and Discord. Press Ctrl + Alt + Shift + G to exit Glass.'
+        $ui.Intro.Text = 'Open Glass from Start. In Settings, open Accounts for the Spotify and Discord guides or Pills to customise your bar. Press Ctrl + Alt + Shift + G to exit Glass.'
     }
     $result = "Save this receipt privately. Keep the extracted kit and the backup in $recovery."
     if ($state.Arguments.ContainsKey('EnableAdminClose')) {

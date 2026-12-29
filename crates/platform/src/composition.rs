@@ -979,6 +979,7 @@ impl Scene {
         } else {
             None
         };
+        let liquid_colour = view.liquid_colour();
         for (index, mut model) in view.layers.drain(..).enumerate() {
             let r = model.bounds;
             if r.width <= 0. || r.height <= 0. {
@@ -1112,7 +1113,7 @@ impl Scene {
                     &self.renderer.painter.device,
                     view.switch_grid,
                     cursor,
-                    view.accent,
+                    liquid_colour,
                     scale,
                     view.speed,
                 )?;
@@ -1123,7 +1124,7 @@ impl Scene {
                     c,
                     &self.renderer.painter.device,
                     model.effect,
-                    view.accent,
+                    liquid_colour,
                     scale,
                     speed,
                 )?;

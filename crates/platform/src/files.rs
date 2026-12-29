@@ -55,6 +55,7 @@ const AUDIO_COUNT: &str = "Choose between 1 and 16 local audio files.";
 
 #[derive(Clone, Copy)]
 pub enum FileKind {
+    Pill,
     Edition,
     Picture,
     Audio,
@@ -64,6 +65,7 @@ pub enum FileKind {
 impl FileKind {
     fn filter(self) -> (PCWSTR, &'static str) {
         match self {
+            Self::Pill => (w!("Glass pill template"), "*.json"),
             Self::Edition => (
                 w!("News edition or RSS / Atom feed"),
                 "*.json;*.xml;*.rss;*.atom",

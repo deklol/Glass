@@ -359,7 +359,7 @@ impl Widgets {
                 pivot: 0.5,
             });
         }
-        let backing = if view.base > 0x808080 {
+        let backing = if view.light_surface() {
             0.76_f32
         } else {
             0.77_f32

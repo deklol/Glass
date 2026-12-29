@@ -19,7 +19,7 @@ const MIC: char = '\u{e720}';
 const HEADPHONES: char = '\u{e7f6}';
 
 fn green(v: &View) -> u32 {
-    if v.base > 0x808080 {
+    if v.light_surface() {
         0x087443
     } else {
         0x70efb3
@@ -27,7 +27,7 @@ fn green(v: &View) -> u32 {
 }
 
 fn red(v: &View) -> u32 {
-    if v.base > 0x808080 {
+    if v.light_surface() {
         0xaa1f35
     } else {
         0xffacae
@@ -38,7 +38,7 @@ fn red(v: &View) -> u32 {
 // on dark surfaces and lift dim ones toward the theme's foreground.
 fn accent(v: &View) -> u32 {
     let color = v.accent_text();
-    if v.base > 0x808080 {
+    if v.light_surface() {
         return mix(color, v.ink, 0.22);
     }
     let luma = 21 * (color >> 16) + 72 * ((color >> 8) & 255) + 7 * (color & 255);
@@ -135,7 +135,7 @@ fn avatars<'a>(v: &mut View, r: Rect, members: &'a [Member]) -> Option<&'a Membe
         let chip = r.at(r.width - r.height, 0., r.height, r.height);
         let label = format!("+{}", members.len() - MAX_FACES);
         let scale = ((chip.width - 3.) / text_width(&label, 10.5, true).max(1.)).min(1.);
-        let (grey, ink) = if v.base > 0x808080 {
+        let (grey, ink) = if v.light_surface() {
             (0xd2d3d6, 0x222326)
         } else {
             (0x55565b, 0xffffff)
@@ -729,7 +729,7 @@ mod tests {
             let mut v = View::new(1280., 800., (-1., -1.), false);
             v.system_light = system_light;
             d.draw(&mut v);
-            assert_eq!(v.base > 0x808080, light);
+            assert_eq!(v.light_surface(), light);
             assert_ne!(accent(&v), v.accent_text());
             v.hits.clear();
             v.collect_access = true;

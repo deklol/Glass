@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "name": "Network speeds",
+  "icon": "network",
+  "text": "Down {down}",
+  "detail": "Up {up}",
+  "width": 126,
+  "open": "network"
+}

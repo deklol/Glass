@@ -2,17 +2,28 @@
 
 A Windows 11 desktop companion built with Rust and native Windows graphics. Glass puts a customisable taskbar on each selected display, keeps desktop widgets behind your apps and uses live Windows thumbnails for switching between windows on the current desktop.
 
-**Private test build · 0.1.27 · Windows 11 x64**
+**Private test build · 0.1.28 · Windows 11 x64**
 
 ## Getting started
 
 1. Obtain the complete signed kit and its independently supplied SHA-256 checksums. Extract the archive to a local folder and keep it for updates or recovery.
 2. Check the publisher and checksum of **GlassSetup.exe**, then open it as your normal Windows user. Review the proposed action before confirming. A first installation requires a verified restore point. Sign-in launch is optional.
 3. **Close administrator windows from thumbnails** is selected by default during installation and updates. Clear it to skip the optional permission. Approving it lets a signed helper run on demand for your Windows account. You can change this later in [Glass Setup → Manage permission](packaging/README.md#closing-administrator-windows).
-4. Launch **Glass** from Start. Right-click the bar to open Settings. Search for a setting or choose which displays show each pill. Select **None** to hide a pill everywhere.
-5. Open **Settings → Weather and accounts** for optional integrations. The [illustrated guide](docs/accounts.html) is also available offline inside the kit. On GitHub, download the HTML file and open it locally.
+4. Launch **Glass** from Start. Right-click the bar and choose **Settings**. Use the search box to find controls by name or description.
+5. Open **Settings → Accounts** for Spotify, Discord and public GitHub activity. The [illustrated guide](docs/accounts.html) also works offline inside the kit. On GitHub, download the HTML file and open it locally. Set your town and temperature units under **Settings → Weather**.
 
 The private kit uses a test certificate. Setup stops if Windows does not trust the publisher. Setup never imports certificates or relaxes Windows security settings. A public release needs trusted signing and a clean-machine deployment rehearsal. See [installation, updates and recovery](packaging/README.md).
+
+## Customise Glass
+
+- **Bar** controls the screen edge, alignment, spacing, icon size and which windows appear on each display.
+- **Pills → Customise** opens the selected pill’s controls. Choose its displays, tint and opacity. Select **Show on → None** to hide the pill everywhere while keeping its settings. **Backgrounds** can override opacity for every pill and widget.
+- **Appearance** offers light and dark palettes, individual colour overrides and separate colours for hover lights, audio glow, thumbnail highlights and the active app indicator. Use **Reset colours** to return to the selected palette.
+- **Pills → Copy template** gives you an editable JSON definition. Save it locally, then choose **Import pill**. See [Make a Glass pill](docs/pills.md) for supported readings and actions.
+
+## Check for updates
+
+Open **Settings → About → View updates** to visit [private GitHub releases](https://github.com/deklol/Glass/releases). Sign in with an account that has access. Compare the version in About with the latest release. Keep your current setup kit, verify the new signed kit and [follow the update guide](docs/updates.md). Opening the releases page does not install anything.
 
 ## Using the desktop
 
@@ -22,7 +33,7 @@ The private kit uses a test certificate. Setup stops if Windows does not trust t
 | Lock or power down | Open **Start → Power**. Choose Lock, Sleep, Sign out, Restart or Shut down. Save your work before confirming. Windows policy and hardware determine which requests can succeed. |
 | Switch windows | Hold **Alt+Tab** and release Alt on the window you want. **Shift** reverses direction. **Esc** cancels. Disable the shortcut in Settings to keep Windows switching. |
 | Close a window | Hover over a running app and select **×** on its thumbnail. With the optional permission, eligible administrator windows close without another Glass or Windows approval. The app can still ask you to save or refuse to close. |
-| Control playback | Use Now Playing for Windows media controls. Use Quick Settings for the per-app volume mixer. The optional Spotify connection adds playlists. |
+| Control playback | In Now Playing, select Spotify to browse playlists and search songs. Playback on your active Spotify device requires Premium and separate consent. Windows media controls work independently. Find per-app volume in Quick Settings. |
 | Manage widgets | Hold a widget to reposition or resize it. Add local apps to the dock, customise the clock and calendar, or select public news feeds. |
 | Copy a capture | Right-click the bar and choose **Clipboard history → ShareX → Copy file**. Hiding a capture leaves the original file intact. |
 | Restore the Windows taskbar | Choose **Exit Glass** or press **Ctrl+Alt+Shift+G**. The independent supervisor handles **Ctrl+Alt+Shift+R** for emergency recovery. |

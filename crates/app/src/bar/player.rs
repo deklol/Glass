@@ -411,7 +411,7 @@ fn transport(d: &Desktop, v: &mut View, r: Rect, track: &Track) {
                 b,
                 13.,
                 0xffffff,
-                hover * if v.base > 0x808080 { 0.56 } else { 0.11 },
+                hover * if v.light_surface() { 0.56 } else { 0.11 },
             );
             v.ink
         };

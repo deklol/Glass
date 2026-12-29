@@ -41,7 +41,7 @@ fn pin(start: bool, pinned: bool, command: String) -> Row<'static> {
 fn bar() -> Vec<Row<'static>> {
     vec![
         action("Settings", '\u{E713}', "settings:General"),
-        action("What is on the bar", '\u{E8A9}', "settings:Bar"),
+        action("Customise pills", '\u{E8A9}', "settings:Pills"),
         action("Appearance", '\u{E790}', "settings:Appearance"),
         Row::Divider,
         action("Switch windows", '\u{E7C4}', "switch"),
@@ -56,7 +56,7 @@ fn bar() -> Vec<Row<'static>> {
 fn bar_options(rows: &mut Vec<Row<'_>>, key: &str, group: bool, supervised_desktop: bool) {
     let bar_menu = key == "bar" || key.starts_with("group:");
     if bar_menu && !supervised_desktop {
-        rows.push(action("Quit preview", '\u{E711}', "suspend"));
+        rows.push(action("Pause preview", '\u{E769}', "suspend"));
     }
     if group {
         rows.push(Row::Divider);
@@ -329,7 +329,7 @@ pub(super) fn draw(d: &mut Desktop, v: &mut View) {
         pivot: 0.5,
     });
     let opacity =
-        (d.cfg.number("tint") as f32 / 100.).max(if v.base > 0x808080 { 0.76 } else { 0.77 });
+        (d.cfg.number("tint") as f32 / 100.).max(if v.light_surface() { 0.76 } else { 0.77 });
     v.glass(r, 17., opacity, d.shadow());
     v.hit(r, "inside");
     v.clip(Some(body));

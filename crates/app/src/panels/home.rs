@@ -602,7 +602,7 @@ impl Home {
                 r,
                 18.,
                 0xffffff,
-                if v.base > 0x808080 {
+                if v.light_surface() {
                     4. / 15.
                 } else {
                     13. / 255.

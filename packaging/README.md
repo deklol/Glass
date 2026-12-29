@@ -12,7 +12,8 @@
 | Situation | What to do |
 | --- | --- |
 | First installation | Choose **Review install**. Windows requests permission to create or verify a restore point. If you created one through **Create a restore point** within the last hour, tick the box to use it. The helper verifies the latest matching manual event. If the checkpoint fails, setup stops before package installation. Review the separate [administrator close option](#closing-administrator-windows) before proceeding. |
-| Start using Glass | Open **Glass** from Start. In **Settings → Weather and accounts**, select **Step-by-step guide** for Spotify and Discord. Launch at sign-in is optional. Exit with **Ctrl + Alt + Shift + G**. |
+| Start using Glass | Open **Glass** from Start. Right-click the clock and select **Settings**. Open **Accounts** for the Spotify and Discord setup guides, **Weather** for your location, **Pills** to choose displays and **Appearance** to change colours. Launch at sign-in is optional. Exit with **Ctrl + Alt + Shift + G**. |
+| Check for updates | Use **Settings → About → View updates** to open [GitHub releases](https://github.com/deklol/Glass/releases) in your browser. Repository access is required. Compare versions and [verify the signed kit](../docs/updates.md) before updating. |
 | Update | Open the newer kit, click **Choose previous kit** and select `Release.json` from the extracted kit for the installed version. Setup checks the previous launcher's signed release hash. For older kits without a launcher, paste the **Release.json SHA-256** from your trusted recovery guide. Choose **Review update**. Running Glass restarts, resetting in-memory timers. If it is already closed, it stays closed. |
 | Uninstall | Open the matching kit for the installed version. Unlink accounts first if desired. Turn off launch at sign-in and exit Glass. Confirm the Windows taskbar is back. Choose **Review removal** and approve removal of the close task if prompted. Setup preserves the signed package, preferences and supported cached files in the private recovery folder. Sign-in sessions may be lost. Optional Codex hooks and separately installed certificates stay in place. See the separate removal options below. |
 
@@ -94,7 +95,7 @@ The helper runs [Test-GlassSetup.ps1](Test-GlassSetup.ps1) in read-only kit mode
 - `GlassSetup.exe`, `Setup-Glass.ps1`, `Manage-Glass.ps1` and `New-GlassRestorePoint.ps1`
 - `Test-GlassDeployment.ps1`, `Glass.msix`, `Release.json` and the matching [accounts.html](../docs/accounts.html)
 
-The version comes from the release record. For example, `0.1.27.0` produces `Glass-0.1.27-Windows-x64.zip`. An existing archive is never overwritten. The helper prints the ZIP’s SHA-256. Publish that value, the launcher and record hashes and the expected publisher separately through a trusted channel. Share only the verified ZIP. Keep staging folders, certificates, keys, settings and recovery records private. Export never starts Glass or deployment.
+The version comes from the release record. For example, `0.1.28.0` produces `Glass-0.1.28-Windows-x64.zip`. An existing archive is never overwritten. The helper prints the ZIP’s SHA-256. Publish that value, the launcher and record hashes and the expected publisher separately through a trusted channel. Share only the verified ZIP. Keep staging folders, certificates, keys, settings and recovery records private. Export never starts Glass or deployment. Follow the [private release workflow](../docs/updates.md#publish-a-private-build) to publish a verified kit.
 
 ## Sign-in and exit
 

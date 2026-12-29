@@ -1,6 +1,9 @@
 //! Gaming mode is a temporary visibility filter. Session state and the user's
 //! normal bar order and widget visibility are deliberately outside this list.
-use crate::settings::{ISLANDS, WIDGETS};
+use crate::{
+    extensions::SLOTS,
+    settings::{ISLANDS, Settings, WIDGETS},
+};
 use glass_ui::view::{Rect, View};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,28 +14,42 @@ pub struct Gaming {
     hidden: BTreeSet<String>,
 }
 
-fn modules() -> impl Iterator<Item = &'static str> {
+fn modules(cfg: &Settings) -> impl Iterator<Item = &'static str> {
     ISLANDS
         .into_iter()
         .map(|(id, _)| id)
+        .chain(cfg.custom_pills().map(|(id, _)| id))
         .chain(WIDGETS.into_iter().map(|(id, _, _)| id))
 }
 
-impl Default for Gaming {
-    fn default() -> Self {
+impl Gaming {
+    pub fn new(cfg: &Settings) -> Self {
         Self {
-            hidden: modules().map(str::to_owned).collect(),
+            hidden: modules(cfg).map(str::to_owned).collect(),
         }
     }
-}
 
-impl Gaming {
-    pub fn restore(&mut self, value: &Value) {
+    pub fn restore(&mut self, value: &Value, cfg: &Settings) {
         if let Ok(mut settings) = serde_json::from_value::<Self>(value.clone()) {
             settings
                 .hidden
-                .retain(|id| modules().any(|known| id == known));
+                .retain(|id| modules(cfg).any(|known| id == known));
             *self = settings;
+        }
+    }
+
+    // Newly imported pills inherit All. A partial selection stays explicit.
+    pub fn imported(&mut self, id: &str, cfg: &Settings) {
+        if cfg.custom_pill(id).is_some()
+            && modules(cfg).all(|known| known == id || self.hides(known))
+        {
+            self.hidden.insert(id.into());
+        }
+    }
+
+    pub fn forget(&mut self, id: &str) {
+        if SLOTS.contains(&id) {
+            self.hidden.remove(id);
         }
     }
 
@@ -46,11 +63,11 @@ impl Gaming {
     }
 
     /// Takes the suffix of a gaming action and reports a preference change.
-    pub fn command(&mut self, action: &str) -> bool {
+    pub fn command(&mut self, action: &str, cfg: &Settings) -> bool {
         match action {
-            "all" if self.hidden.len() < modules().count() => *self = Self::default(),
+            "all" if self.hidden.len() < modules(cfg).count() => *self = Self::new(cfg),
             "none" if !self.hidden.is_empty() => self.hidden.clear(),
-            id if modules().any(|known| id == known) => {
+            id if modules(cfg).any(|known| id == known) => {
                 if !self.hidden.remove(id) {
                     self.hidden.insert(id.into());
                 }
@@ -60,7 +77,8 @@ impl Gaming {
         true
     }
 
-    pub fn draw(&self, v: &mut View, r: Rect, scroll: f32, enabled: bool, active: bool) -> f32 {
+    pub fn draw(&self, v: &mut View, r: Rect, scroll: f32, cfg: &Settings, active: bool) -> f32 {
+        let enabled = cfg.enabled("game");
         let body = r.inset(16.);
         let w = body.width;
         v.tool(body.at(0., 0., 32., 32.), '\u{e72b}', "settings:General");
@@ -97,7 +115,19 @@ impl Gaming {
                 false,
             );
         }
-        let total = modules().count();
+        let mut custom = [("", ""); SLOTS.len()];
+        let mut count = 0;
+        for ((slot, pill), item) in cfg.custom_pills().zip(&mut custom) {
+            *item = (slot, pill.name());
+            count += 1;
+        }
+        let widgets = WIDGETS.map(|(id, label, _)| (id, label));
+        let groups = [
+            ("Taskbar pills", ISLANDS.as_slice()),
+            ("Custom pills", &custom[..count]),
+            ("Desktop widgets", widgets.as_slice()),
+        ];
+        let total: usize = groups.iter().map(|(_, items)| items.len()).sum();
         v.text(
             body.at(4., 90., w - 148., 32.),
             format!("Hide {} of {total}", self.hidden.len()),
@@ -120,18 +150,18 @@ impl Gaming {
 
         let viewport = body.at(0., 127., w, (body.height - 127.).max(0.));
         let columns = if w >= 332. { 2 } else { 1 };
-        let height = 2. * 30.
-            + (ISLANDS.len().div_ceil(columns) + WIDGETS.len().div_ceil(columns)) as f32 * 36.;
+        let height: f32 = groups
+            .iter()
+            .filter(|(_, items)| !items.is_empty())
+            .map(|(_, items)| 30. + items.len().div_ceil(columns) as f32 * 36.)
+            .sum();
         let limit = (height - viewport.height).max(0.);
         let mut y = viewport.y - scroll.clamp(0., limit);
         v.clip(Some(viewport));
-        for (heading, items) in [
-            ("Bar", ISLANDS.as_slice()),
-            (
-                "Desktop widgets",
-                WIDGETS.map(|(id, label, _)| (id, label)).as_slice(),
-            ),
-        ] {
+        for (heading, items) in groups {
+            if items.is_empty() {
+                continue;
+            }
             v.text(
                 Rect::new(body.x + 4., y, w - 8., 30.),
                 heading,
@@ -153,7 +183,12 @@ impl Gaming {
                 v.rect(cell, 10., v.ink, if v.over(cell) { 0.11 } else { 0.055 });
                 if checked {
                     v.rect(check, 4., v.accent, 1.);
-                    v.icon(check, '\u{e73e}', 11., 0x181716);
+                    v.icon(
+                        check,
+                        '\u{e73e}',
+                        11.,
+                        glass_ui::style::readable(0x181716, v.accent),
+                    );
                 } else {
                     v.outline(check, 4., v.dim, 0.68, 1.);
                 }
@@ -164,7 +199,13 @@ impl Gaming {
                     v.ink,
                     false,
                 );
-                v.button_hit(cell, format!("gaming:{id}"), 10.);
+                let action = format!("gaming:{id}");
+                if v.collect_access {
+                    v.labels
+                        .insert(action.clone(), format!("Hide {label} during games"));
+                    v.checked.insert(action.clone(), checked);
+                }
+                v.button_hit(cell, action, 10.);
             }
             y += items.len().div_ceil(columns) as f32 * 36.;
         }
@@ -184,53 +225,118 @@ mod tests {
 
     #[test]
     fn selection_round_trips_without_detector_or_visibility_state() {
-        let mut gaming = Gaming::default();
-        assert!(gaming.command("none"));
-        assert!(!gaming.command("none"));
-        assert!(gaming.command("calendar"));
-        assert!(gaming.command("hardware"));
-        assert!(!gaming.command("unknown"));
+        let cfg = Settings::default();
+        let mut gaming = Gaming::new(&cfg);
+        assert!(gaming.command("none", &cfg));
+        assert!(!gaming.command("none", &cfg));
+        assert!(gaming.command("calendar", &cfg));
+        assert!(gaming.command("hardware", &cfg));
+        assert!(!gaming.command("unknown", &cfg));
         let saved = gaming.save();
         assert_eq!(
             saved,
             serde_json::json!({"hidden": ["calendar", "hardware"]})
         );
-        let mut restored = Gaming::default();
-        restored.restore(&saved);
+        let mut restored = Gaming::new(&cfg);
+        restored.restore(&saved, &cfg);
         assert!(restored.hides("calendar"));
         assert!(restored.hides("hardware"));
         assert!(!restored.hides("apps"));
-        assert!(restored.command("all"));
-        assert!(modules().all(|id| restored.hides(id)));
-        assert!(!restored.command("all"));
+        assert!(restored.command("all", &cfg));
+        assert!(modules(&cfg).all(|id| restored.hides(id)));
+        assert!(!restored.command("all", &cfg));
     }
 
     #[test]
     fn empty_selection_is_distinct_from_defaults_and_invalid_data() {
-        let mut gaming = Gaming::default();
-        gaming.restore(&serde_json::json!({"hidden": []}));
-        gaming.restore(&serde_json::json!({"hidden": true}));
-        assert!(!modules().any(|id| gaming.hides(id)));
-        gaming.restore(&serde_json::json!({"hidden": ["unknown", "paper", "paper"]}));
+        let cfg = Settings::default();
+        let mut gaming = Gaming::new(&cfg);
+        gaming.restore(&serde_json::json!({"hidden": []}), &cfg);
+        gaming.restore(&serde_json::json!({"hidden": true}), &cfg);
+        assert!(!modules(&cfg).any(|id| gaming.hides(id)));
+        gaming.restore(
+            &serde_json::json!({"hidden": ["unknown", "paper", "paper"]}),
+            &cfg,
+        );
         assert_eq!(gaming.save(), serde_json::json!({"hidden": ["paper"]}));
+    }
+
+    #[test]
+    fn imported_pills_follow_all_but_never_inherit_a_deleted_pills_selection() {
+        let mut cfg = Settings::default();
+        let mut gaming = Gaming::new(&cfg);
+        let (id, _) = cfg
+            .import_pill(crate::extensions::TEMPLATE.as_bytes())
+            .unwrap();
+        gaming.imported(id, &cfg);
+        assert!(gaming.hides(id));
+        assert!(!gaming.command("all", &cfg));
+        gaming.command("none", &cfg);
+        assert!(gaming.command(id, &cfg));
+        let saved = gaming.save();
+        let mut restored = Gaming::new(&cfg);
+        restored.restore(&saved, &cfg);
+        assert!(restored.hides(id));
+        assert!(!restored.hides("network"));
+        assert!(cfg.remove_pill(id));
+        gaming.forget(id);
+        assert!(!gaming.command(id, &cfg));
+        restored.restore(&saved, &cfg);
+        assert!(!restored.hides(id));
+        let next = cfg
+            .import_pill(br#"{"version":1,"name":"Clock two","text":"{time}"}"#)
+            .unwrap();
+        assert_eq!(next, (id, true));
+        gaming.imported(id, &cfg);
+        assert!(!gaming.hides(id));
+    }
+
+    #[test]
+    fn custom_selection_uses_current_labels_and_is_reachable_on_narrow_panels() {
+        let mut cfg = Settings::default();
+        for i in 1..=SLOTS.len() {
+            let value = serde_json::json!({"version":1,"name":format!("Meter {i}"),"text":"{cpu}"});
+            cfg.import_pill(value.to_string().as_bytes()).unwrap();
+        }
+        let gaming = Gaming::new(&cfg);
+        let mut v = View::new(290., 410., (-1., -1.), false);
+        let r = Rect::new(0., 0., 290., 410.);
+        v.layer("panel:gaming", r);
+        v.collect_access = true;
+        let limit = gaming.draw(&mut v, r, 0., &cfg, true);
+        for scroll in (160..limit.ceil() as usize + 160).step_by(160) {
+            gaming.draw(&mut v, r, scroll as f32, &cfg, true);
+        }
+        for (slot, pill) in cfg.custom_pills() {
+            let key = format!("gaming:{slot}");
+            assert!(
+                v.hits
+                    .iter()
+                    .any(|hit| hit.action == key && hit.rect.height >= 30.)
+            );
+            assert_eq!(v.labels[&key], format!("Hide {} during games", pill.name()));
+            assert!(v.checked[&key]);
+        }
     }
 
     #[test]
     fn every_module_is_reachable_and_the_toggle_stays_above_scrolling_items() {
         for (width, height) in [(500., 576.), (374., 410.)] {
+            let mut cfg = Settings::default();
             let mut view = View::new(width, height, (-1., -1.), false);
             let rect = Rect::new(0., 0., width, height);
             view.layer("panel:gaming", rect);
-            let gaming = Gaming::default();
-            let limit = gaming.draw(&mut view, rect, 0., false, false);
+            let gaming = Gaming::new(&cfg);
+            let limit = gaming.draw(&mut view, rect, 0., &cfg, false);
             let toggle = view
                 .hits
                 .iter()
                 .find(|hit| hit.action == "toggle:game")
                 .unwrap()
                 .rect;
-            let _ = gaming.draw(&mut view, rect, limit, true, true);
-            for id in modules() {
+            cfg.toggle("game");
+            let _ = gaming.draw(&mut view, rect, limit, &cfg, true);
+            for id in modules(&cfg) {
                 let action = format!("gaming:{id}");
                 assert!(
                     view.hits

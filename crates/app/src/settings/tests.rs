@@ -16,12 +16,11 @@ fn start_icons_round_trip_and_reject_unknown_names() {
 #[test]
 fn no_display_survives_unplugging_and_is_reversible() {
     let mut cfg = Settings::default();
-    let page = PAGES.iter().position(|name| *name == "Bar").unwrap();
     let order = cfg.order().to_vec();
     cfg.set_text("display.discord", "None");
     cfg.toggle("both");
     assert!(
-        cfg.rows(page)
+        cfg.pill_rows("discord")
             .iter()
             .any(|row| row.key == "display.discord")
     );
@@ -39,8 +38,11 @@ fn no_display_survives_unplugging_and_is_reversible() {
 #[test]
 fn monitor_choices_follow_role_and_never_hide_pills_on_a_single_display() {
     let mut cfg = Settings::default();
-    let page = PAGES.iter().position(|name| *name == "Bar").unwrap();
-    assert!(cfg.rows(page).iter().any(|r| r.key == "display.pill"));
+    assert!(
+        cfg.pill_rows("pill")
+            .iter()
+            .any(|r| r.key == "display.pill")
+    );
     cfg.set_text("display.pill", "Primary");
     cfg.set_text("display.apps", "Secondary");
     cfg.set_text("display.unknown", "Secondary");
@@ -55,7 +57,11 @@ fn monitor_choices_follow_role_and_never_hide_pills_on_a_single_display() {
     assert!(cfg.shows_pill("apps", None));
     cfg.toggle("both");
     assert!(cfg.shows_pill("apps", Some(true)));
-    let rows = cfg.rows(page);
+    let rows: Vec<_> = cfg
+        .order()
+        .iter()
+        .flat_map(|id| cfg.pill_rows(id))
+        .collect();
     let display = rows.iter().filter(|r| r.key.starts_with("display."));
     assert!(display.clone().any(|r| r.key == "display.apps"));
     assert!(

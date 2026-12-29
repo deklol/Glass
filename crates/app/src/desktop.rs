@@ -65,12 +65,17 @@ impl Watch {
         let active = |id: &str| details == id || cfg.pill_active(id);
         let hardware = active("hardware");
         let codex = active("chatgpt") || active("ai");
-        let meters = sources::MeterDemand {
+        let mut meters = sources::MeterDemand {
             cpu: hardware || active("cpu"),
             memory: active("memory"),
             disk: active("disk"),
             network: active("network") || active("status"),
         };
+        for (id, pill) in cfg.custom_pills() {
+            if cfg.pill_active(id) {
+                pill.add_demand(&mut meters);
+            }
+        }
         let changed = self.configure(cfg.enabled("game"), hardware)
             || self.codex != codex
             || self.meters != meters;
@@ -342,6 +347,8 @@ pub struct Desktop {
     pub(crate) settings_search: crate::panels::preferences::Search,
     pub(crate) sign_in: glass_platform::startup::Startup,
     pub(crate) review_removal: bool,
+    pub(crate) selected_pill: Option<&'static str>,
+    pub(crate) light_mode: bool,
     pub(crate) remove_via_setup: bool,
     pub(crate) mixer_close: Option<panels::mixer::ClosePrompt>,
     pub home: Home,
@@ -456,9 +463,9 @@ impl Desktop {
         glass_platform::diagnostics::record("settings.load", i64::from(writable));
         let mut widgets = Widgets::default();
         let mut home = Home::default();
-        let mut gaming = Gaming::default();
+        let mut gaming = Gaming::new(&cfg);
         if let Some(value) = cfg.extra("gaming") {
-            gaming.restore(value);
+            gaming.restore(value, &cfg);
         }
         if let Some(values) = cfg.extra("desktops") {
             widgets.restore(values)
@@ -493,6 +500,8 @@ impl Desktop {
             settings_search: Default::default(),
             sign_in: Default::default(),
             review_removal: false,
+            selected_pill: None,
+            light_mode: false,
             remove_via_setup: false,
             mixer_close: None,
             player: Player::restore(cfg.extra("player")),
@@ -614,13 +623,14 @@ impl Desktop {
         }
         self.hidden = false;
         self.last_seen = Instant::now();
-        if self.cfg.enabled("inPill") && !self.cfg.enabled("quiet") {
+        if self.cfg.enabled("inPill") && self.cfg.pill_active("pill") && !self.suppressed("pill") {
             self.toast = Some((
                 title,
                 text.to_owned(),
                 Instant::now() + Duration::from_secs(self.cfg.number("seconds") as u64),
             ));
         } else {
+            self.toast = None;
             self.banner(text)
         }
     }
@@ -1162,19 +1172,8 @@ impl Desktop {
         self.widgets.set_suppressed(|id| {
             self.cfg.enabled("game") && (self.game_active || self.game) && self.gaming.hides(id)
         });
-        let light = match self.cfg.text("theme") {
-            "Light" => true,
-            "System" => v.system_light,
-            _ => false,
-        };
-        if light {
-            v.base = 0xf9f8f5;
-            v.ink = 0x18181b;
-            v.dim = 0x45454c;
-        }
-        if let Ok(rgb) = u32::from_str_radix(self.cfg.text("accent").trim_start_matches('#'), 16) {
-            v.accent = rgb
-        }
+        self.light_mode = crate::settings::colours::light(&self.cfg, v.system_light);
+        crate::settings::colours::apply(&self.cfg, v);
     }
 
     fn draw_surface(&mut self, v: &mut View) {
@@ -1425,7 +1424,7 @@ mod observation_tests {
         }
         draw(&mut d);
         assert!(d.bar.is_empty());
-        assert!(d.actions.iter().any(|a| a.action == "settings:Bar"));
+        assert!(d.actions.iter().any(|a| a.action == "settings:Pills"));
         d.cfg.set_text("display.discord", "All");
         draw(&mut d);
         assert!(d.actions.iter().any(|a| a.action == "openDiscord"));
@@ -1704,6 +1703,15 @@ mod observation_tests {
         cfg.toggle("island:disk");
         assert!(watch.update(&cfg, ""));
         assert!(!watch.meters.disk);
+        let (id, _) = cfg
+            .import_pill(crate::extensions::TEMPLATE.as_bytes())
+            .unwrap();
+        assert!(watch.update(&cfg, ""));
+        assert!(watch.meters.network);
+        cfg.set_text(&format!("display.{id}"), "None");
+        assert!(!watch.update(&cfg, "widget:network"));
+        assert!(watch.update(&cfg, ""));
+        assert_eq!(watch.meters, sources::MeterDemand::default());
     }
 
     fn sample(cpu: f32, watch: Watch, at: Instant) -> Sample {

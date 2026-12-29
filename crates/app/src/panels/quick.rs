@@ -66,7 +66,7 @@ fn scroll_area(d: &mut Desktop, v: &mut View, viewport: Rect, content: f32) -> R
 
 fn tile_fill(v: &mut View, r: Rect, radius: f32, key: &str, on: bool) -> u32 {
     let t = v.fade(key, on);
-    let faint = if v.base > 0x808080 { 0.267 } else { 0.051 };
+    let faint = if v.light_surface() { 0.267 } else { 0.051 };
     v.rect(r, radius, 0xffffff, faint);
     v.rect(r, radius, v.accent, t);
     mix(v.ink, 0x1d1e22, t)

@@ -39,6 +39,9 @@ fn hint(cmd: &str, fullscreen: bool) -> Option<&'static str> {
         "settings:General" => "Settings",
         "toggle:showTools" => "Hide controls · F1 to restore",
         "settings:Bar" => "Bar settings",
+        "settings:Pills" => "Pill settings",
+        "settings:Accounts" => "Connected accounts",
+        "settings:Weather" => "Weather settings",
         "switch" => "Switch windows",
         "wd:edit" => "Edit widgets",
         "home" | "clockHome" => "Open Home",
@@ -251,7 +254,11 @@ impl Desktop {
         let fields = if self.panel != "settings" {
             &[][..]
         } else if self.query.trim().is_empty() {
-            page = self.cfg.rows_with_tray(self.page, self.tray_count() > 0);
+            page = if let Some(id) = self.selected_pill {
+                self.cfg.pill_rows(id)
+            } else {
+                self.cfg.rows_with_tray(self.page, self.tray_count() > 0)
+            };
             &page[..]
         } else {
             &self.settings_search.rows[..]
@@ -322,14 +329,11 @@ impl Desktop {
                         .unwrap_or(&"Settings")
                         .to_string()
                 }
+                "customPill" => self.cfg.pill_name(arg).unwrap_or("Custom pill").to_string(),
                 "toggle" => {
                     role = Role::Toggle;
                     checked = Some(self.cfg.enabled(arg));
-                    if arg.starts_with("island:") {
-                        format!("Show {}", label(arg))
-                    } else {
-                        label(arg)
-                    }
+                    label(arg)
                 }
                 "set" if let Some((field, choice)) = arg.split_once(':') => {
                     role = Role::ListItem;

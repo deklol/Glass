@@ -230,7 +230,7 @@ impl Date {
 }
 
 fn event_tone(view: &View) -> u32 {
-    if view.base <= 0x808080 {
+    if !view.light_surface() {
         return view.accent;
     }
     let channel = |shift: u32| {

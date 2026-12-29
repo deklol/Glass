@@ -250,7 +250,7 @@ fn selection(v: &mut View, tile: Rect, clip: Rect, id: isize) {
         layer.revision = id as u64;
     }
     v.clip(Some(clip));
-    v.outline(tile.inset(1.), 13., v.accent_text(), 1., 2.);
+    v.outline(tile.inset(1.), 13., v.liquid_outline(), 1., 2.);
     v.clip(None);
 }
 
@@ -269,7 +269,7 @@ fn draw_tile(
     let r = v.ease_press(tile, &key, 0.97);
     v.rect(r, 16., v.ink, hover * 0.065);
     if chosen && (!v.motion || v.calm) {
-        v.outline(r.inset(1.), 13., v.accent_text(), 1., 2.);
+        v.outline(r.inset(1.), 13., v.liquid_outline(), 1., 2.);
     }
     v.button_hit(tile, format!("activate:{id}"), 14.);
 
@@ -298,7 +298,7 @@ fn draw_tile(
     );
     v.tool(close, '\u{E711}', format!("closeApp:{id}"));
     let preview = r.at(8., 41., r.width - 16., r.height - 49.);
-    let card = if v.base > 0x808080 { 0.46 } else { 0.065 };
+    let card = if v.light_surface() { 0.46 } else { 0.065 };
     v.rect(preview, 11., 0xffffff, card);
     thumbnail(v, window, preview, area);
     r
@@ -658,7 +658,7 @@ fn tip_background(d: &Desktop, v: &mut View, key: isize, r: Rect, radius: f32) {
         pivot: 0.5,
     });
     let opacity =
-        (d.cfg.number("tint") as f32 / 100.).max(if v.base > 0x808080 { 0.76 } else { 0.77 });
+        (d.cfg.number("tint") as f32 / 100.).max(if v.light_surface() { 0.76 } else { 0.77 });
     v.glass(r, radius, opacity, d.shadow());
 }
 

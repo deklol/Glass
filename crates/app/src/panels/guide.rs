@@ -8,25 +8,27 @@ const ACTIONS: &[(&str, char, &str)] = &[
     ("switch", '\u{e7c4}', "Switch windows"),
     ("home", '\u{e80f}', "Home panel"),
     ("quick", '\u{e767}', "Quick settings"),
-    ("accounts:spotify", '\u{e8d6}', "Connect Spotify"),
-    ("accounts:discord", '\u{e720}', "Connect Discord"),
+    ("accounts:spotify", '\u{e8d6}', "Spotify setup guide"),
+    ("accounts:discord", '\u{e720}', "Discord setup guide"),
     ("clips", '\u{e77f}', "Stash"),
     ("settings:Bar", '\u{e713}', "Customise the bar"),
+    ("settings:Pills", '\u{e8a9}', "Customise pills"),
     ("system:snip", '\u{e91b}', "Take a screenshot"),
     ("reveal", '\u{e72c}', "Replay the edge reveal"),
     ("history", '\u{e77f}', "Clipboard and ShareX"),
     ("wd:edit", '\u{e70f}', "Edit desktop widgets"),
-    ("suspend", '\u{e769}', "Pause Glass"),
+    ("suspend", '\u{e769}', "Pause preview"),
 ];
 
 const INTRO: &str = "Hold a widget for half a second. Drag it to move it, pull the bottom-right corner to resize it or use − to remove it. Right-click to customise. Use + on the dock to add an app.";
 const NOTES: &[&str] = &[
     "Drag Start to move the launcher. Drag pinned apps or meters to reorder them. Hover over a running app for a preview. Drag its thumbnail to move the actual window.",
-    "Right-click a pill and choose Pill backgrounds to adjust its opacity. You can use one setting for every pill and widget or set each separately.",
+    "In Settings, open Pills to choose displays, change a pill’s tint and opacity or import a custom pill. Backgrounds lets you override opacity for all pills and widgets. Appearance has palettes and effect colours.",
     "The meters use readings from this PC. The installed Start menu asks for confirmation before sending a power request to Windows. Save your work first.",
-    "Home lets you choose a local audio file. Hover over the player’s speaker for volume when available. Playlist access requires a separate Spotify sign-in.",
+    "Connect Spotify or Discord in Settings → Accounts. In Now Playing, choose Spotify and select a playlist to find songs. Enable playback requires Premium. Hover over the speaker for volume. Choose local audio in Settings → Home panel.",
     "News accepts local files and public feeds. Loading or refreshing a web source contacts its provider. The relay shares the address and metadata visits article pages only when you opt in. Stash stays in memory. Paste requires a keypress.",
-    "Weather and GitHub update when you request them. Usage comes from local Codex data when available. Windows alerts need your permission for this session. Only app names appear.",
+    "Enter your town under Weather and your GitHub username under Accounts. Refresh either panel to fetch updates. Codex usage comes from this PC when available. Windows alerts require installed Glass and permission for this session. Only app names appear.",
+    "To check for Glass updates, open Settings → About → View updates. You need access to the private GitHub repository. Use the signed setup kit to install an update.",
     "Hold Alt and tap Tab to switch windows. Shift reverses, Esc cancels and releasing Alt selects. Turn off Alt + Tab in Shortcuts or exit Glass to return it to Windows. Ctrl + Alt + Shift + G leaves desktop mode.",
 ];
 
@@ -36,8 +38,9 @@ fn hint(action: &str, cfg: &Settings) -> &'static str {
         "switch" => ("altKey", "Alt + Tab"),
         "quick" => ("quickKey", "Ctrl + ."),
         "clips" => ("clipsKey", "Ctrl + Shift + Y"),
-        "home" => return "Clock or pill",
-        "settings:Bar" => return "Right-click the clock",
+        "home" => return "Click the clock",
+        "settings:Bar" => return "Settings → Bar",
+        "settings:Pills" => return "Settings → Pills",
         _ => return "",
     };
     if cfg.enabled(key) {
@@ -220,6 +223,7 @@ mod tests {
         guide(&mut v, panel, &Settings::default(), &mut 0., true);
         let shows = |action| v.hits.iter().any(|hit| hit.action == action);
         assert!(shows("accounts:spotify") && shows("accounts:discord"));
+        assert!(shows("settings:Pills") && shows("settings:Bar"));
         assert!(!shows("desktop") && !shows("suspend") && !shows("reveal"));
     }
 }

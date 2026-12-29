@@ -1,0 +1,231 @@
+//! Each imported pill keeps its slot across reimports, bar moves and monitor changes.
+use super::{ISLANDS, Kind, Row, Settings, schema::PILL_DISPLAYS};
+use crate::extensions::{Pill, SLOTS};
+use glass_ui::style::parse_hex;
+
+fn row(key: impl Into<String>, label: impl Into<String>, kind: Kind) -> Row {
+    Row {
+        key: key.into(),
+        label: label.into(),
+        kind,
+        unavailable: None,
+    }
+}
+
+impl Settings {
+    pub(crate) fn custom_pills(&self) -> impl Iterator<Item = (&'static str, &Pill)> {
+        SLOTS
+            .into_iter()
+            .filter_map(|id| Some((id, self.custom.get(id)?)))
+    }
+
+    pub(crate) fn custom_pill(&self, id: &str) -> Option<&Pill> {
+        self.custom.get(id)
+    }
+
+    pub(crate) fn pill_id(&self, id: &str) -> Option<&'static str> {
+        ISLANDS
+            .into_iter()
+            .map(|p| p.0)
+            .chain(self.custom_pills().map(|p| p.0))
+            .find(|&name| name == id)
+    }
+
+    pub(crate) fn pill_name(&self, id: &str) -> Option<&str> {
+        ISLANDS
+            .iter()
+            .find(|p| p.0 == id)
+            .map(|p| p.1)
+            .or_else(|| self.custom.get(id).map(Pill::name))
+    }
+
+    pub(crate) fn import_pill(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<(&'static str, bool), &'static str> {
+        let pill = Pill::parse(bytes)?;
+        if ISLANDS
+            .iter()
+            .any(|p| p.1.eq_ignore_ascii_case(pill.name()))
+        {
+            return Err("Choose a different name from the built-in pills.");
+        }
+        let prior = self
+            .custom_pills()
+            .find(|(_, p)| p.name().eq_ignore_ascii_case(pill.name()))
+            .map(|p| p.0);
+        let id = prior
+            .or_else(|| SLOTS.into_iter().find(|&id| !self.custom.contains_key(id)))
+            .ok_or("All eight custom pill slots are full. Remove one before adding another.")?;
+        self.custom.insert(id.into(), pill);
+        if prior.is_none() {
+            let index = self
+                .order
+                .iter()
+                .position(|s| s == "status")
+                .unwrap_or(self.order.len());
+            self.order.insert(index, id.into());
+        }
+        Ok((id, prior.is_none()))
+    }
+
+    pub(crate) fn remove_pill(&mut self, id: &str) -> bool {
+        if self.custom.remove(id).is_none() {
+            return false;
+        }
+        self.order.retain(|name| name != id);
+        self.pill_opacity.remove(id);
+        self.values.remove(&format!("display.{id}"));
+        self.values.remove(&format!("pillColor.{id}"));
+        true
+    }
+
+    pub(super) fn valid_custom_pills(&self) -> bool {
+        self.custom.len() <= SLOTS.len()
+            && self.custom.iter().all(|(slot, pill)| {
+                SLOTS.contains(&slot.as_str())
+                    && pill.valid()
+                    && !ISLANDS
+                        .iter()
+                        .any(|p| p.1.eq_ignore_ascii_case(pill.name()))
+                    && !self.custom.iter().any(|(other, p)| {
+                        other != slot && p.name().eq_ignore_ascii_case(pill.name())
+                    })
+            })
+            && self.values.keys().all(|key| {
+                key.strip_prefix("pillColor.")
+                    .or_else(|| key.strip_prefix("display."))
+                    .is_none_or(|id| self.pill_name(id).is_some())
+            })
+    }
+
+    // Avoid formatting a key for every pill on every frame.
+    pub(crate) fn pill_colour(&self, id: &str) -> Option<u32> {
+        use std::ops::Bound::{Excluded, Included};
+        self.values
+            .range::<str, _>((Included("pillColor."), Excluded("pillColor/")))
+            .find_map(|(key, v)| (key.strip_prefix("pillColor.") == Some(id)).then_some(v))
+            .and_then(|v| parse_hex(v.as_str()?))
+    }
+
+    pub(super) fn pill_directory(&self, rows: &mut Vec<Row>, tray: bool) {
+        let active = self.visible_order(tray);
+        let inactive = ISLANDS
+            .iter()
+            .map(|p| p.0)
+            .chain(self.custom_pills().map(|p| p.0))
+            .filter(|&id| id != "tray" && !self.order.iter().any(|s| s == id));
+        for id in active {
+            let Some(name) = self.pill_name(id) else {
+                continue;
+            };
+            let display = match self.text(&format!("display.{id}")) {
+                "None" => "Hidden",
+                "Primary" if self.enabled("both") => "Primary display",
+                "Secondary" if self.enabled("both") => "Secondary displays",
+                _ if self.enabled("both") => "All displays",
+                _ => "Main display",
+            };
+            rows.push(row(
+                format!("configurePill:{id}"),
+                format!("{name} · {display}"),
+                Kind::Action,
+            ));
+        }
+        let mut inactive = inactive.peekable();
+        if inactive.peek().is_some() {
+            rows.push(row("", "Available pills", Kind::Heading));
+            for id in inactive {
+                if let Some(name) = self.pill_name(id) {
+                    rows.push(row(format!("configurePill:{id}"), name, Kind::Action));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn pill_rows(&self, id: &str) -> Vec<Row> {
+        let Some(name) = self.pill_name(id) else {
+            return vec![];
+        };
+        let mut rows = vec![
+            row("allPills", "All pills", Kind::Action),
+            row("", name, Kind::Heading),
+        ];
+        if !matches!(id, "apps" | "pill" | "status" | "tray") {
+            rows.push(row(
+                format!("island:{id}"),
+                format!("Show {name}"),
+                Kind::Toggle,
+            ));
+        }
+        if self.order.iter().any(|other| other == id) || id == "tray" {
+            let choices = if self.enabled("both") {
+                PILL_DISPLAYS
+            } else {
+                &["All", "None"]
+            };
+            rows.push(row(
+                format!("display.{id}"),
+                "Show on",
+                Kind::Choice(choices),
+            ));
+            rows.push(row(
+                format!("opacity:{id}"),
+                "Background opacity",
+                Kind::Range(0, 100),
+            ));
+            rows.push(row(
+                format!("pillColor.{id}"),
+                "Background colour",
+                Kind::Text,
+            ));
+            if self.enabled("unifiedOpacity") {
+                rows.push(row("","The global background setting overrides this opacity. Turn it off in Backgrounds to use this slider.",Kind::Note));
+            }
+            if id == "disk" {
+                rows.push(row(
+                    "disk",
+                    "Disk space",
+                    Kind::Choice(&["Free space", "Used"]),
+                ));
+            }
+        }
+        if id == "pill" {
+            if !self.enabled("media") {
+                rows.push(row(
+                    "",
+                    "Media is turned off. Enable it in Home panel to see playback controls.",
+                    Kind::Note,
+                ));
+            }
+            rows.extend(self.media_rows());
+        }
+        let link = match id {
+            "discord" | "github" => Some("Accounts"),
+            "weather" => Some("Weather"),
+            "chatgpt" | "ai" => Some("AI limits"),
+            "apps" | "tray" => Some("Bar"),
+            "status" => Some("General"),
+            _ => None,
+        };
+        if let Some(page) = link {
+            rows.push(row(format!("settings:{page}"), page, Kind::Action));
+        }
+        if id == "wallpaper" {
+            rows.push(row("", "Click the pill to choose a Glass preview image. Your Windows wallpaper stays unchanged.", Kind::Note));
+        }
+        if self.custom.contains_key(id) {
+            rows.push(row(
+                format!("removePill:{id}"),
+                "Remove from Glass",
+                Kind::Action,
+            ));
+            rows.push(row(
+                "",
+                "Your original JSON file stays on disk.",
+                Kind::Note,
+            ));
+        }
+        rows
+    }
+}

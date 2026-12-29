@@ -27,7 +27,12 @@ impl Desktop {
             self.save_field();
             if let Some(key) = action.strip_prefix("edit:") {
                 self.edit = key.into();
-                self.draft.begin(self.cfg.text(key));
+                let value = if crate::settings::colour_field(key) {
+                    self.cfg.colour_override(key).unwrap_or_default()
+                } else {
+                    self.cfg.text(key)
+                };
+                self.draft.begin(value);
             } else {
                 if action.starts_with("home:") {
                     self.home.command(action);
@@ -115,6 +120,11 @@ impl Desktop {
                 self.query.clone_from(&next.value);
                 self.selected = 0;
                 self.scroll = 0.;
+                if self.panel == "player"
+                    && let Err(reason) = self.player.search_more(&self.query)
+                {
+                    self.banner(reason);
+                }
                 true
             }
             key if key.starts_with("home:") => self.home.replace_field(key, &next.value),

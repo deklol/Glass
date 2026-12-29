@@ -21,7 +21,7 @@ fn title(id: &str) -> &'static str {
         "disk" => "Disks",
         "screen" => "Screen time",
         "weather" => "Weather",
-        "wallpaper" => "Wallpaper",
+        "wallpaper" => "Preview wallpaper",
         "ai" => "AI limits",
         "github" => "GitHub",
         _ => "Status",
@@ -60,9 +60,10 @@ pub(super) fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
     let id = id(d);
     let body = r.at(18., -d.scroll, r.width - 36., r.height);
     let settings = match id {
-        "ai" => "settings:AI limits",
-        "github" | "weather" => "settings:Weather and accounts",
-        _ => "settings:Bar",
+        "ai" => "settings:AI limits".to_owned(),
+        "github" => "settings:Accounts".to_owned(),
+        "weather" => "settings:Weather".to_owned(),
+        _ => format!("configurePill:{id}"),
     };
     let outer = v.current_clip();
     v.clip(Some(outer.map_or(r, |clip| clip.intersection(r))));
