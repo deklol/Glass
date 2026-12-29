@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.31 · Windows 11 x64 · Rust · MIT licence" />
+  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.32 · Windows 11 x64 · Rust · MIT licence" />
 </p>
 
 <p align="center">
@@ -84,15 +84,15 @@ Right-click the bar and open **Settings**. Search by name or description, or sta
 > Glass uses a locally trusted test certificate. You need the complete signed kit and its independently supplied checksums. If [Releases](https://github.com/deklol/Glass/releases) is empty, a downloadable build has yet to be published there. A source ZIP cannot install Glass.
 
 1. **Keep a way back.** Extract the kit to a local folder. A first install requires a verified restore point. For an update, keep the previous kit and select its `Release.json` when asked.
-2. **Review setup.** Check the publisher and checksum of **GlassSetup.exe**. Open it as your normal Windows user. Stop if the signer is unexpected or untrusted. The optional [permission to close administrator windows](packaging/README.md#closing-administrator-windows) is selected by default. Clear it to skip that permission.
+2. **Review setup.** Check the publisher and checksum of **GlassSetup.exe**. Open it as your normal Windows user. Stop if the signer is unexpected or untrusted. [Closing administrator windows](packaging/README.md#closing-administrator-windows) is optional and starts off on a fresh install.
 3. **Open Glass from Start.** Launch at sign-in is optional. Enable the integrations you want in **Settings → Plugins**, then open **Accounts** to connect. The [illustrated account guide](docs/accounts.html) works offline from the kit. On GitHub, save the HTML file and open it locally.
-4. **Choose when to update.** **Settings → About → View updates** opens the private releases page. Compare versions and [verify the new kit](docs/updates.md). Opening the page installs nothing.
+4. **Choose when to update.** **Settings → About** offers manual checks, automatic downloads and installation when idle. [Private updates](docs/updates.md) require GitHub CLI. Use Glass Setup if administrator window closing is enabled.
 
 ### Back to the Windows taskbar
 
 Explorer keeps running while Glass is active. Choose **Exit Glass** or use <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>G</kbd>. If Glass stops responding, use the independent recovery shortcut <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>R</kbd>. Check that the Windows taskbar has returned.
 
-To remove Glass, turn off launch at sign-in, exit and open the matching setup kit. Select **Review removal** and approve removal of the optional close task if prompted. Keep your recovery receipt private. [Installation, rollback and removal guide](packaging/README.md)
+To remove Glass, turn off launch at sign-in and choose **Settings → General → Uninstall Glass → Review → Open setup**. Choose **Review removal**. If Glass cannot open the saved kit, exit and use the matching **GlassSetup.exe**. [Installation, rollback and removal guide](packaging/README.md)
 
 ---
 
@@ -112,7 +112,7 @@ Setup never imports certificates or relaxes Windows security settings. A public 
 <details>
 <summary><strong>Account access and local data</strong></summary>
 
-- **Spotify** requests playlist access through your browser. **Enable playback** adds [Spotify playback permission](https://developer.spotify.com/personal/documentation/web-api/reference/start-a-users-playback) separately. **Discord** uses the desktop client for voice activity and controls. Each integration needs its own public application ID and provider permission. Earlier Discord test builds used a fixed ID. Enter your own ID and reconnect once after upgrading. Never enter tokens, passwords or client secrets.
+- **Spotify** requests playlist access through your browser. **Enable playback** adds [Spotify playback permission](https://developer.spotify.com/personal/documentation/web-api/reference/start-a-users-playback) separately. **Discord** uses the desktop client for voice activity and controls. In [publisher-configured builds](docs/provider-setup.md), choose **Connect**. If an ID field appears, follow the guide for that service. Never enter tokens, passwords or client secrets.
 - **Gmail** checks the inbox every two minutes or checks for new arrivals every 30 seconds with optional [metadata access](https://developers.google.com/workspace/gmail/api/auth/scopes). Count-only access permits label edits. Metadata access permits headers. Glass requests IDs, labels and counts, skips message contents and makes no mailbox changes. [Remove Google access](https://myaccount.google.com/connections).
 - **Saved connections** · Windows protects Spotify and Gmail refresh tokens for your account in the installed app’s local cache. Glass Setup excludes that cache from recovery copies. Discord handles its own authorisation. Glass can reconnect when the integration is active. Choose **Disconnect** or **Unlink** in **Accounts** to stop reconnection on this PC.
 - **Local pill data** · A paired helper writes a plain-text snapshot. The file may outlast the reading or the pairing. Keep sensitive information out of it and share the copied path only with a trusted helper.

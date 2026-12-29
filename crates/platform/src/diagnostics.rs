@@ -6,6 +6,8 @@ pub(crate) use errors::production;
 mod performance;
 
 use performance::Performance;
+#[cfg(test)]
+pub(crate) use performance::RenderProbe;
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,

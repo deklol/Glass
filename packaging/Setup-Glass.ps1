@@ -107,6 +107,102 @@ function Get-SetupMode($Release, $Installed) {
     'Update'
 }
 
+function Get-SetupCacheFolder([string]$Cache, [version]$Version) {
+    if ($Version.Revision -ne 0) { throw 'Expected a Glass package version ending in .0.' }
+    $folder = Join-Path $Cache "Glass-$($Version.ToString(3))"
+    Assert-GlassPath $folder
+    $folder
+}
+
+# Open-SetupKit checks the signed launcher, release, package and deployment scripts.
+# Also bind the rehearsal and external guide to the release before keeping a copy.
+function Open-RetainedKit([string]$Folder, [string]$Hash, [string]$Publisher, $Locks) {
+    $record = Open-SetupKit $Folder $Hash $Publisher $Locks
+    $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $Folder 'Glass.msix'))
+    try {
+        $guide = $archive.GetEntry('accounts.html')
+        if (!$guide -or $guide.Length -lt 1 -or $guide.Length -gt 1MB) { throw 'The package has no valid account guide.' }
+        $reader = $guide.Open()
+        try { $guideHash = (Get-FileHash -InputStream $reader).Hash }
+        finally { $reader.Dispose() }
+    } finally { $archive.Dispose() }
+    foreach ($file in 'GlassSetup.exe','accounts.html','Test-GlassDeployment.ps1') {
+        $path = Join-Path $Folder $file
+        Assert-GlassPath $path
+        $stream = [IO.File]::OpenRead($path)
+        $Locks.Add($stream)
+        $limit = if ($file -eq 'Test-GlassDeployment.ps1') { 128KB } else { 1MB }
+        if ($stream.Length -lt 1 -or $stream.Length -gt $limit) { throw "Invalid size for $file." }
+        if ($file -eq 'GlassSetup.exe') {
+            if ((Get-SetupPin $path $Publisher) -ne $Hash) { throw 'The signed setup launcher changed.' }
+        } else {
+            $expected = if ($file -eq 'accounts.html') { $guideHash } else { $record.Rehearsal }
+            if ((Get-FileHash -InputStream $stream).Hash -ne $expected) { throw "The signed kit does not match $file." }
+            if ($file -ne 'accounts.html') { Assert-SetupSignature $path $Publisher }
+        }
+    }
+    $record
+}
+
+function Save-SetupKit([string]$Source, [string]$Cache, [string]$Hash, [string]$Publisher) {
+    $held = [Collections.Generic.List[IDisposable]]::new()
+    try {
+        $record = Open-RetainedKit $Source $Hash $Publisher $held
+        $target = Get-SetupCacheFolder $Cache $record.Version
+        $existing = Test-Path -LiteralPath $target
+        if ($existing) {
+            $destination = $target
+        } else {
+            $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($Cache))
+            if ($drive.AvailableFreeSpace -lt 80MB) { throw 'Allow 80 MiB for the verified setup kit.' }
+            [void][IO.Directory]::CreateDirectory($Cache)
+            Assert-SetupFolder $Cache
+            $destination = Join-Path $Cache ('.Glass-' + [guid]::NewGuid().ToString('N') + '.partial')
+            [void](New-Item -ItemType Directory -Path $destination -ErrorAction Stop)
+        }
+        foreach ($file in 'GlassSetup.exe','Release.json','accounts.html','Glass.msix','Manage-Glass.ps1',
+                         'Setup-Glass.ps1','New-GlassRestorePoint.ps1','Test-GlassDeployment.ps1') {
+            Assert-SetupFolder $destination
+            $inputPath = Join-Path $Source $file
+            $outputPath = Join-Path $destination $file
+            Assert-GlassPath $outputPath
+            if (!$existing) { [IO.File]::Copy($inputPath, $outputPath, $false) }
+            if ([IO.FileInfo]::new($outputPath).Length -ne [IO.FileInfo]::new($inputPath).Length -or
+                (Get-FileHash -LiteralPath $outputPath).Hash -ne (Get-FileHash -LiteralPath $inputPath).Hash) {
+                throw "The retained kit differs at $file. Setup preserved both copies and stopped before installation."
+            }
+        }
+        if (!$existing) {
+            Assert-SetupFolder $destination
+            Assert-GlassPath $target
+            [IO.Directory]::Move($destination,$target)
+        }
+        $target
+    } finally { foreach ($stream in $held) { $stream.Dispose() } }
+}
+
+function Find-PreviousSetup([string]$Cache, $Installed, [string]$Publisher) {
+    $folder = Get-SetupCacheFolder $Cache $Installed.Version
+    if (!(Test-Path -LiteralPath $folder)) { return }
+    $old = Get-PreviousSetup (Join-Path $folder 'Release.json') $Publisher $Installed.Version
+    if (!$old.Hash) { return }
+    $held = [Collections.Generic.List[IDisposable]]::new()
+    try {
+        $record = Open-RetainedKit $folder $old.Hash $Publisher $held
+        Assert-GlassRegistration $Installed @{Data=$record}
+        $old
+    } finally { foreach ($stream in $held) { $stream.Dispose() } }
+}
+
+function Test-SetupCloseEnabled($Installed) {
+    if (!$Installed -or [version]$Installed.Version -lt [version]'0.1.27.0') { return $false }
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $task = Get-GlassCloseTask $identity.User.Value (Join-Path $Installed.InstallLocation 'glass-close.exe')
+        [bool]($task -and $task.Enabled)
+    } finally { $identity.Dispose() }
+}
+
 function Get-SetupArguments([string]$Mode, [string]$Hash, $Old, [bool]$Running, [long]$Manual, [bool]$AdminClose = $false) {
     if ($Mode -in 'EnableClose','DisableClose') { return @{ ReleaseHash=$Hash; Action=$Mode } }
     $options = @{ ReleaseHash = $Hash; Action = 'Install' }
@@ -215,7 +311,7 @@ function New-SetupWindow {
           </StackPanel>
           <StackPanel Name="CloseOption" Visibility="Collapsed">
             <CheckBox Name="AdminClose" Margin="0,15,0,0" Foreground="White" FontWeight="SemiBold"
-                      Content="Close administrator windows from thumbnails"/>
+                      Content="Allow closing administrator windows (optional)"/>
             <TextBlock Margin="20,5,0,0" Foreground="#D5D7DE" FontSize="13" LineHeight="18"
                        Text="Windows asks for approval during setup. A task for your account runs the signed Glass helper only when needed. Each X asks that window to close without extra approval. Apps can still ask you to save."/>
           </StackPanel>
@@ -241,13 +337,13 @@ function New-SetupWindow {
 '@)
 }
 
-function Show-SetupPlan($Ui, [string]$Mode, [string]$Version, [string]$Previous) {
+function Show-SetupPlan($Ui, [string]$Mode, [string]$Version, [string]$Previous, [bool]$CloseEnabled = $false) {
     $Ui.Version.Text = "Version $Version   /   Windows 11 x64"
     $Ui.Review.Content = "Review $($Mode.ToLowerInvariant())"
     $Ui.Status.Text = 'Review checks your PC first. You can cancel before anything changes.'
     $supported = [version]$Version -ge [version]'0.1.27.0'
     $offerClose = $Mode -in 'Install','Update' -and $supported
-    $Ui.AdminClose.IsChecked = $offerClose
+    $Ui.AdminClose.IsChecked = $offerClose -and $Mode -eq 'Update' -and $CloseEnabled
     $Ui.CloseOption.Visibility = if ($offerClose) { 'Visible' } else { 'Collapsed' }
     $Ui.Manage.Visibility = if ($Mode -in 'Remove','Permission' -and $supported) { 'Visible' } else { 'Collapsed' }
     $Ui.Permission.Visibility = if ($Mode -eq 'Permission') { 'Visible' } else { 'Collapsed' }
@@ -263,7 +359,7 @@ function Show-SetupPlan($Ui, [string]$Mode, [string]$Version, [string]$Previous)
             $Ui.TitleText.Text = "Update Glass from $Previous"
             $Ui.Intro.Text = 'Keep your preferences and update this account. If Glass is open, it will close and restart. Unsaved timers reset. Other applications stay open.'
             $Ui.Caption.Text = 'Keep a way back'
-            $Ui.Details.Text = "Choose Release.json from your extracted $Previous kit so setup can back up the current package before updating."
+            $Ui.Details.Text = "Setup checks the previous $Previous kit for recovery. If missing, choose Release.json from your extracted copy."
             if ([version]$Previous -ge [version]'0.1.27.0') {
                 $Ui.Details.Text += ' If enabled, Windows asks to remove the previous close permission before updating.'
             }
@@ -272,7 +368,7 @@ function Show-SetupPlan($Ui, [string]$Mode, [string]$Version, [string]$Previous)
         'Remove' {
             $Ui.TitleText.Text = if ($supported) { 'Manage installed Glass' } else { 'Uninstall Glass' }
             $Ui.Manage.Content = 'Manage permission'
-            $Ui.Intro.Text = 'To disconnect accounts, unlink them in Glass first. Turn off launch at sign-in, then press Ctrl + Alt + Shift + G. Check that the Windows taskbar is back.'
+            $Ui.Intro.Text = 'Check that the Windows taskbar is back. If Glass is still running, press Ctrl + Alt + Shift + G to exit. You can cancel to disconnect accounts first.'
             $Ui.Caption.Text = 'Keep a private recovery copy'
             $Ui.Details.Text = 'Remove Glass from this account. Setup saves the package, preferences and supported caches. Account sessions may be lost. Separate Codex hooks and Windows certificate trust stay unchanged.'
             $Ui.Details.Text += ' If enabled, approve removal of the close permission first.'
@@ -288,6 +384,9 @@ function Show-SetupPlan($Ui, [string]$Mode, [string]$Version, [string]$Previous)
             $Ui.Manage.Content = 'Back to installation options'
             $Ui.Review.Content = 'Review permission'
         }
+    }
+    if ($Mode -in 'Install','Update') {
+        $Ui.Details.Text += ' Setup keeps a verified kit in %LOCALAPPDATA%\Glass.Updates for future updates and removal.'
     }
 }
 
@@ -360,6 +459,9 @@ function Complete-SetupStep {
             Set-SetupBusy $false 'Cancelled. No changes were made.'
             return
         }
+        if ($state.Arguments.Action -eq 'Install') {
+            $state.Kit = Save-SetupKit $PSScriptRoot $cache $ReleaseHash $Signer
+        }
         Start-SetupCheck $state $true
         Set-SetupBusy $true 'Applying the verified plan. Keep setup open until the final checks finish.'
         return
@@ -381,7 +483,8 @@ function Complete-SetupStep {
         $ui.TitleText.Text = 'Glass is ready'
         $ui.Intro.Text = 'Open Glass from Start. In Settings, open Plugins for Codex setup, Accounts for Spotify, Discord and Gmail, or Pills to customise your bar. Press Ctrl + Alt + Shift + G to exit Glass.'
     }
-    $result = "Save this receipt privately. Keep the extracted kit and the backup in $recovery."
+    $result = "Save this receipt privately. Keep the backup in $recovery."
+    if ($state.Kit) { $result += [Environment]::NewLine + "Setup kit saved in $($state.Kit)." }
     if ($state.Arguments.ContainsKey('EnableAdminClose')) {
         $notice = $messages | Where-Object { $_ -like 'Administrator close *' } | Select-Object -Last 1
         if (!$notice) { $notice = 'Administrator close permission could not be verified.' }
@@ -391,11 +494,23 @@ function Complete-SetupStep {
 }
 
 Add-Type -AssemblyName PresentationFramework
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $locks = [Collections.Generic.List[IDisposable]]::new()
-$state = @{ Job = $null; Previous = $null; Controller = Join-Path $PSScriptRoot 'Manage-Glass.ps1' }
+$state = @{ Job = $null; Previous = $null; Kit = $null; Controller = Join-Path $PSScriptRoot 'Manage-Glass.ps1' }
 $recovery = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Glass.Recovery'
+$cache = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Glass.Updates'
 try {
     $release = Open-SetupKit $PSScriptRoot $ReleaseHash $Signer $locks
+    # Import only read-only validators from the signed, hash-checked, locked controller.
+    $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile($state.Controller,[ref]$null,[ref]$errors)
+    if ($errors.Count) { throw $errors[0] }
+    foreach ($item in $ast.EndBlock.Statements) {
+        if ($item -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $item.Name -in 'Assert-GlassPath','Assert-GlassRegistration','Assert-GlassCloseTask','Get-GlassCloseTask') {
+            . ([scriptblock]::Create($item.Extent.Text))
+        }
+    }
     $installed = Get-AppxPackage -Name 'Glass.Desktop'
     $mode = Get-SetupMode $release $installed
     $state.Page = $mode
@@ -408,7 +523,18 @@ try {
              'Progress','Status','Receipt','Cancel','Review') {
         $ui[$name] = $window.FindName($name)
     }
-    Show-SetupPlan $ui $mode $release.Version $previous
+    $enabled = $mode -eq 'Update' -and (Test-SetupCloseEnabled $installed)
+    Show-SetupPlan $ui $mode $release.Version $previous $enabled
+    if ($mode -eq 'Update') {
+        try {
+            $prior = Find-PreviousSetup $cache $installed $Signer
+            if ($prior) {
+                $state.Previous = $prior.Folder
+                $ui.Digest.Text = $prior.Hash
+                $ui.KitName.Text = "Verified Glass $previous recovery kit"
+            }
+        } catch { $ui.Status.Text = 'Saved kit could not be verified. Choose the previous signed kit manually.' }
+    }
     $timer = [Windows.Threading.DispatcherTimer]::new()
     $timer.Interval = [TimeSpan]::FromMilliseconds(140)
     $timer.Add_Tick({

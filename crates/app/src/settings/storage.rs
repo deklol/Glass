@@ -368,7 +368,7 @@ impl Settings {
         if !doc.settings.values.contains_key("discordLink") {
             doc.settings.include_discord();
         }
-        // Old voice links used the developer's ID. Require the user's own ID.
+        // Never attach a legacy link without its original ID to a new publisher.
         if doc.settings.text("discordApp").is_empty() && doc.settings.enabled("discordLink") {
             doc.settings.toggle("discordLink");
         }
@@ -568,6 +568,62 @@ mod tests {
         assert!(restored.pill_active("chatgpt") && restored.pill_active("ai"));
         assert_eq!(restored.text("display.chatgpt"), "Primary");
         assert_eq!(restored.text("display.ai"), "Secondary");
+    }
+
+    #[test]
+    fn publisher_clients_simplify_setup_without_reassigning_saved_grants() {
+        use crate::settings::{PAGES, PUBLIC_CLIENTS};
+        let page = PAGES.iter().position(|p| *p == "Accounts").unwrap();
+        let mut cfg = Settings::default();
+        let rows = cfg.rows(page);
+        let visible = |key: &str| rows.iter().any(|r| r.key == key);
+        let providers = [
+            (
+                "discordApp",
+                "discordLink",
+                "discord:connect",
+                "123456789012345678",
+            ),
+            (
+                "spotifyApp",
+                "spotifyLink",
+                "accounts:library",
+                "abcdef0123456789abcdef0123456789",
+            ),
+            (
+                "gmailApp",
+                "gmailLink",
+                "gmail:connect",
+                "123-dev.apps.googleusercontent.com",
+            ),
+        ];
+        let mut configured = false;
+        for ((key, raw), (field, link, button, custom)) in PUBLIC_CLIENTS.into_iter().zip(providers)
+        {
+            assert_eq!(key, field);
+            let id = raw.filter(|id| !id.is_empty() && valid_text(key, id));
+            configured |= id.is_some();
+            assert_eq!(visible(key), id.is_none());
+            assert!(visible(button));
+            assert_eq!(cfg.sign_in_client(key), id.unwrap_or_default());
+            assert!(cfg.text(key).is_empty() && !cfg.enabled(link));
+            cfg.toggle(link);
+            assert!(!decode_preferences(&cfg).unwrap().enabled(link));
+            cfg.pin_client(key);
+            cfg = decode_preferences(cfg).unwrap();
+            assert_eq!(cfg.enabled(link), id.is_some());
+            assert_eq!(cfg.text(key), id.unwrap_or_default());
+            cfg.set_text(key, custom);
+            cfg.pin_client(key);
+            assert_eq!(cfg.sign_in_client(key), custom);
+        }
+        assert_eq!(visible("manualClients"), configured);
+        let mut manual = Settings::default();
+        manual.toggle("manualClients");
+        for (key, ..) in providers {
+            assert!(manual.sign_in_client(key).is_empty());
+            assert!(manual.rows(page).iter().any(|r| r.key == key));
+        }
     }
 
     #[test]

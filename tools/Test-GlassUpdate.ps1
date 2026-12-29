@@ -24,7 +24,8 @@ $tag = 'v2.10.3'
 $file = 'Glass-2.10.3-Windows-x64.zip'
 $asset = @{ name=$file; digest="sha256:$hash"; size=99; state='uploaded' }
 $revision = @{ id=123; target_commitish=$sha; tag_name=$tag; draft=$true; prerelease=$false; assets=@($asset) }
-$mock = @{ Public=$false; Created=0; Uploaded=0; Published=0; Corrupt=$false; Duplicate=$false; BlankLines=$false }
+$mock = @{ Public=$false; Created=0; Uploaded=0; Published=0; Corrupt=$false; Duplicate=$false; BlankLines=$false
+    Downloads=0; Applied=0; Helper=$false; Detached=$true; Idle=$true; Managed=0 }
 
 function Get-GlassHead { $sha }
 function Test-GlassPublishPreview {
@@ -42,6 +43,7 @@ function Invoke-GlassGitHub {
         if ($args -cnotcontains "github.com/$repo" -or $args -contains '--clobber') { throw 'Unexpected asset arguments.' }
         if ($args[1] -eq 'upload' -and $args[3] -ceq $Sample) { $mock.Uploaded++; return }
         if ($args[1] -eq 'download' -and $args -ccontains $file) {
+            $mock.Downloads++
             [IO.File]::Copy($Sample,(Join-Path $args[-1] $file))
             return
         }
@@ -77,6 +79,7 @@ function Invoke-GlassGitHub {
         }
         "repos/$repo/git/ref/tags/$tag" { return (@{object=@{sha=$sha}} | ConvertTo-Json) }
         "repos/$repo/releases/latest" { return ($revision | ConvertTo-Json -Depth 4) }
+        "repos/$repo/releases/tags/$tag" { return ($revision | ConvertTo-Json -Depth 4) }
         default { throw "Unexpected request $route" }
     }
 }
@@ -112,6 +115,7 @@ $revision.assets = @($asset)
 $info = Get-GlassAsset $revision $true
 Assert-Blocked { Save-GlassUpdate $info @{Version=$info.Version} '' } 'newer release'
 Assert-Blocked { Save-GlassUpdate $info @{Version=[version]'10.0.0.0'} '' } 'newer release'
+Assert-Blocked { Save-GlassUpdate $info @{Version=[version]'1.0.0.0'} '' -Recovery } 'match the installed'
 if (Get-GlassLatest) { throw 'Empty feed returned an update.' }
 $mock.BlankLines = $true
 if ((Get-GlassLatest) -or (Get-GlassTags)) { throw 'Blank GitHub output was treated as a release.' }
@@ -121,13 +125,50 @@ if ((Get-GlassLatest).Hash -cne $hash) { throw 'Unexpected latest release hash.'
 $revision.target_commitish = 'f' * 40
 Assert-Blocked { Get-GlassLatest } 'expected Glass commit'
 $revision.target_commitish = $sha
+$installed = @{ Version=[version]'1.0.0.0' }
+function Get-GlassInstall { $installed }
+function Start-GlassSetup([string]$Launcher) {
+    if ($Launcher -cne (Join-Path $stage 'GlassSetup.exe') -or $args.Count) { throw 'Unexpected setup invocation.' }
+    $mock.Managed++
+}
+function Assert-GlassNoHelper { if ($mock.Helper) { throw 'registered' } }
+function Assert-GlassDetached { if (!$mock.Detached) { throw 'packaged' } }
+function Assert-GlassRegistration($Package, $Kit) {
+    if ([version]$Kit.Data.Version -ne $Package.Version -or $Kit.Data.Signer -ne $ExpectedSigner) { throw 'registration mismatch' }
+}
+function Invoke-GlassController([string]$Folder, [string]$Hash, $Previous, [bool]$IdleOnly) {
+    $options = Get-GlassApplyOptions $Hash $Previous $IdleOnly
+    if (!$options.InAppUpdate -or !$options.Restart -or $options.Action -cne 'Install' -or $options.Confirm -or
+        $options.ContainsKey('EnableAdminClose') -or !$options.WhenIdle -or $options.PreviousHash -ne ('C'*64) -or
+        $options.ReleaseHash -ne (Get-GlassFileHash (Join-Path $Folder 'Release.json'))) { throw 'Unsafe controller options.' }
+    if (!$mock.Idle) { throw 'BUSY' }
+    $mock.Applied++
+    $installed.Version = $installed.Package.Version = (Get-GlassVersion $tag)
+}
+if ((Invoke-GlassAppUpdate 'AppCheck' '' '') -cne 'AVAILABLE 2.10.3' -or $mock.Downloads) {
+    throw 'A metadata check initiated staging or returned an unexpected version.'
+}
+Assert-Blocked { Invoke-GlassAppUpdate 'AppApply' '2.10.2' '' } 'CHANGED'
+$installed.Version = $info.Version
+Assert-Blocked { Invoke-GlassAppUpdate 'AppApply' '2.10.3' '' } 'CHANGED'
+if ((Invoke-GlassAppUpdate 'AppStage' '' '') -cne 'CURRENT' -or $mock.Downloads) { throw 'An equal version was staged.' }
 $mock.Duplicate = $false
+if ((Invoke-GlassAppUpdate 'AppCheck' '' '') -cne 'CURRENT') { throw 'Empty feed offered a version.' }
+Assert-Blocked { Invoke-GlassAppUpdate 'AppApply' '2.10.3' '' } 'CHANGED'
+Assert-Blocked { Get-GlassApplyOptions $hash $null $false } 'previous signed kit'
+$click = Get-GlassApplyOptions $hash @{Hash='C'*64;Folder='old'} $false
+if ($click.WhenIdle -or !$click.InAppUpdate -or !$click.Restart -or $click.Confirm) { throw 'Unexpected interactive options.' }
+Write-Output 'Passed metadata-only checks, no-release handling, stale version and missing rollback pin refusals.'
 
 $parent = Join-Path $root 'target'
 if (![IO.Directory]::Exists($parent)) { $parent = [IO.Path]::GetTempPath() }
 $sandbox = New-GlassScratch $parent
 $created = [Collections.Generic.List[string]]::new()
 try {
+    $mock.Public = $true
+    Assert-Blocked { Invoke-GlassAppUpdate 'AppManage' '' $sandbox } 'RECOVERY'
+    $mock.Public = $false
+    if ($mock.Managed) { throw 'Management started without cached media.' }
     foreach ($first in '../outside.txt','GlassSetup.exe','accounts.html:payload','ACCOUNTS.HTML') {
         $memory = [IO.MemoryStream]::new()
         $folder = New-GlassScratch $sandbox
@@ -196,16 +237,100 @@ try {
         finally { $stream.Dispose() }
     } finally { $reader.Dispose() }
     $final = Join-Path $sandbox "Glass-$($info.Version.ToString(3))"
+    $entries = 'accounts.html','Release.json','GlassSetup.exe','Setup-Glass.ps1',
+        'Manage-Glass.ps1','New-GlassRestorePoint.ps1','Test-GlassDeployment.ps1','Glass.msix'
+    $verified = foreach ($name in $entries) { Join-Path $final $name }
     try {
         Save-GlassUpdate $info $installed $sandbox | Out-Null
         Assert-Blocked { Save-GlassUpdate $info $installed $sandbox } 'already exists'
         if ((Get-ChildItem -LiteralPath $final -Force).Count -ne 8) { throw 'Incomplete staged kit.' }
     } finally {
         if (Test-Path -LiteralPath $final) {
-            $verified = foreach ($name in 'accounts.html','Release.json','GlassSetup.exe','Setup-Glass.ps1',
-                'Manage-Glass.ps1','New-GlassRestorePoint.ps1','Test-GlassDeployment.ps1','Glass.msix') { Join-Path $final $name }
             Clear-GlassScratch $final $verified
         }
     }
     Write-Output 'Passed signed kit retrieval fixtures. No network, installation or app launch.'
+
+    $mock.Duplicate = $true
+    $mock.Downloads = 0
+    $version = $info.Version.ToString(3)
+    $installed.Package = @{Version=$installed.Version}
+    $cache = Join-Path $sandbox 'Glass.Updates'
+    $stage = Join-Path $cache "Glass-$version"
+    $staged = foreach ($name in $entries + $file) { Join-Path $stage $name }
+    try {
+        for ($i=0; $i -lt 2; $i++) {
+            if ((Invoke-GlassAppUpdate 'AppStage' '' $cache) -cne "STAGED $version") { throw 'Expected a verified staged version.' }
+        }
+        if ($mock.Downloads -ne 1 -or $mock.Applied -or $mock.Created -gt 2) { throw 'Unexpected staging side effect.' }
+        $asset.digest = 'sha256:' + ('f'*64)
+        Assert-Blocked { Invoke-GlassAppUpdate 'AppApply' $version $cache } 'checksum'
+        $asset.digest = "sha256:$hash"
+        $mock.Helper = $true
+        Assert-Blocked { Invoke-GlassAppUpdate 'AppApply' $version $cache } 'HELPER'
+        $mock.Helper = $false
+        $mock.Detached = $false
+        Assert-Blocked { Invoke-GlassAppUpdate 'AppApply' $version $cache } 'RECOVERY'
+        $mock.Detached = $true
+        Assert-Blocked { Invoke-GlassAppUpdate 'AppApply' $version $cache } 'RECOVERY'
+        if ($mock.Applied) { throw 'Applied without a verified recovery kit.' }
+        & {
+            function Open-GlassRecovery { @{Hash='C'*64;Folder='old'} }
+            [switch]$WhenIdle = $true
+            $mock.Idle = $false
+            Assert-Blocked { Invoke-GlassAppUpdate 'AppApply' $version $cache } 'BUSY'
+            $mock.Idle = $true
+            if ((Invoke-GlassAppUpdate 'AppApply' $version $cache) -cne "APPLIED $version" -or $mock.Applied -ne 1) {
+                throw 'Expected one simulated update.'
+            }
+        }
+        $locks = [Collections.Generic.List[IDisposable]]::new()
+        try {
+            $old = Open-GlassRecovery $installed $cache $locks
+            if ($old.Folder -cne $stage -or $old.Hash -ne (Get-GlassFileHash (Join-Path $stage 'Release.json'))) {
+                throw 'Did not reuse the previously verified kit.'
+            }
+        } finally { foreach ($lock in $locks) { $lock.Dispose() } }
+        $alternate = New-GlassScratch $sandbox
+        $retrieved = Join-Path $alternate "Glass-$version"
+        $locks = [Collections.Generic.List[IDisposable]]::new()
+        try {
+            $remote = Open-GlassRecovery $installed $alternate $locks
+            if ($remote.Folder -cne $retrieved -or $remote.Hash -ne $old.Hash -or $mock.Downloads -ne 2) {
+                throw 'Exact-version rollback retrieval failed.'
+            }
+        } finally {
+            foreach ($lock in $locks) { $lock.Dispose() }
+            if (Test-Path -LiteralPath $retrieved) {
+                $files = foreach ($name in $entries) { Join-Path $retrieved $name }
+                Clear-GlassScratch $retrieved $files
+            }
+            Clear-GlassScratch $alternate @()
+        }
+        [IO.File]::Delete((Join-Path $stage $file))
+        $mock.Public = $true
+        $extra = Join-Path $stage 'GlassSetup.exe.config'
+        [IO.File]::WriteAllText($extra,'fixture')
+        try { Assert-Blocked { Invoke-GlassAppUpdate 'AppManage' '' $cache } 'VERIFY' }
+        finally { [IO.File]::Delete($extra) }
+        if ((Invoke-GlassAppUpdate 'AppManage' '' $cache) -cne 'MANAGE' -or $mock.Managed -ne 1) {
+            throw 'The mock setup did not receive the verified installed kit offline.'
+        }
+        $mock.Public = $false
+        $installed.Version = [version]'0.0.0.0'
+        if ((Invoke-GlassAppUpdate 'AppStage' '' $cache) -cne "STAGED $version" -or $mock.Downloads -ne 3) {
+            throw 'Expected a signed archive to be added to the matching extracted kit.'
+        }
+        [IO.File]::AppendAllText((Join-Path $stage 'Manage-Glass.ps1'),'# altered')
+        $installed.Version = $info.Version
+        Assert-Blocked { Invoke-GlassAppUpdate 'AppManage' '' $cache } 'differ'
+        if ($mock.Managed -ne 1) { throw 'Changed setup kit was launched.' }
+        $installed.Version = [version]'0.0.0.0'
+        Assert-Blocked { Invoke-GlassAppUpdate 'AppApply' $version $cache } 'differ'
+        Write-Output 'Passed offline management handoff, tampered cache refusal and signed archive replenishment with mock setup.'
+        Write-Output 'Passed staged reuse, digest and controller tampering, helper, package identity, recovery and idle checks with simulated apply.'
+    } finally {
+        if (Test-Path -LiteralPath $stage) { Clear-GlassScratch $stage $staged }
+        if (Test-Path -LiteralPath $cache) { Clear-GlassScratch $cache @() }
+    }
 } finally { Clear-GlassScratch $sandbox $created }

@@ -13,6 +13,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $checks = 'Assert-GlassPath','Open-GlassInput','Read-GlassRelease','Assert-GlassStartup','Assert-GlassHelper','Assert-GlassUpgrade'
 foreach ($file in 'Build-Glass.ps1','Setup-Glass.ps1','Manage-Glass.ps1') {
     $errors = $null
@@ -28,16 +29,32 @@ foreach ($file in 'Build-Glass.ps1','Setup-Glass.ps1','Manage-Glass.ps1') {
 
 if ($PSCmdlet.ParameterSetName -eq 'Kit') {
     if ([bool]$PreviousRelease -ne [bool]$PreviousHash) { throw 'Supply both previous kit arguments together.' }
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
     $streams = [Collections.Generic.List[IDisposable]]::new()
     try {
         Assert-SetupFolder $Kit
         Open-GlassInput (Join-Path $Kit 'GlassSetup.exe') $SetupHash 1MB $Thumbprint
-        $meta = Open-SetupKit $Kit $ReleaseHash $Thumbprint $streams
+        $meta = Open-RetainedKit $Kit $ReleaseHash $Thumbprint $streams
         Open-GlassInput (Join-Path $Kit 'Test-GlassDeployment.ps1') $meta.Rehearsal 128KB $Thumbprint
         $current = Read-GlassRelease $Kit $ReleaseHash
         $zip = [IO.Compression.ZipFile]::OpenRead($current.Path)
         try {
+            if ([version]$meta.Version -ge [version]'0.1.32.0') {
+                foreach ($name in 'packaging/Manage-Glass.ps1','packaging/Setup-Glass.ps1','tools/Update-Glass.ps1') {
+                    $script = $zip.GetEntry($name)
+                    if (!$script -or $script.Length -gt 128KB) { throw "Missing or oversized update component $name." }
+                    $reader = [IO.StreamReader]::new($script.Open())
+                    try { $signed = $reader.ReadToEnd() } finally { $reader.Dispose() }
+                    $source = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) $name))
+                    $boundary = $signed.LastIndexOf('# SIG # Begin signature block',[StringComparison]::Ordinal)
+                    if ($boundary -lt 1 -or $signed.Substring(0,$boundary).TrimEnd() -cne $source.TrimEnd()) {
+                        throw "The embedded $name differs from the reviewed source."
+                    }
+                    if ($name.StartsWith('packaging/')) {
+                        $outer = Join-Path $Kit ([IO.Path]::GetFileName($name))
+                        if ($signed -cne [IO.File]::ReadAllText($outer)) { throw "Mismatched setup validator $name." }
+                    }
+                }
+            }
             $guide = $zip.GetEntry('accounts.html')
             if (!$guide -or $guide.Length -gt 1MB) { throw 'The offline account guide is missing or oversized.' }
             $source = Join-Path (Split-Path -Parent $PSScriptRoot) 'docs\accounts.html'
@@ -106,15 +123,22 @@ $launcher = Join-Path $root 'GlassSetup.exe'
 $snapshot = Join-Path $folder 'Snapshot.json'
 $complete = Join-Path $folder 'Completed.txt'
 $index = Join-Path $root 'Release.json'
-$fixtureFiles = 'Setup-Glass.ps1','Manage-Glass.ps1','Glass.msix','New-GlassRestorePoint.ps1'
+$fixtureFiles = 'Setup-Glass.ps1','Manage-Glass.ps1','New-GlassRestorePoint.ps1','Test-GlassDeployment.ps1','accounts.html'
+$cache = Join-Path $root 'Glass.Updates'
+$retained = Join-Path $cache 'Glass-1.2.3'
+$package = Join-Path $root 'Glass.msix'
 $timer = [Windows.Threading.DispatcherTimer]::new()
 try {
     [void][IO.Directory]::CreateDirectory($folder)
     foreach ($name in $fixtureFiles) { [IO.File]::WriteAllText((Join-Path $root $name), 'fixture') }
-    $payload = (Get-FileHash -LiteralPath (Join-Path $root 'Glass.msix')).Hash
+    $archive = [IO.Compression.ZipFile]::Open($package, 'Create')
+    try {
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,(Join-Path $root 'accounts.html'),'accounts.html')
+    } finally { $archive.Dispose() }
+    $payload = (Get-FileHash -LiteralPath (Join-Path $root 'Setup-Glass.ps1')).Hash
     @{
         Version=$release.Version; Signer='F'*40; Architecture='x64'; Name='Glass.Desktop'
-        Setup=$payload; Controller=$payload; Package=$payload; RestorePoint=$payload
+        Setup=$payload; Controller=$payload; Package=(Get-FileHash -LiteralPath $package).Hash; RestorePoint=$payload; Rehearsal=$payload
     } | ConvertTo-Json | Out-File -LiteralPath $index -Encoding UTF8 -NoClobber
     $hash = (Get-FileHash -LiteralPath $index).Hash
     New-GlassSetup (Join-Path $PSScriptRoot 'GlassSetup.cs') $launcher $release.Version ('F'*40) $hash ('D'*64)
@@ -124,7 +148,10 @@ try {
     # Only the synthetic folder is eligible for this isolated digest/lock test.
     & {
         function Assert-SetupSignature($Path,$Publisher) {
-            if ([IO.Path]::GetDirectoryName($Path) -ne $root -or $Publisher -ne ('F'*40)) { throw 'Unexpected fixture.' }
+            if ([IO.Path]::GetDirectoryName($Path) -notin $root,$retained -or $Publisher -ne ('F'*40)) { throw 'Unexpected fixture.' }
+        }
+        function Assert-GlassRegistration($Package,$Release) {
+            if ($Package.Version -ne $Release.Data.Version -or !$Package.Match) { throw 'Wrong synthetic installation.' }
         }
         $locks = [Collections.Generic.List[IDisposable]]::new()
         $package = Join-Path $root 'Glass.msix'
@@ -138,6 +165,26 @@ try {
             if ($kit.Version -ne $release.Version) { throw 'Failed to load the fixture kit.' }
             Assert-Blocked { [IO.File]::WriteAllText($package,'changed') }
         } finally { foreach ($lock in $locks) { $lock.Dispose() } }
+        $registration = @{Version=$release.Version;Match=$true}
+        if (Find-PreviousSetup $cache $registration ('F'*40)) { throw 'Offered a missing previous kit.' }
+        Assert-Blocked { Get-SetupCacheFolder $cache '1.2.3.1' }
+        if ((Save-SetupKit $root $cache $hash ('F'*40)) -ne $retained -or
+            [IO.Directory]::GetFiles($retained).Count -ne 8 -or
+            (Save-SetupKit $root $cache $hash ('F'*40)) -ne $retained -or
+            (Save-SetupKit $retained $cache $hash ('F'*40)) -ne $retained) { throw 'Kit storage or reuse failed.' }
+        $prior = Find-PreviousSetup $cache $registration ('F'*40)
+        if ($prior.Folder -ne $retained -or $prior.Hash -ne $hash) { throw 'Previous kit was not verified.' }
+        $registration.Match = $false
+        Assert-Blocked { Find-PreviousSetup $cache $registration ('F'*40) }
+        $registration.Match = $true
+        $copy = Join-Path $retained 'accounts.html'
+        [IO.File]::WriteAllText($copy,'changed')
+        Assert-Blocked { Save-SetupKit $root $cache $hash ('F'*40) }
+        Assert-Blocked { Find-PreviousSetup $cache $registration ('F'*40) }
+        if ([IO.File]::ReadAllText($copy) -ne 'changed') { throw 'Setup overwrote an unexpected file.' }
+        [IO.File]::WriteAllText((Join-Path $root 'Test-GlassDeployment.ps1'),'changed')
+        Assert-Blocked { Open-RetainedKit $root $hash ('F'*40) $locks }
+        foreach ($lock in $locks) { $lock.Dispose() }
         [IO.File]::WriteAllText($package,'changed')
         try { Assert-Blocked { Open-SetupKit $root $hash ('F'*40) $locks } }
         finally { foreach ($lock in $locks) { $lock.Dispose() } }
@@ -176,9 +223,11 @@ if ($PSCmdlet.ShouldProcess('Fixture','Exercise setup')) {
         if (!$ui.TitleText.Text -or !$ui.Review.Content -or
             (($ui.Manage.Visibility -eq 'Visible') -ne ($mode -eq 'Remove')) -or
             (($ui.CloseOption.Visibility -eq 'Visible') -ne ($mode -ne 'Remove')) -or
-            ($ui.AdminClose.IsChecked -ne ($mode -ne 'Remove')) -or
+            $ui.AdminClose.IsChecked -or
             (($ui.Manual.Visibility -eq 'Visible') -ne ($mode -eq 'Install')) -or
             (($ui.OldKit.Visibility -eq 'Visible') -ne ($mode -eq 'Update'))) { throw 'Wrong setup view.' }
+        Show-SetupPlan $ui $mode $release.Version '1.2.2.0' $true
+        if ($ui.AdminClose.IsChecked -ne ($mode -eq 'Update')) { throw 'Unexpected administrator close default.' }
         if ($mode -eq 'Remove') {
             Assert-Blocked { Show-SetupPlan $ui Permission '0.1.26.0' '0.1.26.0' }
             Show-SetupPlan $ui Permission $release.Version $release.Version
@@ -205,6 +254,13 @@ if ($PSCmdlet.ShouldProcess('Fixture','Exercise setup')) {
         }
         if ($mode -ne 'Install') { $window.Close() }
     }
+    $Signer = 'F'*40
+    $ReleaseHash = 'A'*64
+    $retention = @{Count=0}
+    function Save-SetupKit($Source,$Cache,$Hash,$Publisher) {
+        $retention.Count++
+        $retained
+    }
     $state = @{ Controller=$fixture; Arguments=Get-SetupArguments Install ('A'*64) $null $false 0 $true }
     $approve = $false
     Start-SetupCheck $state $false
@@ -214,11 +270,13 @@ if ($PSCmdlet.ShouldProcess('Fixture','Exercise setup')) {
     $state.Arguments.ReleaseHash = '0'*64
     Start-SetupCheck $state $false
     Assert-Blocked { Wait-SetupResult }
-    if ($state.Job -or $state.Commit) { throw 'Failed preview reached commit.' }
+    if ($state.Job -or $state.Commit -or $retention.Count) { throw 'Failed or cancelled preview reached commit.' }
     $state.Arguments.ReleaseHash = 'A'*64
     Start-SetupCheck $state $false
     Wait-SetupResult
-    if (!$state.Commit -or $ui.Review.IsEnabled) { throw 'Commit was not protected.' }
+    if (!$state.Commit -or $ui.Review.IsEnabled -or $retention.Count -ne 1 -or $state.Kit -ne $retained) {
+        throw 'Commit or retained setup kit was not protected.'
+    }
     Wait-SetupResult
     if ($ui.Receipt.Text -notlike "*$digest" -or $ui.Cancel.Content -ne 'Close') { throw 'Missing recovery receipt.' }
     if ($ui.Status.Text -notlike 'Administrator close was declined*' -or $ui.TitleText.Text -ne 'Glass is ready') {
@@ -229,10 +287,14 @@ if ($PSCmdlet.ShouldProcess('Fixture','Exercise setup')) {
 } finally {
     $timer.Stop()
     foreach ($name in $fixtureFiles) { [IO.File]::Delete((Join-Path $root $name)) }
-    foreach ($path in $complete,$snapshot,$fixture,$launcher,$index) {
+    foreach ($name in ($fixtureFiles + @('Glass.msix','GlassSetup.exe','Release.json'))) {
+        $path = Join-Path $retained $name
         if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
     }
-    foreach ($dir in $folder,$root) {
+    foreach ($path in $complete,$snapshot,$fixture,$launcher,$index,$package) {
+        if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
+    }
+    foreach ($dir in $retained,$cache,$folder,$root) {
         if ([IO.Directory]::Exists($dir)) { [IO.Directory]::Delete($dir, $false) }
     }
 }

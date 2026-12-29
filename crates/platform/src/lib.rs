@@ -25,6 +25,7 @@ pub mod startup;
 mod text;
 pub use text::text_width;
 mod thumbnails;
+pub mod updates;
 pub mod wallpaper;
 mod window;
 

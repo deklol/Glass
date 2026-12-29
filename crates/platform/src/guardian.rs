@@ -482,7 +482,11 @@ const READINESS: Duration = Duration::from_millis(32);
 static PARENT: OnceLock<OwnedHandle> = OnceLock::new();
 
 pub fn supervised_desktop() -> bool {
-    crate::diagnostics::desktop_trial() || PARENT.get().is_some()
+    crate::diagnostics::desktop_trial() || installed_desktop()
+}
+
+pub fn installed_desktop() -> bool {
+    PARENT.get().is_some()
 }
 
 pub(crate) fn parent_handle() -> Option<HANDLE> {

@@ -1,5 +1,13 @@
 # Performance verification
 
+## Isolated renderer check
+
+The ignored release test below times 480 synthetic media-pill draws at 125% scale after warm-up. It uses a compositor without a desktop target. Metrics cover only the test process. CPU time includes diagnostics and GPU driver work in that process. Frame-work timings exclude pacing waits and compositor presentation. Missing GPU counters stay null. Neither the working set nor the draw time predicts the complete shell’s RAM or displayed frame rate.
+
+```powershell
+cargo test -p glass-platform --release --frozen --lib -- composition::frame::tests::trial_media_pill_render_cost --ignored --exact --nocapture --test-threads=1
+```
+
 **Status** — Two windowed trials recorded measurements on the same Windows 11 machine. Neither used the desktop overlay or replaced the Windows taskbar. Numerical thresholds below are initial review rules. Set release limits from repeated baselines and visual checks.
 
 ## Portable observations

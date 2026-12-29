@@ -3,6 +3,8 @@ mod report;
 mod sampler;
 
 use crate::files::{FileKind, open_file};
+#[cfg(test)]
+pub(crate) use sampler::RenderProbe;
 use sampler::Sampler;
 use serde_json::Value;
 use std::{

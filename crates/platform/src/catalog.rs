@@ -685,22 +685,24 @@ pub fn system_page(key: &str) -> bool {
         "system:air" => w!("ms-settings:network-airplanemode"),
         "explorer" => w!("shell:MyComputerFolder"),
         "taskManager" => {
-            use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
-            let mut path = [0u16; 260];
-            // SAFETY: Query only the Windows system directory into a bounded buffer.
-            let len = unsafe { GetSystemDirectoryW(Some(&mut path)) } as usize;
-            if len == 0 || len >= path.len() {
-                return false;
-            }
-            let Ok(directory) = String::from_utf16(&path[..len]) else {
+            let Some(directory) = system_directory() else {
                 return false;
             };
-            task_manager = HSTRING::from(Path::new(&directory).join("Taskmgr.exe").as_os_str());
+            task_manager = HSTRING::from(directory.join("Taskmgr.exe").as_os_str());
             PCWSTR(task_manager.as_ptr())
         }
         _ => return false,
     };
     open_control(target)
+}
+
+pub(crate) fn system_directory() -> Option<std::path::PathBuf> {
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut path = [0u16; 260];
+    // SAFETY: Windows is given a bounded, writable UTF-16 buffer.
+    let len = unsafe { GetSystemDirectoryW(Some(&mut path)) } as usize;
+    (1..path.len()).contains(&len).then_some(())?;
+    String::from_utf16(&path[..len]).ok().map(Into::into)
 }
 
 fn open_control(target: impl windows::core::Param<PCWSTR>) -> bool {

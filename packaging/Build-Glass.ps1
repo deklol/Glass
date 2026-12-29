@@ -5,10 +5,46 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{40}$')][string]$Thumbprint,
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExecutableHash,
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$CloseHelperHash,
+    [string]$TimestampServer,
     [switch]$StageSelfSigned
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+function Assert-GlassTimestampServer([string]$Server, [bool]$Staging) {
+    if ($Staging) {
+        if ($Server) { throw 'Private staging does not contact a timestamp service.' }
+        return
+    }
+    $uri = $null
+    if (![Uri]::TryCreate($Server, 'Absolute', [ref]$uri) -or !$uri.IsWellFormedOriginalString() -or
+        $uri.Scheme -notin 'https','http' -or $uri.HostNameType -ne 'Dns' -or !$uri.Host.Contains('.') -or
+        $uri.IsLoopback -or $uri.UserInfo -or $uri.Fragment -or $uri.Query) {
+        throw 'Supply the approved RFC 3161 timestamp URL via -TimestampServer without credentials or query parameters.'
+    }
+}
+
+function Assert-GlassPublicChain($Certificate, [string]$Purpose) {
+    if (!$Certificate -or $Certificate.Subject -eq $Certificate.Issuer -or
+        $Certificate.Subject -eq 'CN=Glass Local Signing') {
+        throw 'Publisher builds require an issued certificate.'
+    }
+    # Use machine trust. A locally trusted test signer or private root does not qualify.
+    $chain = [Security.Cryptography.X509Certificates.X509Chain]::new($true)
+    try {
+        $chain.ChainPolicy.RevocationMode = 'Online'
+        $chain.ChainPolicy.RevocationFlag = 'ExcludeRoot'
+        $chain.ChainPolicy.UrlRetrievalTimeout = [TimeSpan]::FromSeconds(20)
+        [void]$chain.ChainPolicy.ApplicationPolicy.Add([Security.Cryptography.Oid]::new($Purpose))
+        if (!$chain.Build($Certificate) -or $chain.ChainElements.Count -lt 2) {
+            throw 'Windows could not validate the certificate chain, purpose and revocation status.'
+        }
+        $anchor = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate
+        if (!(Test-Path -LiteralPath "Cert:\LocalMachine\AuthRoot\$($anchor.Thumbprint)")) {
+            throw 'The signing chain must end at a third-party authority in the Windows AuthRoot store.'
+        }
+    } finally { $chain.Dispose() }
+}
 
 function Assert-GlassSignature([string]$Path) {
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
@@ -23,6 +59,25 @@ function Assert-GlassSignature([string]$Path) {
     if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $Thumbprint) {
         throw "Signature or publisher check failed for $Path"
     }
+    if (!$StageSelfSigned) {
+        Assert-GlassPublicChain $signature.TimeStamperCertificate '1.3.6.1.5.5.7.3.8'
+    }
+}
+
+function Set-GlassSignature([string]$Path) {
+    if ($StageSelfSigned -and [IO.Path]::GetExtension($Path) -eq '.ps1') {
+        $null = Set-AuthenticodeSignature -LiteralPath $Path -Certificate $cert -HashAlgorithm SHA256
+    } else {
+        $stamp = @()
+        if (!$StageSelfSigned) { $stamp = @('/tr', $TimestampServer, '/td', 'SHA256') }
+        & $sign sign /fd SHA256 /s My /sha1 $Thumbprint @stamp $Path
+        if ($LASTEXITCODE -ne 0) { throw "Signing failed or returned a warning for $Path" }
+        if (!$StageSelfSigned) {
+            & $sign verify /pa /tw $Path
+            if ($LASTEXITCODE -ne 0) { throw "Trust or timestamp validation failed for $Path" }
+        }
+    }
+    Assert-GlassSignature $Path
 }
 
 function New-GlassSetup([string]$Source, [string]$OutputFile, [string]$Version,
@@ -65,6 +120,7 @@ function New-GlassLogo([string]$Path, [int]$Size) {
 }
 
 if (-not [Environment]::Is64BitProcess) { throw 'Use 64-bit Windows PowerShell.' }
+Assert-GlassTimestampServer $TimestampServer $StageSelfSigned
 $root = Split-Path -Parent $PSScriptRoot
 $binary = Join-Path $root 'target\release\glass.exe'
 $kit = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Windows Kits\10\bin\10.0.26100.0\x64'
@@ -92,8 +148,11 @@ if ($StageSelfSigned) {
             throw 'Stage only with the non-exportable Glass local signing identity.'
         }
     } finally { if ($key) { $key.Dispose() } }
-} elseif (-not $cert.HasPrivateKey -or -not $cert.Verify() -or '1.3.6.1.5.5.7.3.3' -notin $uses) {
-    throw 'Choose an existing trusted code signing certificate with an accessible private key.'
+} else {
+    if (!$cert.HasPrivateKey -or '1.3.6.1.5.5.7.3.3' -notin $uses) {
+        throw 'Choose an existing code signing certificate with an accessible private key.'
+    }
+    Assert-GlassPublicChain $cert '1.3.6.1.5.5.7.3.3'
 }
 [xml]$manifest = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'AppxManifest.xml')
 $identity = $manifest.Package.Identity
@@ -152,31 +211,43 @@ $guideHash = (Get-FileHash -LiteralPath $guide).Hash
 $guideTarget = Join-Path $stage 'accounts.html'
 [IO.File]::Copy($guide, $guideTarget)
 if ((Get-FileHash -LiteralPath $guideTarget).Hash -ne $guideHash) { throw 'Guide changed during staging.' }
+[IO.File]::Copy($guideTarget, (Join-Path $output 'accounts.html'))
+# Keep the in-app verifier and its two validator sources in the signed MSIX.
+foreach ($relative in 'tools\Update-Glass.ps1','packaging\Manage-Glass.ps1','packaging\Setup-Glass.ps1') {
+    $source = Get-Item -LiteralPath (Join-Path $root $relative)
+    if ($source.PSIsContainer -or $source.Length -gt 128KB -or
+        ($source.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Invalid update component $relative" }
+    $copy = Join-Path $stage $relative
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($copy))
+    [IO.File]::Copy($source.FullName, $copy)
+    if ((Get-FileHash -LiteralPath $copy).Hash -ne (Get-FileHash -LiteralPath $source.FullName).Hash) {
+        throw "Update component changed during staging: $relative"
+    }
+}
 Add-Type -AssemblyName System.Drawing
 New-GlassLogo (Join-Path $assets 'Small.png') 44
 New-GlassLogo (Join-Path $assets 'Store.png') 50
 New-GlassLogo (Join-Path $assets 'Tile.png') 150
 $manifest.Save((Join-Path $stage 'AppxManifest.xml'))
 
-foreach ($item in $exe, $helper, $msix) {
-    if ($item -eq $msix) {
-        & $pack pack /d $stage /p $msix /h SHA256
-        if ($LASTEXITCODE -ne 0) { throw 'MSIX validation or packing failed.' }
-    }
-    & $sign sign /fd SHA256 /s My /sha1 $Thumbprint $item
-    if ($LASTEXITCODE -ne 0) { throw "Signing failed for $item" }
-    if (!$StageSelfSigned) {
-        & $sign verify /pa $item
-        if ($LASTEXITCODE -ne 0) { throw "Trust validation failed for $item" }
-    }
-    Assert-GlassSignature $item
+Set-GlassSignature $exe
+Set-GlassSignature $helper
+Set-GlassSignature (Join-Path $stage 'tools\Update-Glass.ps1')
+foreach ($file in 'Manage-Glass.ps1', 'Setup-Glass.ps1') {
+    $scriptPath = Join-Path $stage "packaging\$file"
+    Set-GlassSignature $scriptPath
+    # Keep the kit and packaged validators byte-identical, including timestamps.
+    $copy = Join-Path $output $file
+    [IO.File]::Copy($scriptPath, $copy)
+    Assert-GlassSignature $copy
 }
-foreach ($file in 'Manage-Glass.ps1', 'New-GlassRestorePoint.ps1', 'Test-GlassDeployment.ps1', 'Setup-Glass.ps1') {
+& $pack pack /d $stage /p $msix /h SHA256
+if ($LASTEXITCODE -ne 0) { throw 'MSIX validation or packing failed.' }
+Set-GlassSignature $msix
+foreach ($file in 'New-GlassRestorePoint.ps1', 'Test-GlassDeployment.ps1') {
     $copy = Join-Path $output $file
     [IO.File]::Copy((Join-Path $PSScriptRoot $file), $copy)
-    $result = Set-AuthenticodeSignature -LiteralPath $copy -Certificate $cert -HashAlgorithm SHA256
-    if (!$StageSelfSigned -and $result.Status -ne 'Valid') { throw "Script signing failed for $file" }
-    Assert-GlassSignature $copy
+    Set-GlassSignature $copy
 }
 
 if ($StageSelfSigned) {
@@ -204,8 +275,6 @@ $setupHash = (Get-FileHash -LiteralPath (Join-Path $output 'Setup-Glass.ps1')).H
 } | ConvertTo-Json | Out-File -LiteralPath $record -Encoding UTF8 -NoClobber
 $setup = Join-Path $output 'GlassSetup.exe'
 New-GlassSetup (Join-Path $PSScriptRoot 'GlassSetup.cs') $setup $identity.Version $cert.Thumbprint (Get-FileHash -LiteralPath $record).Hash $setupHash
-& $sign sign /fd SHA256 /s My /sha1 $Thumbprint $setup
-if ($LASTEXITCODE -ne 0) { throw 'Glass Setup signing failed.' }
-Assert-GlassSignature $setup
+Set-GlassSignature $setup
 Get-FileHash -LiteralPath $setup -Algorithm SHA256 | Format-List Path, Hash
 Get-FileHash -LiteralPath $record -Algorithm SHA256 | Format-List Path, Hash

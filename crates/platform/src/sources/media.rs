@@ -394,6 +394,17 @@ impl Default for Media {
 }
 
 impl Media {
+    /// A disconnected queue can exercise the UI without opening a media session.
+    #[cfg(feature = "offscreen-fixtures")]
+    pub fn disconnected() -> Self {
+        Self {
+            queue: Arc::new(Queue::new(sync_channel(1).0)),
+            snapshot: Arc::default(),
+            displayed: None,
+            capture: None,
+        }
+    }
+
     /// Player metadata and artwork have a shorter lifetime than the system mixer.
     pub fn observe_player(&mut self, needed: bool) -> bool {
         if self.queue.observe_player.swap(needed, Ordering::AcqRel) == needed {

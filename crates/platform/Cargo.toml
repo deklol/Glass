@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [features]
+offscreen-fixtures = []
 measure-offscreen = []
 measure-hardware = []
 measure-warp = []

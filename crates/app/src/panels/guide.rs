@@ -31,7 +31,7 @@ const NOTES: &[&str] = &[
     "Connect Spotify or Discord in Settings → Accounts. In Now Playing, choose Spotify and select a playlist to find songs. Enable playback requires Premium. Hover over the speaker for volume. Choose local audio in Settings → Home panel.",
     "News accepts local files and public feeds. Loading or refreshing a web source contacts its provider. The relay shares the address and metadata visits article pages only when you opt in. Stash stays in memory. Paste requires a keypress.",
     "Enter your town under Weather and your GitHub username under Accounts. Refresh either panel to fetch updates. Codex usage comes from this PC when available. Windows alerts require installed Glass and permission for this session. Only app names appear.",
-    "To check for Glass updates, open Settings → About → View updates. You need access to the private GitHub repository. Use the signed setup kit to install an update.",
+    "Open Settings → About to check, download or schedule trusted updates. Private builds use GitHub CLI. Install when idle can restart Glass after five minutes without input. Use Glass Setup to update if you enabled administrator window closing.",
     "Hold Alt and tap Tab to switch windows. Shift reverses, Esc cancels and releasing Alt selects. Turn off Alt + Tab in Shortcuts or exit Glass to return it to Windows. Ctrl + Alt + Shift + G leaves desktop mode.",
 ];
 

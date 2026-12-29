@@ -149,7 +149,43 @@ fn valid_text(key: &str, value: &str) -> bool {
     }
 }
 
+// Build-time public identifiers only. Never consult the launch environment
+// or let a publisher change the application attached to a saved grant.
+const PUBLIC_CLIENTS: [(&str, Option<&str>); 3] = [
+    ("discordApp", option_env!("GLASS_DISCORD_APPLICATION_ID")),
+    ("spotifyApp", option_env!("GLASS_SPOTIFY_CLIENT_ID")),
+    ("gmailApp", option_env!("GLASS_GOOGLE_CLIENT_ID")),
+];
+
+fn published_client(key: &str) -> Option<&'static str> {
+    PUBLIC_CLIENTS
+        .iter()
+        .find(|(field, _)| *field == key)?
+        .1
+        .filter(|id| !id.is_empty() && valid_text(key, id))
+}
+
 impl Settings {
+    pub(crate) fn default_client(&self, key: &str) -> Option<&'static str> {
+        let id = published_client(key)?;
+        let saved = self.text(key);
+        (!self.enabled("manualClients") && (saved.is_empty() || saved == id)).then_some(id)
+    }
+
+    pub(crate) fn sign_in_client(&self, key: &str) -> &str {
+        self.default_client(key).unwrap_or_else(|| self.text(key))
+    }
+
+    // Called only after an explicit sign-in request starts successfully.
+    // Background reconnection always uses the stored ID, even after an update.
+    pub(crate) fn pin_client(&mut self, key: &str) {
+        if self.text(key).is_empty()
+            && let Some(id) = self.default_client(key)
+        {
+            self.set_text(key, id);
+        }
+    }
+
     // Only snapshots of this editing session share committed revisions.
     fn snapshot(&self) -> Self {
         Self {

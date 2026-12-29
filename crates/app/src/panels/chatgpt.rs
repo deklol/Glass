@@ -224,7 +224,7 @@ impl State {
         let open = matches!(panel, "chatgpt" | "widget:ai");
         let enabled = open || chat || usage;
         let mut changed = false;
-        if chat && cfg.enabled("codexBridge") {
+        if !cfg!(test) && chat && cfg.enabled("codexBridge") {
             self.inbox.get_or_insert_default();
         } else if self.inbox.take().is_some() {
             self.activity = Activity::default();

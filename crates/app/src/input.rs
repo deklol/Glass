@@ -165,7 +165,7 @@ impl Desktop {
         self.review_removal = false;
         self.selected_pill = None;
         self.selected_display = None;
-        if panel == "settings" && self.panel != panel {
+        if !cfg!(test) && panel == "settings" && self.panel != panel {
             self.sign_in.refresh();
         }
         if !(self.panel.split(':').next() == Some("quick")
@@ -767,6 +767,19 @@ impl Desktop {
                 self.block_click = Some(Instant::now() + Duration::from_millis(350));
             }
             "cancelRemoval" => {}
+            "manageSetup"
+                if reviewed
+                    && self.panel == "settings"
+                    && glass_platform::guardian::installed_desktop() =>
+            {
+                use glass_platform::updates::{Request, Status};
+                if matches!(self.updates.status(), Status::Pending(_)) {
+                    self.banner("Wait for the current update check to finish.");
+                } else {
+                    self.banner("Checking your signed setup kit…");
+                    self.updates.start(Request::Manage);
+                }
+            }
             "exitForSetup"
                 if reviewed
                     && self.remove_via_setup
@@ -885,7 +898,7 @@ impl Desktop {
                     _ => arg,
                 };
                 let result = if arg == "connect" {
-                    let id = self.cfg.text("discordApp");
+                    let id = self.cfg.sign_in_client("discordApp");
                     if id.is_empty() {
                         self.command("settings:Accounts");
                         self.banner("Add your application ID. Open the Discord guide for help.");
@@ -902,6 +915,9 @@ impl Desktop {
                 if matches!(arg, "connect" | "unlink")
                     && self.cfg.enabled("discordLink") != (arg == "connect")
                 {
+                    if arg == "connect" {
+                        self.cfg.pin_client("discordApp");
+                    }
                     self.cfg.toggle("discordLink");
                     self.changed = true;
                 }
@@ -966,6 +982,9 @@ impl Desktop {
             "clearColours" if self.panel == "settings" => {
                 crate::settings::colours::clear(&mut self.cfg);
                 self.changed = true;
+            }
+            "checkUpdate" | "stageUpdate" | "applyUpdate" if self.panel == "settings" => {
+                self.request_update(key);
             }
             "openReleases" if self.panel == "settings" => {
                 let releases = glass_platform::public_web::PublicUrl::parse(
@@ -2519,7 +2538,17 @@ mod tests {
 
     #[test]
     #[ignore = "offscreen Glass notification panel and real read-only Explorer list"]
+    fn live_pointer_notification_panel_is_themed_and_native_is_explicit() {
+        check_notification_panel(true);
+    }
+
+    #[test]
+    #[ignore = "offscreen Glass notification panel with synthetic icons"]
     fn trial_pointer_notification_panel_is_themed_and_native_is_explicit() {
+        check_notification_panel(false);
+    }
+
+    fn check_notification_panel(explorer: bool) {
         use glass_ui::view::{Application, Effect, View};
         let mut d = Desktop::new();
         d.cfg = crate::settings::Settings::default();
@@ -2530,7 +2559,12 @@ mod tests {
             v
         };
         draw(&mut d);
-        d.command("hiddenIcons");
+        if explorer {
+            d.command("hiddenIcons");
+        } else {
+            d.tray_buttons = glass_platform::guardian::tray::TrayButtons::fixture();
+            d.open("overflow");
+        }
         assert_eq!(d.panel, "overflow");
         let until = Instant::now() + Duration::from_secs(6);
         while d.tray_buttons.pending() {
@@ -2660,6 +2694,7 @@ mod tests {
         let mut v = View::new(1920., 1080., (-1., -1.), false);
         d.draw(&mut v);
         assert!(d.actions.iter().any(|h| h.action == "cancelRemoval"));
+        assert!(d.actions.iter().any(|h| h.action == "manageSetup"));
         assert!(d.actions.iter().any(|h| h.action == "confirmRemoval"));
         d.input(Event::Key(Key::Escape, false, false));
         assert!(!d.review_removal);
@@ -2931,6 +2966,7 @@ mod tests {
     fn trial_account_setup_rejects_bad_edits_and_waits_for_an_id() {
         let mut d = Desktop::new();
         d.cfg = crate::settings::Settings::default();
+        d.cfg.toggle("manualClients");
         d.command("settings:Accounts");
         d.command("discord:connect");
         assert_eq!(d.panel, "settings");

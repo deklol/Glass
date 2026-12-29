@@ -13,8 +13,8 @@
 | --- | --- |
 | First installation | Choose **Review install**. Windows requests permission to create or verify a restore point. If you created one through **Create a restore point** within the last hour, tick the box to use it. The helper verifies the latest matching manual event. If the checkpoint fails, setup stops before package installation. Review the separate [administrator close option](#closing-administrator-windows) before proceeding. |
 | Start using Glass | Open **Glass** from Start. Right-click the clock and select **Settings**. Choose integrations under **Plugins**. Choose **Codex setup and usage** for local Codex or **Accounts** for the Spotify, Discord and Gmail guides. Set your location in **Weather**, displays in **Pills** and colours in **Appearance**. Launch at sign-in is optional. Exit with **Ctrl + Alt + Shift + G**. |
-| Check for updates | Use **Settings → About → View updates** to open [GitHub releases](https://github.com/deklol/Glass/releases) in your browser. Repository access is required. Compare versions and [verify the signed kit](../docs/updates.md) before updating. |
-| Update | Open the newer kit, click **Choose previous kit** and select `Release.json` from the extracted kit for the installed version. Setup checks the previous launcher's signed release hash. For older kits without a launcher, paste the **Release.json SHA-256** from your trusted recovery guide. Choose **Review update**. Running Glass restarts, resetting in-memory timers. If it is already closed, it stays closed. |
+| Check for updates | Choose **Settings → About → Check now**. Private [update options](../docs/updates.md) require GitHub CLI and repository access. **View updates** opens the releases page. |
+| Update | Open the newer kit. Setup checks for a saved, signed recovery kit. If none is available, click **Choose previous kit** and select `Release.json` from the installed version's kit. For older kits without a launcher, paste the **Release.json SHA-256** from your trusted recovery guide. Choose **Review update**. Running Glass restarts, resetting in-memory timers. If already closed, it stays closed. |
 | Uninstall | Open the matching kit for the installed version. Unlink accounts first if desired. Turn off launch at sign-in and exit Glass. Confirm the Windows taskbar is back. Choose **Review removal** and approve removal of the close task if prompted. Setup preserves the signed package, preferences and supported cached files in the private recovery folder. Sign-in sessions may be lost. Optional Codex hooks and separately installed certificates stay in place. See the separate removal options below. |
 
 **If setup stops**, keep the kit and any transaction folder. If the setup file is untrusted, contact the publisher. If Windows blocks running signed scripts, consult your administrator about the [Windows PowerShell execution policy](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies?view=powershell-5.1). Setup never changes that policy or imports certificates.
@@ -47,7 +47,7 @@ For a first install after a user-created manual restore point, supply `-ManualPo
 
 ## Closing administrator windows
 
-**Close administrator windows from thumbnails** is selected by default on install and update. Clear it to skip the optional permission. After installation, Windows asks for administrator approval to register an on-demand Task Scheduler task for the same Windows account. Approving with another account cannot grant this permission. Declining leaves Glass installed.
+**Allow closing administrator windows (optional)** starts off on a fresh install. Setup preselects it on updates when it detects your existing permission. Windows asks for administrator approval to register an on-demand Task Scheduler task for the same Windows account. Approving with another account cannot grant this permission. Declining leaves Glass installed.
 
 The desktop and supervisor stay unelevated. If Windows denies a direct close request, the task can run the signed `glass-close.exe` for one eligible window without another approval prompt. The task has no triggers or command-line arguments. The helper accepts one verified request, posts `WM_CLOSE` and exits. An app can still ask you to save or refuse to close. Protected windows may require closing from the app itself.
 
@@ -57,7 +57,9 @@ Setup removes the previous task before replacing or removing the package. If it 
 
 ## Build a release
 
-Use 64-bit Windows PowerShell 5.1 for the built-in Appx and System Restore commands. The release build needs Windows SDK 10.0.26100.0 and a trusted code signing certificate with a private key in the current user's Personal store. Nothing here adds trust roots, changes execution policy or requests antivirus exclusions. Signing has no configured timestamp server. Recheck validity before relying on an older package.
+Use 64-bit Windows PowerShell 5.1 for the built-in Appx and System Restore commands. The release build needs Windows SDK 10.0.26100.0 and an existing code signing certificate with its private key accessible through the current user's Personal store. The build never adds trust roots, changes execution policy or requests antivirus exclusions.
+
+Run `.\packaging\Test-GlassSigning.ps1` for offline checks of signing arguments, failed verification and missing timestamps. The fixtures use no keys or external services.
 
 Run `powershell.exe -NoProfile -NonInteractive -STA -File .\packaging\Test-GlassSetup.ps1` from the workspace root. The test compiles a temporary unsigned launcher, checks its release metadata and verifies that setup rejects its signature. It checks offscreen WPF screens and exercises cancellation, failure and completion with a synthetic controller. It never invokes the signed deployment controller.
 
@@ -65,13 +67,22 @@ The build uses the Windows .NET Framework compiler for the x64 GUI launcher. The
 
 For a private rehearsal, [New-GlassSigner.ps1](New-GlassSigner.ps1) creates a dedicated non-exportable signing key in the user's Personal store only. Run it once and retain that identity for updates. Supply its thumbprint and the reviewed executable hash to the build with `-StageSelfSigned`. This creates a `target\Pending-Glass-…` folder including the public Glass.cer. It checks for the expected signer and reports an untrusted chain explicitly. Keep the signing key private. The controller and rehearsal still require valid Windows trust for all signed inputs. Check the release record digest independently and verify Windows trust in the disposable guest before deployment. A pending package must never be treated as an approved installation.
 
-After reviewing the frozen release builds of `glass.exe` and `glass-close.exe`, supply both independently recorded SHA-256 hashes and the selected certificate's thumbprint to [Build-Glass.ps1](Build-Glass.ps1). The SDK tools sign only copies. The build checks trust, creates three local logo sizes, sets the [manifest](AppxManifest.xml) publisher from the certificate, packs and verifies the MSIX and signs the controller, restore-point helper and rehearsal script. The manifest version must match the workspace version plus a fourth zero.
+For distribution, obtain a publicly trusted code signing identity and the approved RFC 3161 timestamp URL from your provider. The publisher build uses [SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool) with SHA-256 signatures and timestamps for the executables, PowerShell scripts and MSIX. It requires Windows machine trust, online revocation checks and third-party roots in `LocalMachine\AuthRoot` for both the signing and timestamp chains. Any SignTool warning or missing timestamp stops the build. These checks cannot issue a certificate or establish trust on another computer. Verify the kit in a clean Windows guest with no Glass test certificate before distribution.
+
+After reviewing the frozen release builds of `glass.exe` and `glass-close.exe`, supply both independently recorded SHA-256 hashes and the selected certificate's thumbprint to [Build-Glass.ps1](Build-Glass.ps1). The SDK tools sign only copies. The build sets the [manifest](AppxManifest.xml) publisher from the certificate. The manifest version must match the workspace version plus a fourth zero.
 
 ```powershell
-.\packaging\Build-Glass.ps1 -Thumbprint $certificateThumbprint -ExecutableHash $approvedBuildHash -CloseHelperHash $approvedCloseHash
+$build = @{
+    Thumbprint = $certificateThumbprint
+    ExecutableHash = $approvedBuildHash
+    CloseHelperHash = $approvedCloseHash
+}
+# Use exactly one command for the chosen build.
+.\packaging\Build-Glass.ps1 @build -StageSelfSigned
+.\packaging\Build-Glass.ps1 @build -TimestampServer $approvedTimestampUrl
 ```
 
-Keep the new `target\Glass-<version>-<id>` folder and the independently recorded SHA-256 of its `Release.json`. That digest authenticates the expected hashes, signer and identity only when received through a trusted channel. A failed build folder is unusable. Keep the prior signed release until rollback has been rehearsed.
+Keep the new `target\Glass-<version>-<id>` folder and the independently recorded SHA-256 of its `Release.json`. That digest authenticates the expected hashes, signer and identity only when received through a trusted channel. A failed build folder is unusable. Keep the prior signed release until rollback has been rehearsed. The updater pins the installed signer and publisher. Moving from a local test signer to a public certificate requires a separately rehearsed migration because the package identity can change.
 
 The payload contains both signed executables, manifest and local artwork. The `Glass.Desktop` x64 package runs under the current user. Full trust permits Win32 APIs without granting administrative rights. The manifest declares outbound network access, media sessions and notification listening. Windows alerts still require explicit consent in Glass. One Windows startup task named `GlassDesktop` defaults to off. The separate close task requires approval. Glass creates no service, Run key or Startup folder shortcut.
 
@@ -95,7 +106,7 @@ The helper runs [Test-GlassSetup.ps1](Test-GlassSetup.ps1) in read-only kit mode
 - `GlassSetup.exe`, `Setup-Glass.ps1`, `Manage-Glass.ps1` and `New-GlassRestorePoint.ps1`
 - `Test-GlassDeployment.ps1`, `Glass.msix`, `Release.json` and the matching [accounts.html](../docs/accounts.html)
 
-The version comes from the release record. For example, `0.1.31.0` produces `Glass-0.1.31-Windows-x64.zip`. An existing archive is never overwritten. The helper prints the ZIP’s SHA-256. Publish that value, the launcher and record hashes and the expected publisher separately through a trusted channel. Share only the verified ZIP. Keep staging folders, certificates, keys, settings and recovery records private. Export never starts Glass or deployment. Follow the [private release workflow](../docs/updates.md#publish-a-private-build) to publish a verified kit.
+The version comes from the release record. For example, `0.1.32.0` produces `Glass-0.1.32-Windows-x64.zip`. An existing archive is never overwritten. The helper prints the ZIP’s SHA-256. Publish that value, the launcher and record hashes and the expected publisher separately through a trusted channel. Share only the verified ZIP. Keep staging folders, certificates, keys, settings and recovery records private. Export never starts Glass or deployment. Follow the [private release workflow](../docs/updates.md#publish-a-private-build) to publish a verified kit.
 
 ## Sign-in and exit
 
@@ -111,7 +122,9 @@ After an unexpected nonzero UI exit, the packaged supervisor can relaunch once a
 
 Packaged sessions have no ongoing performance sampler or event journal. Errors and the first Rust panic can write local reports under LocalState\Errors. Each of three files is limited to 1 MiB. Reports include Unix time, version, process ID, fixed event and result codes. Panic reports include file name, source location and relative frames inside Glass. The supervisor can record an abnormal process exit even if Rust did not panic. A simultaneous crash or inaccessible disk can leave no record. Portable trials keep their separate opt-in diagnostics.
 
-Turn off startup, search Settings for **Uninstall Glass** and choose **Review**. If the close task is present or its status is uncertain, select **Exit Glass**, verify that the Windows taskbar and Alt+Tab are back, then open the matching kit and select **Review removal**. Otherwise **Exit and open** takes you to Windows Installed apps. Direct Windows removal can discard packaged data and leave a separately registered task. Use Glass Setup to remove the task and keep a private recovery copy.
+Turn off startup, search Settings for **Uninstall Glass** and choose **Review → Open setup**. Glass checks its saved kit before handing off to Setup and exiting. Check that the Windows taskbar and Alt+Tab are back. Select **Review removal**. If the kit cannot be opened, exit and run the matching original **GlassSetup.exe**. The Windows Installed apps shortcut is offered only when Glass can rule out a separate close task. Direct Windows removal can discard packaged data.
+
+After you confirm installation or an update, Setup keeps the eight verified kit files in `%LOCALAPPDATA%\Glass.Updates\Glass-<version>`. In-app downloads also keep the release ZIP. A failed setup can leave a staged kit. Removing Glass preserves these kits and the private backups under `%LOCALAPPDATA%\Glass.Recovery` for rollback. Keep them private. Removing these folders manually removes their recovery options.
 
 ## Inspect and deploy
 

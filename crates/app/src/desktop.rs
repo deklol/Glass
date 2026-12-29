@@ -2,6 +2,7 @@ mod apps;
 mod host;
 pub(crate) use apps::AppNames;
 pub(crate) mod samples;
+mod updates;
 mod wallpaper;
 
 use self::wallpaper::Wallpapers;
@@ -171,6 +172,17 @@ struct Observer {
 
 impl Observer {
     fn new(cfg: &Settings, pins: &[String], widgets: &Widgets) -> Self {
+        if cfg!(test) {
+            // No catalogue, process discovery or OS telemetry in offscreen views.
+            return Self {
+                ask: sync_channel(1).0,
+                refresh_until: None,
+                observations: Arc::default(),
+                catalog: None,
+                due: Instant::now(),
+                watch: Watch::default(),
+            };
+        }
         let (list, catalog) = sync_channel(1);
         let size = cfg.number("iconSize") as f32 * cfg.number("scale") as f32 / 100.;
         let mut pins = pins
@@ -371,6 +383,8 @@ pub struct Desktop {
     pub codex_running: bool,
     pub(crate) settings_search: crate::panels::preferences::Search,
     pub(crate) sign_in: glass_platform::startup::Startup,
+    pub(crate) updates: glass_platform::updates::Updates,
+    next_update: Instant,
     pub(crate) review_removal: bool,
     pub(crate) selected_pill: Option<&'static str>,
     pub(crate) selected_display: Option<String>,
@@ -476,7 +490,11 @@ pub struct Desktop {
 
 impl Desktop {
     pub fn new() -> Self {
-        let settings = Settings::load();
+        let settings = if cfg!(test) {
+            Ok(Settings::default())
+        } else {
+            Settings::load()
+        };
         let writable = settings.is_ok();
         let cfg = settings.unwrap_or_else(|_| {
             // An unreadable preference must not silently take over a shortcut.
@@ -502,7 +520,9 @@ impl Desktop {
         }
         if !writable {
             widgets.set_read_only();
-        } else if let Some(folder) = glass_platform::settings_folder() {
+        } else if !cfg!(test)
+            && let Some(folder) = glass_platform::settings_folder()
+        {
             widgets.open_news_photos(folder);
         }
         if let Some(values) = cfg.extra("home") {
@@ -527,6 +547,8 @@ impl Desktop {
             codex_running: false,
             settings_search: Default::default(),
             sign_in: Default::default(),
+            updates: Default::default(),
+            next_update: now + Duration::from_secs(120),
             review_removal: false,
             selected_pill: None,
             selected_display: None,
@@ -571,7 +593,10 @@ impl Desktop {
             history: Default::default(),
             time: sources::local_time(),
             startup: now,
+            #[cfg(not(test))]
             media: Media::default(),
+            #[cfg(test)]
+            media: Media::disconnected(),
             track: None,
             pulse_visible: false,
             media_pulse: bar::AudioPulse::default(),
@@ -698,7 +723,7 @@ impl Desktop {
     }
 
     fn persist(&mut self) -> std::io::Result<()> {
-        if !self.writable {
+        if cfg!(test) || !self.writable {
             return Ok(());
         }
         self.writer.check()?;
@@ -813,6 +838,9 @@ impl Desktop {
         redraw |= self.widgets.poll_news_photos();
         redraw |= self.poll_alerts();
         redraw |= self.sign_in.poll();
+        if second && self.overlay {
+            redraw |= self.poll_update(now);
+        }
         if let Some(result) = self.tray_buttons.poll() {
             if let Err(message) = result {
                 self.banner(message);
@@ -1444,6 +1472,19 @@ mod observation_tests {
     use super::*;
 
     #[test]
+    fn offscreen_desktop_has_no_catalogue_sampler_or_settings_writer() {
+        let mut d = Desktop::new();
+        assert!(d.catalog_ready() && d.windows.is_empty() && d.apps.is_empty());
+        assert!(matches!(
+            d.observer.ask.try_send(Request::All),
+            Err(std::sync::mpsc::TrySendError::Disconnected(_))
+        ));
+        d.changed = true;
+        d.persist().unwrap();
+        assert!(d.changed && d.cfg.extra("home").is_none());
+    }
+
+    #[test]
     #[ignore = "offscreen desktop with Windows text metrics"]
     fn trial_discord_popup_and_bar_recovery_when_all_pills_are_hidden() {
         let mut d = Desktop::new();
@@ -1516,10 +1557,10 @@ mod observation_tests {
     }
 
     #[test]
-    #[ignore = "offscreen application using a local window only as a template"]
+    #[ignore = "offscreen application with synthetic window identities"]
     fn trial_close_animation_tracks_only_the_last_unpinned_window() {
         let mut d = Desktop::new();
-        let template = sources::TaskList::default().windows().pop().unwrap();
+        let template = Window::fixture();
         d.pins.bar = vec!["Pinned".into()];
         d.windows = ["pinned", "Browser", "browser", "Player", "Editor"]
             .into_iter()
@@ -1544,12 +1585,12 @@ mod observation_tests {
     }
 
     #[test]
-    #[ignore = "offscreen taskbar using a local Window as a template, no live window commands"]
+    #[ignore = "offscreen taskbar with synthetic window identities"]
     fn trial_grouped_previews_follow_one_launcher_and_keep_independent_targets() {
         let mut d = Desktop::new();
         d.cfg = Settings::default();
         d.overlay = true;
-        let template = sources::TaskList::default().windows().pop().unwrap();
+        let template = Window::fixture();
         d.windows = (1..=3)
             .map(|id| {
                 let mut w = template.clone();
@@ -1621,12 +1662,30 @@ mod observation_tests {
 
     #[test]
     #[ignore = "offscreen bar on both display roles using real Windows task metadata"]
+    fn live_pointer_inactive_bar_recovers_labels_and_live_preview_without_activation() {
+        check_inactive_bar(sources::TaskList::default().windows());
+    }
+
+    #[test]
+    #[ignore = "offscreen bar on both display roles with synthetic previews"]
     fn trial_pointer_inactive_bar_recovers_labels_and_live_preview_without_activation() {
+        let windows = (1..=11)
+            .map(|id| {
+                let mut w = Window::fixture();
+                w.id = id;
+                w.title = format!("Window {id}");
+                w
+            })
+            .collect();
+        check_inactive_bar(windows);
+    }
+
+    fn check_inactive_bar(windows: Vec<Window>) {
         use glass_platform::{Display, Host};
         let mut d = Desktop::new();
         d.cfg = Settings::default();
         d.overlay = true;
-        d.windows = sources::TaskList::default().windows();
+        d.windows = windows;
         assert!(!d.windows.is_empty(), "requires a visible application");
         for (primary, w, h) in [(true, 2560., 1440.), (false, 1920., 1080.)] {
             d.bind_display(Some(Display {

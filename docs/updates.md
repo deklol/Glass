@@ -2,13 +2,29 @@
 
 Each private [Glass release](https://github.com/deklol/Glass/releases) has one Windows x64 ZIP. A source commit alone does not publish an update. You need access to the private repository.
 
-## Update Glass
+## Settings → About
+
+Installed Glass can check for stable releases from this private repository. The signed GitHub CLI must be in Program Files and signed in with read access. Glass uses the CLI's existing sign-in. No token field or background service is required. Portable previews only offer the browser link.
+
+| Automatic updates | Behaviour |
+| --- | --- |
+| Manual (default) | Choose **Check now**, **Download**, then **Restart Glass** when ready. |
+| Download | Check after two minutes and then once a day while running. Verify and stage a newer kit. Wait for **Restart Glass**. |
+| Install when idle | Also request installation after five minutes without input. This can restart Glass. |
+
+The idle option waits while Glass detects a game, voice call, playing media, timer, open panel or pending close. It checks Windows inactivity again just before stopping Glass. The signed controller backs up the previous package and preferences, verifies the restart and attempts recovery if the update fails. A deliberate manual restart clears in-memory timers. Neither route reboots Windows.
+
+Glass keeps downloaded kits under `%LOCALAPPDATA%\Glass.Updates\Glass-<version>`. On restart it checks the stable tag, digest, publisher, signed setup and installed version again. The matching previous kit must be in this cache, the command-line tool's default folder or an accessible release with that exact tag. Recovery receipts are in `%LOCALAPPDATA%\Glass.Recovery`. Keep the original kits and your independently recorded digests for rollback.
+
+If the previous kit is unavailable, Windows keeps the updater inside the package being replaced, or the optional administrator close task is installed, use the reviewed manual setup below. Background updates cannot change that permission, change certificate trust or request elevation. A different signer requires a separate migration.
+
+## Manual setup
 
 1. In Glass, open **Settings → About → View updates**. Sign in to GitHub in your browser if needed. Compare the installed version in About with the latest stable release.
 2. Keep the extracted setup kit for your **currently installed version**. Setup needs its `Release.json` and matching files to prepare recovery. If you've lost them, retrieve the same original version before proceeding.
 3. For a newer version, choose `Glass-<version>-Windows-x64.zip` under **Assets**. Check the ZIP's SHA-256 against the publisher's independently supplied value. Extract it into a new folder on a local fixed drive. Keep the old kit separate.
 4. Check **GlassSetup.exe → Properties → Digital Signatures** for the same trusted signer as the installed version. If a signature, version or checksum differs, stop. Never import a certificate from a download to get past a warning.
-5. When ready, open **GlassSetup.exe**. Select **Choose previous kit**, pick the previous `Release.json` and choose **Review update**. The reviewed update can restart Glass and clear in-memory timers. Administrator window closing may need fresh approval because the helper's signed location changes.
+5. Open **GlassSetup.exe**. If Setup cannot find a matching saved kit, select **Choose previous kit** and pick its `Release.json`. Choose **Review update**. The reviewed update can restart Glass and clear in-memory timers. Administrator window closing may need fresh approval because the helper's signed location changes.
 6. Keep the new kit and your private recovery receipt. See [setup, recovery and removal](../packaging/README.md) for details.
 
 ### Optional command-line check
@@ -26,6 +42,8 @@ From a trusted copy of this source tree, use 64-bit **Windows PowerShell 5.1** w
 By default, the tool creates a fresh `Glass-<version>` folder under `%LOCALAPPDATA%`. To change the parent, add `-Destination` with the full path of an existing local folder. Allow 160 MiB free. The tool refuses linked paths, unexpected archive contents, existing destinations, equal or older versions, mismatched GitHub checksums and a change of signer. It checks the release tag against its commit, the signed launcher's release hash, the scripts, the signed MSIX contents and the account guide. It never starts setup or changes Windows trust. Continue from step 5.
 
 ## Publish a private build
+
+Check the [release checklist](release-checklist.md) for the evidence still required before distribution.
 
 Use the reviewed source commit on `main`. Publish only after testing the signed kit and the recovery path. Run commands from the root of a clean checkout with GitHub CLI signed in and permission to publish releases.
 
@@ -49,7 +67,7 @@ $publish = @{
 .\tools\Update-Glass.ps1 @publish
 ```
 
-The publisher requires the private `deklol/Glass` repository. It checks the release version, local build hashes and guide, pins the draft to the commit on GitHub, uploads one asset and compares GitHub's reported size and SHA-256 with the reviewed ZIP. Only a matching upload can be published. The tag follows the package version, for example `v0.1.31` for MSIX `0.1.31.0`. The publisher verifies the tag and latest release after publication.
+The publisher requires the private `deklol/Glass` repository. It checks the release version, local build hashes and guide, pins the draft to the commit on GitHub, uploads one asset and compares GitHub's reported size and SHA-256 with the reviewed ZIP. Only a matching upload can be published. The tag follows the package version, for example `v0.1.32` for MSIX `0.1.32.0`. The publisher verifies the tag and latest release after publication.
 
 If the operation fails, inspect the Releases page before retrying. An interrupted upload can leave a draft. A failed final check can occur after publication. The tool never overwrites a release, deletes a draft or moves a tag. A new version is required for any correction to a published kit. Share the checksum and signer independently with intended recipients.
 

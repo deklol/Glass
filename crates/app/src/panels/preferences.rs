@@ -4,6 +4,7 @@ use crate::{
     desktop::Desktop,
     settings::{Draft, Kind, PAGES, Row, Settings, colour_field, colours},
 };
+use glass_platform::updates::{Request, Status as Update};
 use glass_platform::{alerts::Status, startup::Status as Startup};
 use glass_ui::{
     style::mix,
@@ -33,11 +34,19 @@ struct Session {
     samples: bool,
     alerts: Status,
     startup: Startup,
+    update: Update,
 }
 
 impl Session {
     fn rows(self, cfg: &Settings, page: usize) -> Vec<Row> {
         let mut rows = cfg.rows_with_tray(page, self.tray);
+        if let Some(index) = rows.iter().position(|row| row.key == "checkUpdate") {
+            if self.desktop && self.startup != Startup::Portable {
+                update_rows(&mut rows, index, self.update);
+            } else {
+                rows.retain(|row| !matches!(row.key.as_str(), "checkUpdate" | "updatePolicy"));
+            }
+        }
         if self.desktop {
             desktop_rows(&mut rows);
             if page == 0 && self.startup != Startup::Portable {
@@ -90,6 +99,37 @@ fn action_row(key: &str, label: &str) -> Row {
     }
 }
 
+fn update_rows(rows: &mut Vec<Row>, index: usize, status: Update) {
+    let mut message = Row {
+        label: String::new(),
+        key: String::new(),
+        kind: Kind::Note,
+        unavailable: None,
+    };
+    match status {
+        Update::Ready | Update::SetupOpened | Update::SetupUnavailable => return,
+        Update::Pending(request) => {
+            rows[index].unavailable = Some(match request {
+                Request::Manage => "Checking your signed setup kit…",
+                Request::Check => "Checking GitHub…",
+                Request::Stage => "Downloading and verifying the signed kit…",
+                Request::Apply { .. } => "Verifying recovery and preparing to restart Glass…",
+            });
+            return;
+        }
+        Update::Available(version) => {
+            message = action_row("stageUpdate", &format!("Glass {version} available"));
+        }
+        Update::Staged(version) => {
+            message = action_row("applyUpdate", &format!("Install Glass {version}"));
+        }
+        Update::Current => message.label = "No newer stable release found.".into(),
+        Update::Applied(version) => message.label = format!("Glass {version} installed."),
+        Update::Error(reason) => message.label = reason.into(),
+    }
+    rows.insert(index + 1, message);
+}
+
 fn startup_row(status: Startup) -> Row {
     let mut row = action_row("system:startup", "Startup · Open Glass at sign-in");
     match status {
@@ -114,15 +154,15 @@ fn startup_row(status: Startup) -> Row {
 }
 
 // The confirmation is deliberately absent from the searchable settings list.
-fn removal_rows(via_setup: bool) -> [Row; 4] {
+fn removal_rows(via_setup: bool) -> [Row; 5] {
     let (note, exit) = if via_setup {
         (
-            "Exit Glass to restore the Windows taskbar. Open GlassSetup.exe from this version’s kit and choose Review removal. Setup checks and removes administrator close permission before uninstalling Glass.",
+            "Open the signed setup kit to restore the Windows taskbar and review removal. Setup backs up settings and checks administrator close permission. If the kit is unavailable, exit Glass and open GlassSetup.exe from this version’s original download.",
             action_row("exitForSetup", "Exit to use Glass Setup"),
         )
     } else {
         (
-            "Glass will exit and restore the Windows taskbar. In Installed apps, select Glass and choose Uninstall. Windows may delete your settings and notes. The separate Codex helper is managed independently.",
+            "Open the signed setup kit to restore the Windows taskbar and review removal with a backup. You can also remove Glass through Installed apps, which may erase your notes and settings. Separate Codex hooks stay installed.",
             action_row("confirmRemoval", "Open Installed apps"),
         )
     };
@@ -136,6 +176,7 @@ fn removal_rows(via_setup: bool) -> [Row; 4] {
             ..action_row("", note)
         },
         action_row("cancelRemoval", "Keep Glass running"),
+        action_row("manageSetup", "Exit and review removal with a backup"),
         exit,
     ]
 }
@@ -419,6 +460,7 @@ pub fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
         samples: !d.samples.is_empty(),
         alerts: d.alerts.status(),
         startup: d.sign_in.status(),
+        update: d.updates.status(),
     };
     let page;
     let review;
@@ -502,6 +544,9 @@ fn hint(row: &Row) -> Option<&'static str> {
     }
     Some(match row.key.as_str() {
         "scale" => "Applies to the bar and menus",
+        "manualClients" => {
+            "Show public app ID fields for custom connections. Saved connections keep their existing IDs."
+        }
         "discordApp" => "Public numeric ID only. Press Enter to save.",
         "spotifyApp" | "gmailApp" => "Public ID only. Never paste a secret. Press Enter to save.",
         "gmailAlerts" => {
@@ -565,6 +610,9 @@ fn hint(row: &Row) -> Option<&'static str> {
         }
         "spotify" => "Show playback controls for Spotify, browsers and other media players.",
         "openReleases" => "Opens the private Glass repository in your browser.",
+        "applyUpdate" => "Backs up settings and restarts Glass. In-memory timers will reset.",
+        "stageUpdate" => "Verifies the package and publisher before offering installation.",
+        "checkUpdate" => "Checks stable releases in the private Glass repository.",
         "palette" => "Each palette has light and dark colours.",
         "importPill" => "Import a local JSON file or copy the starter text to your clipboard.",
         _ if row.key.starts_with("display.") => {
@@ -1270,7 +1318,55 @@ mod tests {
         samples: false,
         alerts: Status::Off,
         startup: Startup::Portable,
+        update: Update::Ready,
     };
+
+    #[test]
+    fn update_controls_follow_the_verified_release_and_hide_in_preview() {
+        let cfg = Settings::default();
+        let about = PAGES.iter().position(|p| *p == "About").unwrap();
+        assert_eq!(cfg.text("updatePolicy"), "Manual");
+        assert!(
+            !SESSION
+                .rows(&cfg, about)
+                .iter()
+                .any(|r| r.key == "checkUpdate")
+        );
+        let version = glass_platform::updates::Version::parse("2.1.7").unwrap();
+        for (update, action) in [
+            (Update::Ready, "checkUpdate"),
+            (Update::Pending(Request::Check), ""),
+            (Update::Available(version), "stageUpdate"),
+            (Update::Staged(version), "applyUpdate"),
+            (Update::Error("Unavailable"), "checkUpdate"),
+        ] {
+            let session = Session {
+                startup: Startup::On,
+                update,
+                ..SESSION
+            };
+            let rows = session.rows(&cfg, about);
+            for width in [230., 542.] {
+                let rect = Rect::new(0., 0., width, 1800.);
+                let mut view = View::new(width, rect.height, (-1., -1.), false);
+                view.layer("About", rect);
+                draw_rows(
+                    &mut view,
+                    rect,
+                    &cfg,
+                    &rows,
+                    0.,
+                    ("", &Draft::default()),
+                    &walls::Pictures::default(),
+                );
+                let present = |key: &str| view.hits.iter().any(|hit| hit.action == key);
+                assert_eq!(present("applyUpdate"), action == "applyUpdate");
+                assert_eq!(present("stageUpdate"), action == "stageUpdate");
+                assert_eq!(present("checkUpdate"), !action.is_empty());
+                assert!(present("set:updatePolicy:Install when idle"));
+            }
+        }
+    }
 
     #[test]
     fn startup_uses_windows_state_and_remove_requires_separate_review() {
@@ -1324,15 +1420,18 @@ mod tests {
         }
         let rows = removal_rows(false);
         assert_eq!(rows[2].button(), "Cancel");
-        assert_eq!(rows[3].button(), "Exit and open");
+        assert_eq!(rows[3].button(), "Open setup");
+        assert_eq!(rows[4].button(), "Exit and open");
         let managed = removal_rows(true);
         assert!(managed[1].label.contains("GlassSetup.exe"));
-        assert_eq!(managed[3].button(), "Exit Glass");
+        assert_eq!(managed[3].button(), "Open setup");
+        assert_eq!(managed[4].button(), "Exit Glass");
     }
 
     #[test]
     fn settings_pages_own_their_controls_and_link_to_real_destinations() {
         let mut cfg = Settings::default();
+        cfg.toggle("manualClients");
         let (custom, _) = cfg
             .import_pill(crate::extensions::TEMPLATE.as_bytes())
             .unwrap();
@@ -1584,7 +1683,8 @@ mod tests {
 
     #[test]
     fn unavailable_controls_keep_labels_but_register_no_input_targets() {
-        let cfg = Settings::default();
+        let mut cfg = Settings::default();
+        cfg.toggle("manualClients");
         for width in [205., 619.] {
             let viewport = Rect::new(0., 0., width, 5000.);
             let mut view = View::new(width, viewport.height, (-1., -1.), false);

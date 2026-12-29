@@ -458,6 +458,7 @@ const FORMS: [&[Field]; PAGES.len()] = [
     ],
     &[
         ("settings:Plugins", "Plugins", Action("Open")),
+        ("manualClients", "Manual app setup", Toggle(false)),
         ("", "Discord voice", Heading),
         (
             "accounts:discord",
@@ -487,7 +488,7 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ),
         (
             "",
-            "Enter a public client ID and press Enter. Connect allows browsing. In a playlist, Enable playback adds permission to play songs on your active Spotify Premium device. Disconnect clears the saved sign-in.",
+            "Connect to browse playlists. Enable playback in a playlist to play music on your active Spotify Premium device. Disconnect clears the saved sign-in.",
             Note,
         ),
         ("", "Gmail", Heading),
@@ -566,10 +567,20 @@ const FORMS: [&[Field]; PAGES.len()] = [
     &[
         ("", "Glass", Heading),
         ("", "Updates", Heading),
+        (
+            "updatePolicy",
+            "Automatic updates",
+            Choice(&["Manual", "Download", "Install when idle"], 0),
+        ),
+        (
+            "checkUpdate",
+            "Check for a new release",
+            Action("Check now"),
+        ),
         ("openReleases", "GitHub releases", Action("View updates")),
         (
             "",
-            "Sign in to GitHub with repository access to see published versions. Compare the version above, then use the signed Glass Setup to update. Nothing installs automatically.",
+            "Private releases require GitHub CLI signed in to GitHub. Download checks daily and waits for you. Install when idle can restart Glass after five minutes without input. Windows stays running.",
             Note,
         ),
         ("", "Help and exit", Heading),
@@ -638,6 +649,8 @@ impl Row {
             "settings:Codex" => return "Open",
             "accounts:library" if self.label == "Saved Spotify connection" => return "Playlists",
             "system:startup" => return "Open Windows",
+            "stageUpdate" => return "Download",
+            "applyUpdate" => return "Restart Glass",
             key if key.starts_with("configurePill:") => return "Customise",
             key if key.starts_with("removePill:") => return "Remove",
             key if key.starts_with("pairFeed:") => return "Pair and copy path",
@@ -648,6 +661,7 @@ impl Row {
             "allPills" => return "Back",
             key if key.starts_with("settings:") && key[9..] == self.label => return "Open",
             "uninstall" => return "Review",
+            "manageSetup" => return "Open setup",
             "cancelRemoval" => return "Cancel",
             "confirmRemoval" => return "Exit and open",
             "exitForSetup" => return "Exit Glass",
@@ -713,6 +727,17 @@ impl Settings {
         let mut rows = Vec::with_capacity(fields.len());
         for &(key, mut label, field) in fields {
             match key {
+                "manualClients"
+                    if !super::PUBLIC_CLIENTS
+                        .iter()
+                        .any(|(key, _)| super::published_client(key).is_some()) =>
+                {
+                    continue;
+                }
+                "discordApp" | "spotifyApp" | "gmailApp" if self.default_client(key).is_some() => {
+                    continue;
+                }
+                "gmail:console" if self.default_client("gmailApp").is_some() => continue,
                 "accounts:library" if self.enabled("spotifyLink") => {
                     label = "Saved Spotify connection"
                 }

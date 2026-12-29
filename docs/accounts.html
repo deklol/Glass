@@ -224,9 +224,9 @@ figure .provider { font-size: .79rem; color: var(--accent) }
   <p class="intro">Browse playlists and search for songs from the taskbar. To use play and pause alone, start a track in Spotify desktop and skip setup.</p>
   <div class="info">
     <svg aria-hidden="true"><use href="#shield"/></svg>
-    <p><strong>Before you start</strong> · To register your own app, use a Spotify Premium account. Spotify limits Personal apps to non-commercial use and up to five additional approved accounts. If Glass already has a client ID, <a href="#spotify-connect">skip to Connect</a>.</p>
+    <p><strong>Start in Settings → Accounts → Spotify.</strong> If you see <strong>Connect</strong> without an empty ID field, <a href="#spotify-connect">skip to Connect</a>. Glass already knows which app to use. You still approve access in Spotify.</p>
   </div>
-  <p class="hint">These pictures are examples. Follow the steps in Spotify and Glass. <strong>Never paste a password, token or client secret into Glass.</strong></p>
+  <p class="hint">Steps 1–3 are for manual setup. Spotify limits Personal apps to non-commercial use and up to five additional approved accounts. Registration requires Spotify Premium. <strong>Never paste a password, token or client secret into Glass.</strong></p>
   <ol role="list">
     <li>
       <div>
@@ -277,15 +277,14 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     <li id="spotify-connect">
       <div>
         <h2>Connect in Glass</h2>
-        <p>Right-click the Glass clock and choose <strong>Settings</strong>. Check that Spotify is on in <strong>Plugins</strong>, then open <strong>Accounts → Spotify</strong>. Paste your public ID into <strong>Spotify client ID</strong> and press <strong>Enter</strong>. If the correct ID is already there, leave it in place.</p>
+        <p>Right-click the Glass clock and choose <strong>Settings</strong>. Check that Spotify is on in <strong>Plugins</strong>, then open <strong>Accounts → Spotify</strong>. Only if you see an empty <strong>Spotify client ID</strong> field, paste the public ID from step 3 and press <strong>Enter</strong>.</p>
         <p>Choose <strong>Connect</strong> beside <strong>Spotify playlists</strong>. Glass opens your browser and waits up to two minutes for Spotify to respond.</p>
         <p>In installed Glass, connecting also turns on automatic reconnection for this Windows user. You can turn it off with <strong>Disconnect</strong>.</p>
       </div>
       <figure aria-hidden="true">
         <div class="panel">
           <div class="row"><svg><use href="#glass"/></svg><b>Accounts</b><span class="muted">Spotify</span></div>
-          <div class="row field focus"><span>Spotify client ID</span><span>Enter ↵</span></div>
-          <div class="row"><span>Spotify playlists</span><span class="button">Connect</span></div>
+          <div class="row focus"><span>Spotify playlists</span><span class="button">Connect</span></div>
           <svg class="pointer"><use href="#pointer"/></svg>
         </div>
       </figure>
@@ -361,9 +360,9 @@ figure .provider { font-size: .79rem; color: var(--accent) }
   <p class="intro">See your current voice channel and the speaker on the Glass bar. Open the pill for the full roster, call timer and available controls. Keep the Discord desktop app running on this PC.</p>
   <div class="info">
     <svg aria-hidden="true"><use href="#shield"/></svg>
-    <p><strong>Check access first</strong> · Discord restricts desktop control (RPC). During development the app owner can test with an eligible account or invite up to 50 testers. Public use requires Discord approval. If your publisher already configured an app and you have access, <a href="#discord-connect">skip to Connect</a>.</p>
+    <p><strong>Start in Settings → Accounts → Discord voice.</strong> If you see <strong>Connect</strong> without an empty ID field, <a href="#discord-connect">skip to Connect</a>. Discord restricts desktop control (RPC). Access still depends on your account and Discord’s approval of the app.</p>
   </div>
-  <p class="hint">These pictures are examples. You don’t need a bot or a server invite. <strong>Never paste a password, token or client secret into Glass.</strong></p>
+  <p class="hint">Steps 1–3 are for manual setup. You don’t need a bot or a server invite. <strong>Never paste a password, token or client secret into Glass.</strong></p>
   <ol role="list">
     <li>
       <div>
@@ -414,14 +413,13 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     <li id="discord-connect">
       <div>
         <h2>Connect in Glass</h2>
-        <p>Open Discord desktop and sign in. Right-click the Glass clock and choose <strong>Settings</strong>. Check that Discord is on in <strong>Plugins</strong>, then open <strong>Accounts → Discord voice</strong>. Paste your public ID into <strong>Discord application ID</strong> and press <strong>Enter</strong>. If the correct ID is already there, leave it in place.</p>
+        <p>Open Discord desktop and sign in. Right-click the Glass clock and choose <strong>Settings</strong>. Check that Discord is on in <strong>Plugins</strong>, then open <strong>Accounts → Discord voice</strong>. Only if you see an empty <strong>Discord application ID</strong> field, paste the public ID from step 3 and press <strong>Enter</strong>.</p>
         <p>Choose <strong>Connect</strong> beside <strong>Discord desktop</strong>. Discord desktop checks your permission. If you already approved this app, it can skip the prompt.</p>
       </div>
       <figure aria-hidden="true">
         <div class="panel">
           <div class="row"><svg><use href="#glass"/></svg><b>Accounts</b><span class="muted">Discord voice</span></div>
-          <div class="row field focus"><span>Discord application ID</span><span>Enter ↵</span></div>
-          <div class="row"><span>Discord desktop</span><span class="button">Connect</span></div>
+          <div class="row focus"><span>Discord desktop</span><span class="button">Connect</span></div>
           <svg class="pointer"><use href="#pointer"/></svg>
         </div>
       </figure>
@@ -496,7 +494,7 @@ figure .provider { font-size: .79rem; color: var(--accent) }
       <strong>Count only</strong> · Google allows viewing and editing labels. Glass reads the inbox count and makes no changes.<br>
       <strong>Count and alerts</strong> · Google allows reading metadata, including headers. Glass checks the count and tracks inbox arrivals using IDs and labels in memory. It never requests senders, subjects, headers or message bodies.</p>
   </div>
-  <p class="hint">These pictures are examples. Follow the steps in Glass and Google Cloud. <strong>Keep passwords, tokens, client secrets and credential files out of Glass.</strong></p>
+  <p class="hint">After step 1, check <strong>Settings → Accounts → Gmail</strong>. If there’s no empty client ID field, <a href="#gmail-connect">skip to Connect</a>. Steps 2–5 are for manual setup. <strong>Keep passwords, tokens, client secrets and credential files out of Glass.</strong></p>
   <ol role="list">
     <li id="gmail-plugin">
       <div>
@@ -578,15 +576,13 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     <li id="gmail-connect">
       <div>
         <h2>Connect in Glass</h2>
-        <p>In <strong>Settings → Accounts → Gmail</strong>, paste the public ID into <strong>Desktop app client ID</strong> and press <strong>Enter</strong>. Check that <strong>New email alerts</strong> matches step 4. Choose <strong>Connect</strong> beside <strong>Gmail</strong> and leave Glass running while Google opens in your browser.</p>
+        <p>In <strong>Settings → Accounts → Gmail</strong>, check your choice of <strong>New email alerts</strong>. Only if you see an empty <strong>Desktop app client ID</strong> field, paste the public ID from step 5 and press <strong>Enter</strong>. Choose <strong>Connect</strong> beside <strong>Gmail</strong> and leave Glass running while Google opens in your browser.</p>
       </div>
       <figure aria-hidden="true">
         <div class="panel">
           <b>Glass · Accounts · Gmail</b>
-          <span class="muted">Desktop app client ID</span>
-          <div class="field focus">….apps.googleusercontent.com</div>
           <div class="row"><span>New email alerts</span><span class="provider">On</span></div>
-          <div class="row"><span>Gmail</span><span class="button">Connect</span></div>
+          <div class="row focus"><span>Gmail</span><span class="button">Connect</span></div>
           <svg class="pointer"><use href="#pointer"/></svg>
         </div>
       </figure>
@@ -594,7 +590,7 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     <li id="gmail-consent">
       <div>
         <h2>Approve access and check the pill</h2>
-        <p>Choose your test account. Approve only if the app name and permission match your choices. Return to Glass. The number counts unread messages, so Gmail’s conversation count can differ.</p>
+        <p>Choose the Google account you want to use. Approve only if the app name and permission match your choices. Return to Glass. The number counts unread messages, so Gmail’s conversation count can differ.</p>
         <p>While active, Glass checks about every two minutes for count only or every 30 seconds for alerts. The first check after connecting or resuming sets a starting point. Only later arrivals trigger alerts. Delivery can take longer if Google is busy or you’re offline.</p>
         <p>Click the pill to <strong>Refresh</strong> or <strong>Open Gmail</strong>. Your browser may open a different Google account.</p>
       </div>
@@ -718,6 +714,7 @@ Get-FileHash -LiteralPath $exe -Algorithm SHA256</code></pre>
 </main>
 <footer>
   <a href="#spotify">Spotify guide</a>　·　<a href="#discord">Discord guide</a>　·　<a href="#gmail">Gmail guide</a>　·　<a href="#codex">Codex guide</a>
+  <p>To use a different registration, disconnect the service first. Under <strong>Settings → Accounts</strong>, turn on <strong>Manual app setup</strong> if available. Enter your public app ID and press <strong>Enter</strong>. To restore the built-in registration, clear that field, press <strong>Enter</strong> and turn manual setup off.</p>
   <p>This guide works offline. Provider links open in your browser and require internet access. Enter account details only on the provider’s sign-in screen.</p>
 </footer>
 <script>

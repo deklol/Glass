@@ -6,6 +6,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ReleaseHash,
     [string]$PreviousRelease,
     [switch]$Restart,
+    [switch]$InAppUpdate,
+    [switch]$WhenIdle,
     [switch]$EnableAdminClose,
     [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$PreviousHash,
     [string]$TrialSettings,
@@ -300,6 +302,7 @@ function Set-GlassClosePermission($Release, [bool]$Enable) {
     $sid = $user.User.Value
     $exe = Join-Path $package.InstallLocation 'glass-close.exe'
     if (!$Enable -and !(Get-GlassCloseTask $sid $exe)) { return }
+    if ($InAppUpdate) { throw 'Use Glass Setup to change administrator window closing.' }
     $verb = if ($Enable) { '--enable' } else { '--disable' }
     # Pin only until the helper exits. A longer lock could obstruct MSIX removal.
     $streams = [Collections.Generic.List[IDisposable]]::new()
@@ -529,6 +532,11 @@ function Save-GlassSnapshot($Previous, $Settings) {
     $receipt = Join-Path $destination 'Snapshot.json'
     $record | ConvertTo-Json -Depth 5 | Out-File -LiteralPath $receipt -Encoding UTF8 -NoClobber
     $recordHash = (Get-FileHash -LiteralPath $receipt).Hash
+    if ($InAppUpdate) {
+        # The UI process exits during deployment. Keep a copy of its normal
+        # receipt for manual recovery, never as a trust anchor for an update.
+        $recordHash | Out-File -LiteralPath (Join-Path $destination 'Snapshot.sha256') -Encoding ASCII -NoClobber
+    }
     Write-Host "Recovery ID $($record.Id) in $destination"
     Write-Host "Record SHA256 $recordHash"
     # Hold the verified backup open during UAC and the package operation.
@@ -572,6 +580,15 @@ using System;
 using System.Runtime.InteropServices;
 namespace Glass.Update {
     public static class Desktop {
+        [StructLayout(LayoutKind.Sequential)]
+        struct LastInput { public uint Size, Time; }
+        [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput info);
+        public static bool Idle() {
+            var input = new LastInput { Size = (uint)Marshal.SizeOf(typeof(LastInput)) };
+            if (!GetLastInputInfo(ref input)) return false;
+            uint elapsed = unchecked((uint)Environment.TickCount - input.Time);
+            return elapsed >= 300000 && elapsed <= Int32.MaxValue;
+        }
         [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(
             IntPtr parent, IntPtr after, string name, string title);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w, out uint id);
@@ -879,6 +896,11 @@ $resume = $false
 $canRevert = $false
 $settings = $null
 try {
+    if ($WhenIdle -and !$InAppUpdate) { throw 'WhenIdle requires an in-app update.' }
+    if ($InAppUpdate -and ($Action -ne 'Install' -or !$Restart -or $EnableAdminClose -or
+        !$PreviousRelease -or !$PreviousHash -or $TrialSettings -or $TrialSettingsHash -or $TrialPhotosHash)) {
+        throw 'An in-app update requires an installed release and its recovery kit.'
+    }
     Assert-GlassPlatform
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     Assert-GlassPath $recovery
@@ -1000,6 +1022,8 @@ try {
         if (-not $PSCmdlet.ShouldProcess($initialName, $plan)) { return }
         Lock-GlassDeployment
         Assert-GlassRegistration (Get-GlassRegistration) $previous
+        # The user may have returned while the kit was being verified.
+        if ($WhenIdle -and ![Glass.Update.Desktop]::Idle()) { throw 'BUSY' }
         $resume = $true
         Stop-GlassDesktop $installed
     }

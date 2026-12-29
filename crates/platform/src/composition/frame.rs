@@ -588,6 +588,114 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run alone in release mode, unattached synthetic media pill"]
+    fn trial_media_pill_render_cost() -> Result<()> {
+        use crate::diagnostics::RenderProbe;
+        use glass_ui::view::MediaGlow;
+
+        const FRAMES: usize = 480;
+        const SCALE: f32 = 1.25;
+        with_renderer(|renderer| {
+            let c = &renderer.compositor;
+            let painter = &renderer.painter;
+            let area = Rect::new(0., 0., 320., 44.);
+            let mut view = View::new(area.width, area.height, (-1., -1.), true);
+            let mut prior: Option<Model> = None;
+            let effect = |hover| Effect::Pill {
+                hover,
+                pressed: false,
+                top: false,
+            };
+            let mut layer = Layer::new(c, painter, area, SCALE, true, effect(false), false)?;
+            let style = MediaGlow {
+                color: 0xffb484,
+                radius: 22.,
+                intensity: 0.8,
+            };
+            layer.sync_glow(c, painter, Some(style), area, SCALE, false)?;
+            let mut draw = |i: usize| -> Result<()> {
+                let progress = (i % 120) as f32 / 120.;
+                view.reset(area.width, area.height, (-1., -1.), true);
+                view.effects.rim = Some(0xffffff);
+                view.layer("bar:pill", area);
+                view.effect(effect(i % 120 < 60));
+                view.glass(area, 22., 0.89, 0.58);
+                view.glass_mark(area.at(12., 8., 28., 28.));
+                view.text(
+                    area.at(48., 4., 212., 16.),
+                    "Test track",
+                    12.,
+                    view.ink,
+                    true,
+                );
+                view.text(
+                    area.at(48., 20., 212., 14.),
+                    "Synthetic",
+                    11.,
+                    view.dim,
+                    false,
+                );
+                view.rect(area.at(48., 36., 212. * progress, 2.), 1., view.accent, 1.);
+                view.icon(area.at(268., 6., 32., 32.), '\u{e769}', 16., view.ink);
+                let model = view.layers.pop().unwrap();
+                if layer.frame.is_none() {
+                    layer.frame = Some(Box::new(Frame::new(c, &layer, &model, SCALE, true)?));
+                    layer.shadow(c, &mut renderer.matte.borrow_mut(), &model, SCALE)?;
+                }
+                let skip = layer
+                    .frame
+                    .as_ref()
+                    .unwrap()
+                    .style(c, &model, prior.as_ref(), SCALE)?;
+                layer.sync_underlight(
+                    c,
+                    &model,
+                    prior.as_ref(),
+                    SCALE,
+                    &renderer.curves.borrow().highlight,
+                )?;
+                layer
+                    .glow
+                    .as_ref()
+                    .unwrap()
+                    .update((1. - progress) * style.intensity)?;
+                painter.paint(layer.surface()?, SCALE, |canvas| {
+                    canvas.draw(&model.items[skip..])
+                })?;
+                if let Some(old) = prior.replace(model) {
+                    view.buffers.recycle(old.items);
+                }
+                Ok(())
+            };
+            let commit = || crate::window::pump_dispatcher(&c.RequestCommitAsync()?);
+            for i in 0..24 {
+                draw(i)?;
+            }
+            commit()?;
+            // Pace the workload, excluding waits and counter collection from CPU-side
+            // layout/draw time. This visual has no HWND and cannot measure presented FPS.
+            let mut probe = RenderProbe::new(FRAMES);
+            let start = Instant::now();
+            for i in 0..FRAMES {
+                let tick = Instant::now();
+                draw(i)?;
+                probe.frame(tick.elapsed());
+                if i % 30 == 29 {
+                    commit()?;
+                }
+                let due = Duration::from_secs_f64((i + 1) as f64 / 120.);
+                std::thread::sleep(due.saturating_sub(start.elapsed()));
+            }
+            let metrics = probe.finish(painter.hardware());
+            println!("{metrics}");
+            assert_eq!(metrics["frame_work_us"]["samples"], FRAMES);
+            assert!(metrics["peak_total_working_mib"].is_number());
+            assert!(layer.underlight.is_some() && layer.shadows.is_some());
+            Ok(())
+        })
+    }
+
+    #[test]
     #[ignore = "offscreen Windows compositor, synthetic titles on two displays"]
     fn trial_bar_clock_survives_mixed_scales_and_releases_when_idle() -> Result<()> {
         with_renderer(|renderer| {

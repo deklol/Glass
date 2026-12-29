@@ -184,8 +184,11 @@ impl Desktop {
                 if !self.cfg.pill_active("gmail") {
                     return Err("Show the Gmail pill on a display under Pills first.");
                 }
-                self.gmail
-                    .connect(self.cfg.text("gmailApp"), self.cfg.enabled("gmailAlerts"))?;
+                self.gmail.connect(
+                    self.cfg.sign_in_client("gmailApp"),
+                    self.cfg.enabled("gmailAlerts"),
+                )?;
+                self.cfg.pin_client("gmailApp");
                 self.banner(self.gmail.message());
             }
             "refresh" if self.panel == "gmail" => self.gmail.refresh()?,

@@ -331,6 +331,24 @@ fn enumerate(
 }
 
 impl Window {
+    #[cfg(any(test, feature = "offscreen-fixtures"))]
+    pub fn fixture() -> Self {
+        Self {
+            id: 7,
+            app: "Player".into(),
+            title: "Track 1".into(),
+            maximized: false,
+            coverage: Coverage::Clear,
+            foreground: false,
+            secondary: None,
+            display: None,
+            owner: Owner {
+                process: 1,
+                thread: 2,
+            },
+        }
+    }
+
     fn read_placement(&mut self, hwnd: HWND, multiple: bool) {
         // SAFETY: Read the physical monitor and show state of this borrowed HWND.
         let (id, minimized, maximized) = unsafe {
@@ -884,30 +902,13 @@ mod tests {
         }
     }
 
-    fn example_window() -> Window {
-        Window {
-            id: 7,
-            app: "Player".into(),
-            title: "Track 1".into(),
-            maximized: false,
-            coverage: Coverage::Clear,
-            foreground: false,
-            secondary: None,
-            display: None,
-            owner: Owner {
-                process: 1,
-                thread: 2,
-            },
-        }
-    }
-
     #[test]
     fn process_labels_share_only_successful_results_in_one_snapshot() {
         let mut labels = HashMap::new();
         assert!(process_label(&mut labels, &[], 1, |_| None).is_none());
         let app = process_label(&mut labels, &[], 1, |_| Some("Player".into()));
         assert_eq!(app.as_deref(), Some("Player"));
-        let windows = [example_window()];
+        let windows = [Window::fixture()];
         assert_eq!(
             process_label(&mut labels, &windows, 1, |_| unreachable!()),
             app
@@ -919,7 +920,7 @@ mod tests {
 
     #[test]
     fn strip_follows_only_the_covered_monitor() {
-        let mut w = example_window();
+        let mut w = Window::fixture();
         let coverage = |w: &Window, id| Window::coverage(std::slice::from_ref(w), id);
         w.coverage = Coverage::WorkArea;
         assert_eq!(coverage(&w, 1), Coverage::Clear);
@@ -947,7 +948,7 @@ mod tests {
 
     #[test]
     fn refreshed_title_keeps_selection_but_a_reused_handle_does_not() {
-        let window = example_window();
+        let window = Window::fixture();
         let mut next = window.clone();
         next.title = "Track 2".into();
         assert!(window.same_target(&next));

@@ -74,6 +74,26 @@ pub struct TrayButtons {
 }
 
 impl TrayButtons {
+    #[cfg(feature = "offscreen-fixtures")]
+    pub fn fixture() -> Self {
+        let items = (1..=12)
+            .map(|i| TrayButton {
+                name: format!("Icon {i}"),
+                image: None,
+                id: Identity {
+                    pid: 0,
+                    popup: 0,
+                    bridge: 0,
+                    runtime: vec![i],
+                },
+            })
+            .collect();
+        Self {
+            items,
+            worker: None,
+        }
+    }
+
     pub fn items(&self) -> &[TrayButton] {
         &self.items
     }

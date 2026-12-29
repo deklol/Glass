@@ -347,6 +347,12 @@ pub fn command(d: &mut Desktop, action: &str) -> Result<(), &'static str> {
             (d.query, d.scroll) = player.back_to_library();
             return Ok(());
         }
+        "setup" if d.cfg.default_client("spotifyApp").is_some() => {
+            player.spotify.connect(d.cfg.sign_in_client("spotifyApp"))?;
+            d.cfg.pin_client("spotifyApp");
+            player.page = Page::Library;
+            d.changed = true;
+        }
         "setup" => player.page = Page::Setup,
         "paste" if matches!(player.page, Page::Setup) => {
             let text = paste_text().ok_or("No short text available to paste")?;

@@ -36,6 +36,8 @@ pub(super) struct Sample {
     pub private_mib: Option<f64>,
     pub working_mib: Option<f64>,
     pub private_working_mib: Option<f64>,
+    #[cfg(test)]
+    peak_working_mib: Option<f64>,
     pub gpu_busy_pct: Option<f64>,
     pub dedicated_mib: Option<f64>,
     pub shared_mib: Option<f64>,
@@ -151,6 +153,10 @@ fn memory_and_handles(sample: &mut Sample) {
             if K32GetProcessMemoryInfo(process, (&raw mut memory).cast(), size as u32).as_bool() {
                 sample.private_mib = Some(mib(memory.PrivateUsage as f64));
                 sample.working_mib = Some(mib(memory.WorkingSetSize as f64));
+                #[cfg(test)]
+                {
+                    sample.peak_working_mib = Some(mib(memory.PeakWorkingSetSize as f64));
+                }
                 if size == size_of::<PROCESS_MEMORY_COUNTERS_EX2>()
                     && memory.PrivateWorkingSetSize <= memory.WorkingSetSize
                 {
@@ -159,6 +165,81 @@ fn memory_and_handles(sample: &mut Sample) {
                 break;
             }
         }
+    }
+}
+
+// One isolated test process, no trial session, output files or background worker.
+#[cfg(test)]
+pub(crate) struct RenderProbe {
+    started: Instant,
+    cpu: u64,
+    last_poll: Instant,
+    gpu: Option<Gpu>,
+    timings: super::Timings,
+    samples: Vec<Sample>,
+}
+
+#[cfg(test)]
+impl RenderProbe {
+    pub(crate) fn new(frames: usize) -> Self {
+        let gpu = Gpu::open();
+        let started = Instant::now();
+        Self {
+            started,
+            cpu: process_time().expect("test process CPU clock"),
+            last_poll: started,
+            gpu,
+            timings: super::Timings {
+                frames: Vec::with_capacity(frames),
+                ..Default::default()
+            },
+            samples: Vec::with_capacity(frames),
+        }
+    }
+
+    pub(crate) fn frame(&mut self, work: Duration) {
+        assert!(super::record(
+            &mut self.timings.frames,
+            super::FRAME_LIMIT,
+            work
+        ));
+        let mut sample = Sample::default();
+        memory_and_handles(&mut sample);
+        let elapsed = self.last_poll.elapsed();
+        if elapsed >= SECOND
+            && let Some(gpu) = &mut self.gpu
+        {
+            self.last_poll = Instant::now();
+            gpu.observe(&mut sample, elapsed);
+        }
+        self.samples.push(sample);
+    }
+
+    pub(crate) fn finish(self, hardware: bool) -> serde_json::Value {
+        let elapsed = self.started.elapsed();
+        let cpu_ms = (process_time().expect("test process CPU clock") - self.cpu) as f64 / 10_000.;
+        let (report, _) = super::report::build(
+            "synthetic",
+            elapsed,
+            &self.timings,
+            Some(&self.samples),
+            None,
+        );
+        // Only reuse the distributions. This short test cannot grade a desktop trial.
+        let m = &report["metrics"];
+        serde_json::json!({
+            "scope": "test process only, synthetic media pill",
+            "hardware": hardware,
+            "elapsed_ms": elapsed.as_millis(),
+            "cpu_ms": cpu_ms,
+            "peak_total_working_mib": self.samples.last().and_then(|s| s.peak_working_mib),
+            "sampled_private_working_mib": m["private_working_mib"],
+            "sampled_private_commit_mib": m["private_mib"],
+            "test_process_gpu_engine_pct": m["gpu_busy_pct"],
+            "sampled_gpu_dedicated_mib": m["dedicated_mib"],
+            "sampled_gpu_shared_mib": m["shared_mib"],
+            "frame_work_us": m["frame_work_us"]
+        })
     }
 }
 

@@ -5,6 +5,7 @@
 param([switch]$ValidatePackage)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$InAppUpdate = $false
 
 # Load only the named functions. Neither script's entry point may execute here.
 $required = @('Get-GlassManualIdentity','Assert-GlassStartup','Assert-GlassPath','Open-GlassInput','Read-GlassSettings',
@@ -117,6 +118,10 @@ Initialize-GlassDesktop
     if ($mock.Calls) { throw 'Unexpected elevation for missing or legacy permission.' }
     Set-GlassClosePermission $kit $true
     if (!$mock.Present) { throw 'Enable missed.' }
+    $InAppUpdate = $true
+    Assert-Refused { Set-GlassClosePermission $kit $false }
+    if (!$mock.Present -or $mock.Calls -ne 1) { throw 'In-app update tried to change administrator permission.' }
+    $InAppUpdate = $false
     $mock.Cancel = $true
     Assert-Refused { Set-GlassClosePermission $kit $false }
     if (!$mock.Present) { throw 'Failed disable must block removal.' }
@@ -293,8 +298,12 @@ try {
         Remove-GlassCodex $homeFolder $helperHash
         if ((Test-Path -LiteralPath $hooks) -or (Test-Path -LiteralPath $helper) -or
             [IO.File]::ReadAllText($extra) -cne 'preserve') { throw 'Codex removal scope mismatch.' }
+        $InAppUpdate = $true
         Save-GlassSnapshot $null $state
         $receipt = (Get-FileHash -LiteralPath (Join-Path $destination 'Snapshot.json')).Hash
+        if ((Get-Content -LiteralPath (Join-Path $destination 'Snapshot.sha256') -Raw).Trim() -cne $receipt) {
+            throw 'In-app recovery receipt mismatch.'
+        }
         $verified = Read-GlassSnapshot $transaction $receipt
         if ($verified.Record.Before -or -not $verified.Record.RequiresPoint -or $verified.Record.ManualPointRecord -ne 7 -or
             $verified.Record.Settings -ne $hash -or $verified.Record.Pending.'news-photos.cache' -ne $digest) {
