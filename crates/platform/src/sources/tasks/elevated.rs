@@ -1,52 +1,68 @@
-//! Only a verified WM_CLOSE refusal can reach the packaged, single-use helper.
+//! Normal windows receive WM_CLOSE directly. Only a genuine input event and an
+//! access denial may request the installed, one-window, user-authorised action.
 use super::{Owner, Window, queue_close};
+use crate::close_protocol::{self as protocol, FAILED, QUEUED, STALE, Target};
 use std::{
     env,
     fs::File,
+    io::Write,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     sync::mpsc::{Receiver, TryRecvError, sync_channel},
     thread,
+    time::{Duration, Instant},
 };
 use windows::{
     ApplicationModel::{Package, PackageSignatureKind},
     Win32::{
         Foundation::{
-            ERROR_CANCELLED, FILETIME, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+            ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, FILETIME, HANDLE, HWND, LPARAM,
+            WAIT_TIMEOUT, WPARAM,
         },
         Security::{
             GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation, WinTrust::*,
         },
+        Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX},
         System::{
-            Threading::{
-                GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, INFINITE,
-                IsProcessCritical, OpenProcess, OpenProcessToken,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+            Pipes::{
+                ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_NOWAIT,
+                PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
             },
+            TaskScheduler::TASK_RUN_USE_SESSION_ID,
+            Threading::{
+                GetCurrentProcess, GetProcessTimes, IsProcessCritical, OpenProcess,
+                OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                WaitForSingleObject,
+            },
+            Variant::VARIANT,
             WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize},
         },
-        UI::{
-            Shell::{
-                SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
-                ShellExecuteExW,
-            },
-            WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_CLOSE},
-        },
+        UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE},
     },
-    core::{BOOL, HRESULT, HSTRING, Owned, PCWSTR, w},
+    core::{BOOL, BSTR, HSTRING, Owned, PCWSTR},
 };
 
-const UNAVAILABLE: &str =
-    "Windows denied access. Administrator close is unavailable for this window.";
+const NOT_ENABLED: &str = "Enable administrator window closing in Glass Setup.";
+const UNAVAILABLE: &str = "Windows protected this window. Close it from the app.";
 const UNTRUSTED: &str = "Glass could not verify the installed close helper.";
-const CANCELLED: &str = "Administrator close cancelled.";
-const FAILED: &str = "Administrator close failed. Check the app directly.";
-const STALE: &str = "Window changed or is no longer available for administrator close.";
-
+const ERROR: &str = "Administrator close unavailable. Check the app directly.";
+const CHANGED: &str = "Window changed or is no longer available.";
 #[derive(Default)]
 pub struct CloseRequests(Option<Receiver<&'static str>>);
 
 impl CloseRequests {
+    /// Read only when the user opens removal review on the packaged UI's STA.
+    /// If inspection fails, let setup check before removing its signed helper.
+    pub fn needs_setup_for_removal() -> bool {
+        let (Some(sid), Ok(folder)) = (protocol::current_sid(), protocol::tasks()) else {
+            return true;
+        };
+        let name = BSTR::from(protocol::task_name(&sid));
+        // SAFETY: This only looks up the signed-in user's task by name.
+        let result = unsafe { folder.GetTask(&name) };
+        !matches!(result, Err(e) if e.code() == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult())
+    }
+
     pub fn pending(&self) -> bool {
         self.0.is_some()
     }
@@ -55,18 +71,14 @@ impl CloseRequests {
         let message = match self.0.as_ref()?.try_recv() {
             Ok(message) => message,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => FAILED,
+            Err(TryRecvError::Disconnected) => ERROR,
         };
         self.0 = None;
         Some(message)
     }
 
     pub fn request(&mut self, window: &Window) -> Result<(), String> {
-        if self.pending() {
-            return Err("Finish the current administrator close first.".into());
-        }
-        // Hold the process across verification, the ordinary post and any consent
-        // dialogs. A failed pin must never prevent a normal close.
+        // Hold the process across verification, the ordinary post and any retry. A failed pin must never prevent a normal close.
         let process = pin(window.owner.process);
         queue_close(
             window.checked_target(),
@@ -75,19 +87,27 @@ impl CloseRequests {
                 unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }
             },
             || {
-                if !eligible(window.id, window.owner, crate::packaged()) {
+                if self.pending() {
+                    return Err("Another administrator window is still closing.".into());
+                }
+                if !crate::session::available()
+                    || crate::guardian::lost_parent()
+                    || !eligible(window.id, window.owner, crate::packaged())
+                {
                     return Err(UNAVAILABLE.into());
                 }
+                let gesture = crate::window::take_close_gesture().ok_or(UNAVAILABLE)?;
                 let process = process.ok_or(UNAVAILABLE)?;
                 let window = window.clone();
                 let (send, receive) = sync_channel(1);
                 thread::Builder::new()
                     .name("Glass close request".into())
                     .spawn(move || {
-                        let result = request_admin(&window, HANDLE(process.as_raw_handle()));
+                        let result =
+                            request_admin(&window, HANDLE(process.as_raw_handle()), gesture);
                         let _ = send.send(result);
                     })
-                    .map_err(|_| FAILED)?;
+                    .map_err(|_| ERROR)?;
                 self.0 = Some(receive);
                 Ok(())
             },
@@ -185,95 +205,217 @@ fn trusted_helper(path: &HSTRING, file: &File) -> bool {
     unsafe { WinVerifyTrust(HWND::default(), &mut policy, (&raw mut data).cast()) == 0 }
 }
 
-fn request_admin(window: &Window, process: HANDLE) -> &'static str {
+fn request_admin(window: &Window, process: HANDLE, gesture: u32) -> &'static str {
     let Some(created) = creation_time(process) else {
         return UNAVAILABLE;
     };
-    // SAFETY: Fresh worker owns this apartment. Release all COM objects before
-    // balancing the successful initialization and waiting for the helper.
+    // SAFETY: This fresh worker owns and balances one STA. No UI thread waits.
     if unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.is_err() {
-        return FAILED;
+        return ERROR;
     }
-    let result = launch(window, process, created);
-    // SAFETY: The worker initialized this apartment exactly once above.
+    let result = exchange(window, process, created, gesture);
+    // SAFETY: All COM objects have been dropped on this thread.
     unsafe { RoUninitialize() };
-    let child = match result {
-        Ok(child) => child,
-        Err(message) => return message,
-    };
-    let mut code = 0;
-    // SAFETY: Only this worker waits on the owned helper handle. Do not retry
-    // a request while the user may still be reading the confirmation.
-    unsafe {
-        if WaitForSingleObject(*child, INFINITE) != WAIT_OBJECT_0
-            || GetExitCodeProcess(*child, &mut code).is_err()
-        {
-            return FAILED;
-        }
+    match result {
+        Ok(code) => outcome(code),
+        Err(reason) => reason,
     }
-    outcome(code)
 }
 
-fn launch(window: &Window, process: HANDLE, created: u64) -> Result<Owned<HANDLE>, &'static str> {
+fn start_task(path: &Path) -> Option<()> {
+    let user = protocol::current_sid()?;
+    let folder = protocol::tasks().ok()?;
+    // SAFETY: The caller owns the STA. Only start an administrator-owned task
+    // with a single verified sibling executable, no command line or parameters.
+    unsafe {
+        let task = folder
+            .GetTask(&BSTR::from(protocol::task_name(&user)))
+            .ok()?;
+        let session = i32::try_from(protocol::session(std::process::id())?).ok()?;
+        if !task.Enabled().ok()?.as_bool()
+            || !protocol::task::matches_install(&task, &user, path.to_str()?).ok()?
+        {
+            return None;
+        }
+        task.RunEx(
+            &VARIANT::default(),
+            TASK_RUN_USE_SESSION_ID.0,
+            session,
+            &BSTR::new(),
+        )
+        .ok()?;
+        Some(())
+    }
+}
+
+fn open_server(name: &HSTRING) -> Result<File, &'static str> {
+    // SAFETY: A single non-inheritable local pipe exists only for this click.
+    // Refuse existing instances and remote clients. File owns the handle.
+    let raw = unsafe {
+        CreateNamedPipeW(
+            name,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_REJECT_REMOTE_CLIENTS | PIPE_NOWAIT,
+            1,
+            128,
+            128,
+            0,
+            None,
+        )
+    };
+    if raw.is_invalid() {
+        return Err(ERROR);
+    }
+    // SAFETY: Unique ownership of the newly created synchronous pipe.
+    Ok(unsafe { File::from_raw_handle(raw.0) })
+}
+
+fn wait_for_client(pipe: &File, end: Instant, gesture: u32) -> Result<u32, &'static str> {
+    let raw = HANDLE(pipe.as_raw_handle());
+    let mut pid = 0;
+    // SAFETY: Nonblocking connect on the owned server handle. A successful first
+    // call can just put it in listening mode. Require the actual client's PID.
+    unsafe {
+        loop {
+            if Instant::now() >= end || !protocol::fresh(gesture) {
+                return Err(CHANGED);
+            }
+            match ConnectNamedPipe(raw, None) {
+                Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => break,
+                Err(e) if e.code() != ERROR_PIPE_LISTENING.to_hresult() => return Err(ERROR),
+                _ => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        GetNamedPipeClientProcessId(raw, &mut pid).map_err(|_| ERROR)?;
+    }
+    Ok(pid)
+}
+
+fn exchange(
+    window: &Window,
+    process: HANDLE,
+    created: u64,
+    gesture: u32,
+) -> Result<u8, &'static str> {
     let package = Package::Current().map_err(|_| UNTRUSTED)?;
-    if package.SignatureKind().map_err(|_| UNTRUSTED)? == PackageSignatureKind::None {
+    if package.SignatureKind().map_err(|_| UNTRUSTED)? == PackageSignatureKind::None
+        || package.IsDevelopmentMode().map_err(|_| UNTRUSTED)?
+    {
         return Err(UNTRUSTED);
     }
     let directory = package.InstalledPath().map_err(|_| UNTRUSTED)?;
     let root = PathBuf::from(directory.to_os_string());
     let path = helper_path(&root, &env::current_exe().map_err(|_| UNTRUSTED)?).ok_or(UNTRUSTED)?;
-    // Reject redirects and deny writes or deletion through the ShellExecute call.
     let (file, _) = crate::files::open_local_file(&path).map_err(|_| UNTRUSTED)?;
-    let path = HSTRING::from(path.as_os_str());
-    if !trusted_helper(&path, &file) {
+    if !trusted_helper(&HSTRING::from(path.as_os_str()), &file) {
         return Err(UNTRUSTED);
     }
-    let args = HSTRING::from(format!(
-        "{} {} {} {}",
-        window.id as usize, window.owner.process, window.owner.thread, created
-    ));
-    let mut request = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
-        lpVerb: w!("runas"),
-        lpFile: PCWSTR(path.as_ptr()),
-        lpDirectory: PCWSTR(directory.as_ptr()),
-        lpParameters: PCWSTR(args.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
+    let target = Target {
+        handle: window.id as usize,
+        pid: window.owner.process,
+        tid: window.owner.thread,
+        created,
     };
-    // SAFETY: The worker pins the target and all call inputs. Request only the
-    // verified executable with four decimal identifiers, never shell commands.
-    unsafe {
-        if window.validated().is_none() || WaitForSingleObject(process, 0) != WAIT_TIMEOUT {
-            return Err(STALE);
-        }
-        if let Err(error) = ShellExecuteExW(&mut request) {
-            if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
-                return Err(CANCELLED);
-            }
-            crate::diagnostics::failure("close.launch", i64::from(error.code().0));
-            return Err(FAILED);
-        }
-        if request.hProcess.is_invalid() {
-            return Err(FAILED);
-        }
-        Ok(Owned::new(request.hProcess))
+    if !target.valid() || !protocol::fresh(gesture) || window.validated().is_none() {
+        return Err(CHANGED);
     }
+    let name = protocol::pipe_name().ok_or(ERROR)?;
+    let mut pipe = open_server(&name)?;
+    let end = Instant::now() + Duration::from_millis(u64::from(protocol::LIFETIME_MS));
+    start_task(&path).ok_or(NOT_ENABLED)?;
+    let pid = wait_for_client(&pipe, end, gesture)?;
+    let _peer = protocol::peer(pid, &path, true).ok_or(UNTRUSTED)?;
+    if crate::guardian::lost_parent() || window.validated().is_none()
+        || !protocol::fresh(gesture)
+        // SAFETY: The worker holds the original process handle until the reply.
+        || unsafe { WaitForSingleObject(process, 0) } != WAIT_TIMEOUT
+    {
+        return Err(CHANGED);
+    }
+    let frame: [u8; 32] = protocol::Request(target, gesture).into();
+    if pipe.write(&frame).ok() != Some(frame.len()) {
+        return Err(ERROR);
+    }
+    let [code] = protocol::receive(&mut pipe, end).ok_or(ERROR)?;
+    Ok(code)
 }
 
-fn outcome(code: u32) -> &'static str {
+fn outcome(code: u8) -> &'static str {
     match code {
-        0 => "Close request queued. The app may ask you to save.",
-        2 => CANCELLED,
-        3 => STALE,
-        _ => FAILED,
+        QUEUED => "",
+        STALE => CHANGED,
+        FAILED => ERROR,
+        _ => UNTRUSTED,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_shot_local_pipe_preserves_message_boundaries_and_reply() {
+        use windows::Win32::{
+            Foundation::{GENERIC_READ, GENERIC_WRITE},
+            Storage::FileSystem::{
+                CreateFileW, FILE_SHARE_MODE, OPEN_EXISTING, SECURITY_ANONYMOUS,
+                SECURITY_SQOS_PRESENT,
+            },
+            System::{
+                Pipes::{GetNamedPipeServerProcessId, SetNamedPipeHandleState},
+                SystemInformation::GetTickCount,
+            },
+        };
+        // No actual task, elevated process or desktop. The client opens and
+        // closes asynchronously, just like the installed helper.
+        let name = HSTRING::from(format!(r"\\.\pipe\Glass.Test.Close.{}", std::process::id()));
+        let mut server = open_server(&name).unwrap();
+        assert!(open_server(&name).is_err());
+        let end = Instant::now() + Duration::from_secs(2);
+        // SAFETY: The clock query doesn't access a window or user data.
+        let gesture = unsafe { GetTickCount() };
+        let client = thread::spawn(move || {
+            let mut pid = 0;
+            // SAFETY: Own the new handle. Restrict impersonation and use a
+            // local, nonblocking message pipe with our test process only.
+            let mut client = unsafe {
+                let raw = CreateFileW(
+                    &name,
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_MODE(0),
+                    None,
+                    OPEN_EXISTING,
+                    SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+                    None,
+                )
+                .unwrap();
+                let client = File::from_raw_handle(raw.0);
+                GetNamedPipeServerProcessId(raw, &mut pid).unwrap();
+                SetNamedPipeHandleState(
+                    raw,
+                    Some(&(PIPE_READMODE_MESSAGE | PIPE_NOWAIT)),
+                    None,
+                    None,
+                )
+                .unwrap();
+                client
+            };
+            assert_eq!(pid, std::process::id());
+            assert_eq!(protocol::receive(&mut client, end), Some([9; 32]));
+            client.write_all(&[STALE]).unwrap();
+            client.write_all(&[QUEUED, QUEUED]).unwrap();
+        });
+        assert_eq!(
+            wait_for_client(&server, end, gesture),
+            Ok(std::process::id())
+        );
+        thread::sleep(Duration::from_millis(20));
+        server.write_all(&[9; 32]).unwrap();
+        assert_eq!(protocol::receive(&mut server, end), Some([STALE]));
+        // Even a valid success byte cannot prefix an oversized reply.
+        assert_eq!(protocol::receive::<1>(&mut server, end), None);
+        client.join().unwrap();
+    }
 
     #[test]
     #[ignore = "Read-only check of a locally signed Glass binary and optional elevated test owner"]
@@ -321,17 +463,17 @@ mod tests {
     #[test]
     fn consume_one_result_and_allow_another_request_even_after_failure() {
         for (code, text) in [
-            (0, "queued"),
-            (1, FAILED),
-            (2, CANCELLED),
-            (3, STALE),
-            (7, FAILED),
+            (QUEUED, ""),
+            (FAILED, ERROR),
+            (2, UNTRUSTED),
+            (STALE, CHANGED),
+            (7, UNTRUSTED),
         ] {
             let (sender, receiver) = sync_channel(1);
             let mut requests = CloseRequests(Some(receiver));
             assert!(requests.poll().is_none() && requests.pending());
             sender.send(outcome(code)).unwrap();
-            assert!(requests.poll().unwrap().contains(text));
+            assert_eq!(requests.poll(), Some(text));
             assert!(!requests.pending() && requests.poll().is_none());
         }
     }

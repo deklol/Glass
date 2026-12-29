@@ -449,6 +449,7 @@ impl Row {
             "uninstall" => return "Review",
             "cancelRemoval" => return "Cancel",
             "confirmRemoval" => return "Exit and open",
+            "exitForSetup" => return "Exit Glass",
             _ => {}
         }
         FORMS

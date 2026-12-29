@@ -669,12 +669,22 @@ impl Desktop {
             "changeStartup" if self.panel == "settings" => self.sign_in.toggle(),
             "uninstall" if self.panel == "settings" && glass_platform::packaged() == Some(true) => {
                 self.open("settings");
+                self.remove_via_setup = sources::CloseRequests::needs_setup_for_removal();
                 self.review_removal = true;
                 self.block_click = Some(Instant::now() + Duration::from_millis(350));
             }
             "cancelRemoval" => {}
+            "exitForSetup"
+                if reviewed
+                    && self.remove_via_setup
+                    && self.panel == "settings"
+                    && glass_platform::packaged() == Some(true) =>
+            {
+                self.quit = true;
+            }
             "confirmRemoval"
                 if reviewed
+                    && !self.remove_via_setup
                     && self.panel == "settings"
                     && glass_platform::packaged() == Some(true) =>
             {
@@ -1110,12 +1120,6 @@ impl Desktop {
                         // Windows without removing the window optimistically.
                         if let Err(reason) = self.close_requests.request(window) {
                             self.banner(reason);
-                        } else {
-                            if self.close_requests.pending() {
-                                self.banner(
-                                    "Windows denied the close. Checking administrator access…",
-                                );
-                            }
                         }
                         self.refresh_switcher();
                         return;
@@ -2451,6 +2455,13 @@ mod tests {
         assert!(!d.review_removal);
         d.command("confirmRemoval");
         assert!(!d.quit);
+        d.remove_via_setup = true;
+        d.command("exitForSetup");
+        assert!(!d.quit);
+        d.review_removal = true;
+        d.draw(&mut v);
+        assert!(d.actions.iter().any(|h| h.action == "exitForSetup"));
+        assert!(!d.actions.iter().any(|h| h.action == "confirmRemoval"));
         d.review_removal = true;
         d.command("cancelRemoval");
         assert!(!d.review_removal && !d.quit);

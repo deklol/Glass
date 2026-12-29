@@ -20,9 +20,11 @@ For installation, updates, removal and recovery, follow [Glass Setup](../../pack
 ## Installed desktop
 
 - In Start, the footer shows the name you chose in Settings or the Windows sign-in name. If neither is available it shows **Your account**. Select it to open Windows account settings.
+- Hover over a running app and select **×** on a thumbnail to request a normal close. For eligible administrator windows, enable [the optional close permission](../../packaging/README.md#closing-administrator-windows) in the matching Glass Setup kit. Applications can still ask you to save changes.
 - **Power** offers Lock, Sleep, Sign out, Restart and Shut down under the packaged desktop supervisor. Check the action, save your work and confirm or choose **Cancel**. Windows policy, hardware and other apps can prevent completion.
 - **Stash → Snipping Tool** opens the Windows capture interface. Open **Clipboard history** to inspect available items, including supported local ShareX captures. Treat clipboard content and copied files as private.
 - Press **Ctrl + Alt + Shift + G** to exit. **Ctrl + Alt + Shift + R** asks the independent supervisor to restore the Windows bars in an emergency. Launch at sign-in is optional.
+- To uninstall, turn off startup and search Settings for **Uninstall Glass → Review**. If Glass directs you to Setup, choose **Exit Glass**, then open the matching kit and choose **Review removal**. Setup checks and removes the close task before uninstalling.
 
 ## Connect accounts
 

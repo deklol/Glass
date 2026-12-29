@@ -84,6 +84,12 @@ $hash = 'A' * 64
 $old = @{ Folder = 'C:\Glass kit'; Hash = 'B'*64 }
 Assert-Blocked { Get-SetupArguments Update $hash $null $true 0 }
 Assert-Blocked { Get-SetupArguments Remove $hash $null $true 0 }
+if (!(Get-SetupArguments Install $hash $null $false 0 $true).EnableAdminClose -or
+    !(Get-SetupArguments Update $hash $old $true 0 $true).EnableAdminClose -or
+    (Get-SetupArguments Install $hash $null $false 0 $false).ContainsKey('EnableAdminClose') -or
+    (Get-SetupArguments Remove $hash $null $false 0 $true).ContainsKey('EnableAdminClose')) {
+    throw 'Administrator close option escaped its reviewed setup action.'
+}
 if ((Get-SetupArguments Install $hash $null $false 123).ManualPointRecord -ne 123 -or
     (Get-SetupArguments Update $hash $old $false 0).ContainsKey('Restart') -or
     !(Get-SetupArguments Update $hash $old $true 0).Restart -or
@@ -142,27 +148,64 @@ try {
     Assert-Blocked { Get-SetupReceipt @("Recovery ID $id in fixture", "Record SHA256 $hash") $root Install }
     $mock = @'
 [CmdletBinding(SupportsShouldProcess,ConfirmImpact='High')]
-param($Action,$ReleaseHash)
+param($Action,$ReleaseHash,[switch]$EnableAdminClose)
 if ($ReleaseHash -ne ('A'*64)) { throw 'Synthetic failure.' }
 if ($PSCmdlet.ShouldProcess('Fixture','Exercise setup')) {
+    if ($Action -in 'EnableClose','DisableClose') {
+        Write-Host "Administrator close $Action fixture."
+        return
+    }
     Write-Host 'Recovery ID @ID@ in fixture'
     Write-Host 'Record SHA256 @DIGEST@'
+    if ($EnableAdminClose) { Write-Host 'Administrator close was declined. Glass is installed.' }
 }
 '@
     [IO.File]::WriteAllText($fixture, $mock.Replace('@ID@',$id).Replace('@DIGEST@',$digest))
     foreach ($mode in 'Update','Remove','Install') {
         $window = New-SetupWindow
         $ui = @{}
-        foreach ($child in 'Version','TitleText','Intro','Options','Caption','Details','Manual','OldKit','Progress','Status','Receipt','Review','Cancel') {
+        foreach ($child in 'Version','TitleText','Intro','Options','Caption','Details','Manual','OldKit','CloseOption','AdminClose',
+                  'Permission','EnableClose','DisableClose','Manage','Progress','Status','Receipt','Review','Cancel') {
             $ui[$child] = $window.FindName($child)
+        }
+        Show-SetupPlan $ui $mode '0.1.26.0' '0.1.25.0'
+        if ($ui.CloseOption.Visibility -ne 'Collapsed' -or $ui.Manage.Visibility -ne 'Collapsed' -or $ui.AdminClose.IsChecked) {
+            throw 'Legacy helper offered new permissions.'
         }
         Show-SetupPlan $ui $mode $release.Version '1.2.2.0'
         if (!$ui.TitleText.Text -or !$ui.Review.Content -or
+            (($ui.Manage.Visibility -eq 'Visible') -ne ($mode -eq 'Remove')) -or
+            (($ui.CloseOption.Visibility -eq 'Visible') -ne ($mode -ne 'Remove')) -or
+            ($ui.AdminClose.IsChecked -ne ($mode -ne 'Remove')) -or
             (($ui.Manual.Visibility -eq 'Visible') -ne ($mode -eq 'Install')) -or
             (($ui.OldKit.Visibility -eq 'Visible') -ne ($mode -eq 'Update'))) { throw 'Wrong setup view.' }
+        if ($mode -eq 'Remove') {
+            Assert-Blocked { Show-SetupPlan $ui Permission '0.1.26.0' '0.1.26.0' }
+            Show-SetupPlan $ui Permission $release.Version $release.Version
+            Assert-Blocked { Get-SetupSelection Permission $ui }
+            foreach ($option in 'EnableClose','DisableClose') {
+                $ui[$option].IsChecked = $true
+                $selected = Get-SetupSelection Permission $ui
+                $argsForChange = Get-SetupArguments $selected ('A'*64) $null $true 0
+                if ($argsForChange.Action -ne $option -or $argsForChange.Count -ne 2) { throw 'Unsafe permission arguments.' }
+                $state = @{ Controller=$fixture; Arguments=$argsForChange }
+                $approve = $false
+                Start-SetupCheck $state $false
+                Wait-SetupResult
+                if ($state.Commit -or !$ui.Review.IsEnabled) { throw 'Permission cancellation failed.' }
+                $approve = $true
+                Start-SetupCheck $state $false
+                Wait-SetupResult
+                Wait-SetupResult
+                if ($ui.Status.Text -ne "Administrator close $option fixture." -or $ui.Receipt.Visibility -eq 'Visible') {
+                    throw 'Permission change treated as deployment.'
+                }
+                $ui[$option].IsChecked = $false
+            }
+        }
         if ($mode -ne 'Install') { $window.Close() }
     }
-    $state = @{ Controller=$fixture; Arguments=Get-SetupArguments Install ('A'*64) $null $false 0 }
+    $state = @{ Controller=$fixture; Arguments=Get-SetupArguments Install ('A'*64) $null $false 0 $true }
     $approve = $false
     Start-SetupCheck $state $false
     Wait-SetupResult
@@ -178,6 +221,9 @@ if ($PSCmdlet.ShouldProcess('Fixture','Exercise setup')) {
     if (!$state.Commit -or $ui.Review.IsEnabled) { throw 'Commit was not protected.' }
     Wait-SetupResult
     if ($ui.Receipt.Text -notlike "*$digest" -or $ui.Cancel.Content -ne 'Close') { throw 'Missing recovery receipt.' }
+    if ($ui.Status.Text -notlike 'Administrator close was declined*' -or $ui.TitleText.Text -ne 'Glass is ready') {
+        throw 'Declining optional administrator close permission must retain the installation and report its status.'
+    }
     $window.Close()
     Write-Output 'Passed setup mode, arguments, launcher identity, signature refusal, offscreen views, cancellation, error and receipt checks. No package changes.'
 } finally {

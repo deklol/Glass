@@ -2,6 +2,7 @@ mod accessibility;
 pub mod alerts;
 pub mod catalog;
 pub mod clipboard;
+mod close_protocol;
 pub mod codex;
 mod composition;
 pub mod diagnostics;

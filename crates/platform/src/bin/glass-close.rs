@@ -1,20 +1,53 @@
-//! Single-use, explicitly confirmed close request. No state or private IPC.
+//! A signed on-demand close adapter. Only setup can change the permission.
 #![windows_subsystem = "windows"]
 
-use std::{env, ffi::OsStr, path::Path, process::ExitCode, ptr, str::FromStr};
+#[path = "../close_protocol.rs"]
+mod close_protocol;
+#[path = "glass-close/registration.rs"]
+mod registration;
+
+use close_protocol::{self as protocol, FAILED, QUEUED, Request, STALE, Target};
+use std::{
+    env,
+    fs::File,
+    io::Write,
+    os::windows::io::FromRawHandle,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    ptr,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
-        Foundation::{FILETIME, HANDLE, HWND, LPARAM, LUID, WAIT_TIMEOUT, WPARAM},
+        Foundation::{
+            FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND, LPARAM, LUID, WAIT_TIMEOUT, WPARAM,
+        },
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         Security::{
             GetLengthSid, GetTokenInformation, IsValidSid, SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION,
             TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER, TokenElevation, TokenSessionId,
             TokenStatistics, TokenUser,
         },
+        Storage::{
+            FileSystem::{
+                CreateFileW, FILE_SHARE_MODE, OPEN_EXISTING, SECURITY_ANONYMOUS,
+                SECURITY_SQOS_PRESENT,
+            },
+            Packaging::Appx::{
+                GetPackageFullName, GetPackagePathByFullName, GetStagedPackageOrigin,
+                PackageOrigin, PackageOrigin_DeveloperSigned, PackageOrigin_LineOfBusiness,
+                PackageOrigin_Store,
+            },
+        },
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
-                COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoUninitialize,
+                COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+                CoUninitialize,
+            },
+            Pipes::{
+                GetNamedPipeServerProcessId, PIPE_NOWAIT, PIPE_READMODE_MESSAGE,
+                SetNamedPipeHandleState,
             },
             Threading::{
                 GetCurrentProcess, GetProcessIdOfThread, GetProcessTimes, IsProcessCritical,
@@ -25,52 +58,15 @@ use windows::{
         },
         UI::{
             Input::KeyboardAndMouse::IsWindowEnabled,
-            Shell::{IVirtualDesktopManager, VirtualDesktopManager},
+            Shell::{
+                FOLDERID_ProgramFiles, IVirtualDesktopManager, KF_FLAG_DONT_VERIFY,
+                SHGetKnownFolderPath, VirtualDesktopManager,
+            },
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, HSTRING, Owned, PWSTR, w},
+    core::{BOOL, HSTRING, Owned, PWSTR},
 };
-
-const QUEUED: u8 = 0;
-const FAILED: u8 = 1;
-const CANCELLED: u8 = 2;
-const STALE: u8 = 3;
-
-#[derive(Clone, Copy, PartialEq)]
-struct Target {
-    handle: usize,
-    pid: u32,
-    tid: u32,
-    created: u64,
-}
-
-fn decimal<T: FromStr>(arg: &OsStr) -> Option<T> {
-    let text = arg.to_str()?;
-    if text.starts_with('0') || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
-}
-
-fn parse(args: &[std::ffi::OsString]) -> Option<Target> {
-    let [handle, pid, tid, created] = args else {
-        return None;
-    };
-    let target = Target {
-        handle: decimal(handle)?,
-        pid: decimal(pid)?,
-        tid: decimal(tid)?,
-        created: decimal(created)?,
-    };
-    // No broadcast, pseudo-window, kernel or self targets.
-    (target.handle > 1
-        && target.handle <= isize::MAX as usize
-        && target.handle as u32 != 0xffff
-        && target.pid > 4
-        && target.pid != std::process::id())
-    .then_some(target)
-}
 
 #[derive(PartialEq)]
 struct Login {
@@ -155,7 +151,7 @@ fn inspect(
     let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
     let mut image = [0u16; 512];
     let mut length = image.len() as u32;
-    let mut title = [0u16; 258];
+    let mut title = [0u16; 1025];
     // SAFETY: Borrowed handles stay owned through the request. Windows writes
     // only to these local buffers. Recheck ownership after COM can pump messages.
     unsafe {
@@ -232,46 +228,126 @@ fn inspect(
     }
 }
 
-fn confirm(window: &Window) -> Option<bool> {
-    let message = HSTRING::from(format!(
-        "Ask this administrator window to close?\n\nWindow: {}\nProgram: {}\nProcess ID: {}\n\nThe app may ask you to save your work.",
-        window.title, window.image, window.target.pid
-    ));
-    // SAFETY: Fixed dialog title and buttons. The bounded window strings
-    // remain live until the user dismisses the modal dialog. Cancel is default.
-    match unsafe {
-        MessageBoxW(
-            None,
-            &message,
-            w!("Glass — Confirm window close"),
-            MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND,
-        )
-    } {
-        IDOK => Some(true),
-        IDCANCEL => Some(false),
-        _ => None,
+// Registration and dispatch are only valid from an actual signed MSIX under
+// the protected WindowsApps directory. Never accept a caller-supplied path.
+fn installed_directory() -> Option<PathBuf> {
+    let image = env::current_exe().ok()?;
+    let dir = image.parent()?;
+    let full = dir.file_name()?.to_str()?;
+    if !full.starts_with(concat!(
+        "Glass.Desktop_",
+        env!("CARGO_PKG_VERSION"),
+        ".0_x64__"
+    )) || image.file_name()? != "glass-close.exe"
+    {
+        return None;
     }
+    let name = HSTRING::from(full);
+    let mut origin = PackageOrigin::default();
+    let mut path = [0u16; 512];
+    let mut len = path.len() as u32;
+    // SAFETY: Query the current user's registered package. Copy the system
+    // folder path before freeing the allocation from the shell.
+    unsafe {
+        let raw = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DONT_VERIFY, None).ok()?;
+        let root = raw.to_string();
+        CoTaskMemFree(Some(raw.0.cast()));
+        if dir.parent()? != PathBuf::from(root.ok()?).join("WindowsApps")
+            || GetPackagePathByFullName(&name, &mut len, Some(PWSTR(path.as_mut_ptr()))).is_err()
+            || GetStagedPackageOrigin(&name, &mut origin).is_err()
+        {
+            return None;
+        }
+    }
+    let registered = String::from_utf16(path.get(..len.checked_sub(1)? as usize)?).ok()?;
+    if dir != Path::new(&registered)
+        || ![
+            PackageOrigin_Store,
+            PackageOrigin_LineOfBusiness,
+            PackageOrigin_DeveloperSigned,
+        ]
+        .contains(&origin)
+        || [dir, &image, &dir.join("glass.exe")]
+            .into_iter()
+            .any(|part| {
+                use std::os::windows::fs::MetadataExt;
+                part.symlink_metadata()
+                    .map_or(true, |m| m.file_attributes() & 0x400 != 0)
+            })
+    {
+        return None;
+    }
+    Some(dir.to_path_buf())
+}
+
+fn same_package(ui: HANDLE, dir: &Path) -> Option<()> {
+    let mut name = [0u16; 256];
+    let mut len = name.len() as u32;
+    // SAFETY: Pinned UI process and a writable counted UTF-16 buffer.
+    unsafe { GetPackageFullName(ui, &mut len, Some(PWSTR(name.as_mut_ptr()))) }
+        .ok()
+        .ok()?;
+    let actual = String::from_utf16(name.get(..len.checked_sub(1)? as usize)?).ok()?;
+    (actual == dir.file_name()?.to_str()?).then_some(())
+}
+
+fn serve(dir: &Path, login: &Login) -> Option<u8> {
+    let name = protocol::pipe_name()?;
+    let mode = PIPE_READMODE_MESSAGE | PIPE_NOWAIT;
+    let mut pid = 0;
+    // SAFETY: Never expose this token to a pipe server. Anonymous SQOS is set
+    // before opening the endpoint. Verify the exact server process before I/O.
+    let (mut pipe, peer) = unsafe {
+        let raw = CreateFileW(
+            &name,
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_MODE(0),
+            None,
+            OPEN_EXISTING,
+            SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+            None,
+        )
+        .ok()?;
+        let pipe = File::from_raw_handle(raw.0);
+        GetNamedPipeServerProcessId(raw, &mut pid).ok()?;
+        let peer = protocol::peer(pid, &dir.join("glass.exe"), false)?;
+        same_package(*peer, dir)?;
+        SetNamedPipeHandleState(raw, Some(&mode), None, None).ok()?;
+        (pipe, peer)
+    };
+    let end = Instant::now() + Duration::from_millis(u64::from(protocol::LIFETIME_MS));
+    let Request(target, gesture) =
+        Request::try_from(protocol::receive::<32>(&mut pipe, end)?).ok()?;
+    let live = || {
+        protocol::fresh(gesture)
+            // SAFETY: The signed sibling's handle remains pinned for the transaction.
+            && unsafe { WaitForSingleObject(*peer, 0) } == WAIT_TIMEOUT
+    };
+    let status = if live() {
+        close(target, login, live).unwrap_or(STALE)
+    } else {
+        STALE
+    };
+    pipe.write_all(&[status]).ok()?;
+    Some(status)
 }
 
 fn request(
     target: Target,
     mut read: impl FnMut() -> Option<Window>,
-    ask: impl FnOnce(&Window) -> Option<bool>,
+    live: impl FnOnce() -> bool,
     post: impl FnOnce() -> bool,
 ) -> u8 {
     let Some(before) = read().filter(|w| w.target == target) else {
         return STALE;
     };
-    match ask(&before) {
-        None => FAILED,
-        Some(false) => CANCELLED,
-        Some(true) if read().as_ref() != Some(&before) => STALE,
-        Some(true) if post() => QUEUED,
-        Some(true) => FAILED,
+    if read().as_ref() != Some(&before) || !live() {
+        return STALE;
     }
+    if post() { QUEUED } else { FAILED }
 }
 
-fn close(target: Target, login: &Login) -> Option<u8> {
+fn close(target: Target, login: &Login, live: impl FnOnce() -> bool) -> Option<u8> {
     let hwnd = HWND(target.handle as *mut _);
     // SAFETY: Open query/synchronisation handles only. Keep them and the
     // current apartment's desktop manager alive until the single post returns.
@@ -301,26 +377,33 @@ fn close(target: Target, login: &Login) -> Option<u8> {
         Some(request(
             target,
             || inspect(hwnd, *process, *thread, login, &desktop),
-            confirm,
+            live,
             || PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok(),
         ))
     }
 }
 
+fn dispatch() -> Option<u8> {
+    // SAFETY: Current process pseudo-handle is borrowed only.
+    let login = elevated_login(unsafe { GetCurrentProcess() })?;
+    let dir = installed_directory()?;
+    let args: Vec<_> = env::args_os().skip(1).take(3).collect();
+    match args.as_slice() {
+        [] => serve(&dir, &login),
+        [action, sid] if action == "--enable" || action == "--disable" => {
+            registration::configure(action == "--enable", sid.to_str()?).then_some(QUEUED)
+        }
+        _ => None,
+    }
+}
+
 fn main() -> ExitCode {
-    let Some(target) = parse(&env::args_os().skip(1).collect::<Vec<_>>()) else {
-        return ExitCode::FAILURE;
-    };
-    // SAFETY: The current process pseudo-handle is borrowed. Balance a successful
-    // STA initialisation on this same thread after the manager has been released.
+    // SAFETY: Balance the successful STA initialization after all interfaces drop.
     unsafe {
-        let Some(login) = elevated_login(GetCurrentProcess()) else {
-            return ExitCode::FAILURE;
-        };
         if CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_err() {
             return ExitCode::FAILURE;
         }
-        let code = close(target, &login).unwrap_or(STALE);
+        let code = dispatch().unwrap_or(FAILED);
         CoUninitialize();
         ExitCode::from(code)
     }
@@ -346,25 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn arguments_are_exact_and_dialog_text_cannot_inject_lines() {
-        let valid = ["432", "4294967294", "915", "6474"].map(Into::into);
-        assert!(parse(&valid).is_some());
-        assert!(parse(&valid[1..]).is_none());
-        for invalid in [
-            "0",
-            "1",
-            "65535",
-            "-1",
-            "+34",
-            "3;4",
-            "0x20",
-            "12 ",
-            "18446744073709551616",
-        ] {
-            let mut args = valid.clone();
-            args[0] = invalid.into();
-            assert!(parse(&args).is_none());
-        }
+    fn unsafe_window_metadata_cannot_qualify() {
         for unsafe_name in [" ", "title\nOK", "x\u{202e}txt.exe", "truncated\0"] {
             assert!(display_text(&unsafe_name.encode_utf16().collect::<Vec<_>>()).is_none());
         }
@@ -384,7 +449,7 @@ mod tests {
             }
             let mut reads = [window(), next].into_iter();
             assert_eq!(
-                request(TARGET, || reads.next(), |_| Some(true), || panic!()),
+                request(TARGET, || reads.next(), || true, || panic!()),
                 STALE
             );
         }
@@ -392,7 +457,7 @@ mod tests {
             request(
                 Target { pid: 1, ..TARGET },
                 || Some(window()),
-                |_| panic!(),
+                || panic!(),
                 || panic!()
             ),
             STALE
@@ -400,16 +465,14 @@ mod tests {
     }
 
     #[test]
-    fn cancel_and_failures_never_fall_through_to_a_second_post() {
-        for (answer, expected) in [(Some(false), CANCELLED), (None, FAILED)] {
-            assert_eq!(
-                request(TARGET, || Some(window()), |_| answer, || panic!()),
-                expected
-            );
-        }
-        for (sent, expected) in [(true, QUEUED), (false, FAILED)] {
-            let mut reads = 0;
+    fn expired_or_disconnected_request_cannot_trigger_a_post() {
+        assert_eq!(
+            request(TARGET, || Some(window()), || false, || panic!()),
+            STALE
+        );
+        for (sent, result) in [(true, QUEUED), (false, FAILED)] {
             let mut posts = 0;
+            let mut reads = 0;
             assert_eq!(
                 request(
                     TARGET,
@@ -417,13 +480,13 @@ mod tests {
                         reads += 1;
                         Some(window())
                     },
-                    |_| Some(true),
+                    || true,
                     || {
                         posts += 1;
                         sent
                     }
                 ),
-                expected
+                result
             );
             assert_eq!((reads, posts), (2, 1));
         }

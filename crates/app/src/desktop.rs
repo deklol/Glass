@@ -342,6 +342,7 @@ pub struct Desktop {
     pub(crate) settings_search: crate::panels::preferences::Search,
     pub(crate) sign_in: glass_platform::startup::Startup,
     pub(crate) review_removal: bool,
+    pub(crate) remove_via_setup: bool,
     pub(crate) mixer_close: Option<panels::mixer::ClosePrompt>,
     pub home: Home,
     pub(crate) clip_history: Option<Box<panels::history::History>>,
@@ -492,6 +493,7 @@ impl Desktop {
             settings_search: Default::default(),
             sign_in: Default::default(),
             review_removal: false,
+            remove_via_setup: false,
             mixer_close: None,
             player: Player::restore(cfg.extra("player")),
             monitor: Monitor::default(),
@@ -771,7 +773,9 @@ impl Desktop {
             redraw = true;
         }
         if let Some(result) = self.close_requests.poll() {
-            self.banner(result);
+            if !result.is_empty() {
+                self.banner(result);
+            }
             self.refresh_switcher();
             redraw = true;
         }

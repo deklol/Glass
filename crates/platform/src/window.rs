@@ -27,6 +27,7 @@ use windows::{
         },
         System::{
             LibraryLoader::GetModuleHandleW,
+            SystemInformation::GetTickCount,
             Threading::{
                 CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
                 TIMER_ALL_ACCESS,
@@ -37,7 +38,8 @@ use windows::{
             Controls::{MARGINS, WM_MOUSELEAVE},
             HiDpi::*,
             Input::{
-                GetCurrentInputMessageSource, IMDT_TOUCH, INPUT_MESSAGE_SOURCE, KeyboardAndMouse::*,
+                GetCurrentInputMessageSource, IMDT_KEYBOARD, IMDT_MOUSE, IMDT_TOUCH, IMDT_TOUCHPAD,
+                IMO_HARDWARE, INPUT_MESSAGE_DEVICE_TYPE, INPUT_MESSAGE_SOURCE, KeyboardAndMouse::*,
             },
             WindowsAndMessaging::*,
         },
@@ -51,6 +53,115 @@ thread_local! { static PENDING: Cell<u8> = const { Cell::new(0) }; }
 thread_local! { static PRIOR_WINDOW: Cell<Option<isize>> = const { Cell::new(None) }; }
 thread_local! { static INPUT_OWNER: Cell<Option<HWND>> = const { Cell::new(None) }; }
 thread_local! { static EXIT_REQUESTED: Cell<bool> = const { Cell::new(false) }; }
+thread_local! { static CLOSE_GESTURE: Cell<Option<u32>> = const { Cell::new(None) }; }
+
+/// One use, on the input thread and only while processing the triggering event.
+pub(crate) fn take_close_gesture() -> Option<u32> {
+    let time = CLOSE_GESTURE.take()?;
+    // SAFETY: MSG.time and GetTickCount share the wrapping millisecond clock.
+    fresh(time, unsafe { GetTickCount() }).then_some(time)
+}
+
+fn fresh(time: u32, now: u32) -> bool {
+    now.wrapping_sub(time) <= 250
+}
+
+fn with_close_gesture<T>(time: Option<u32>, dispatch: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            CLOSE_GESTURE.set(None);
+        }
+    }
+    let _clear = Clear;
+    CLOSE_GESTURE.set(time);
+    dispatch()
+}
+
+#[derive(Default)]
+struct CloseInput {
+    press: Option<(HWND, u32, isize, u32, INPUT_MESSAGE_DEVICE_TYPE)>,
+}
+
+impl CloseInput {
+    // Bit 29 distinguishes Alt from system keys sent without keyboard focus.
+    fn alt_delete(msg: &MSG) -> bool {
+        msg.message == WM_SYSKEYDOWN
+            && msg.wParam.0 == usize::from(VK_DELETE.0)
+            && msg.lParam.0 & (1 << 29) != 0
+    }
+
+    // Capture immediately after GetMessageW, before invoking user32 functions
+    // which may dispatch nested messages and change the current source.
+    fn source(msg: &MSG) -> Option<INPUT_MESSAGE_SOURCE> {
+        if !matches!(
+            msg.message,
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_KEYDOWN
+        ) && !Self::alt_delete(msg)
+        {
+            return None;
+        }
+        let mut source = INPUT_MESSAGE_SOURCE::default();
+        // SAFETY: The current thread owns the retrieved message and output.
+        if unsafe { GetCurrentInputMessageSource(&mut source) }.is_err() {
+            source = INPUT_MESSAGE_SOURCE::default();
+        }
+        Some(source)
+    }
+
+    // Windows also classifies privileged UIAccess input as IMO_HARDWARE.
+    // This filters input provenance, it does not authenticate the target.
+    fn observe(
+        &mut self,
+        msg: &MSG,
+        source: INPUT_MESSAGE_SOURCE,
+        active: bool,
+        now: u32,
+        action: impl FnOnce() -> Option<isize>,
+    ) -> Option<u32> {
+        let press = self.press.take();
+        if !active || source.originId != IMO_HARDWARE || !fresh(msg.time, now) {
+            return None;
+        }
+        if msg.message == WM_KEYDOWN || Self::alt_delete(msg) {
+            // Exactly one press, previous state and transition bits both clear.
+            return (source.deviceType == IMDT_KEYBOARD
+                && msg.lParam.0 & 0xc000_ffff == 1
+                && matches!(
+                    VIRTUAL_KEY(u16::try_from(msg.wParam.0).ok()?),
+                    VK_DELETE | VK_RETURN | VK_SPACE
+                ))
+            .then_some(msg.time);
+        }
+        match source.deviceType {
+            IMDT_MOUSE | IMDT_TOUCHPAD => {}
+            IMDT_TOUCH if matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONUP) => {}
+            _ => return None,
+        }
+        let id = action()?;
+        match msg.message {
+            WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
+                let up = if msg.message == WM_LBUTTONDOWN {
+                    WM_LBUTTONUP
+                } else {
+                    WM_MBUTTONUP
+                };
+                self.press = Some((msg.hwnd, up, id, msg.time, source.deviceType));
+                None
+            }
+            WM_LBUTTONUP | WM_MBUTTONUP => {
+                let (owner, up, expected, down, device) = press?;
+                (msg.hwnd == owner
+                    && msg.message == up
+                    && source.deviceType == device
+                    && id == expected
+                    && msg.time.wrapping_sub(down) <= 1000)
+                    .then_some(msg.time)
+            }
+            _ => None,
+        }
+    }
+}
 
 pub(crate) fn requested_exit() -> bool {
     EXIT_REQUESTED.get()
@@ -442,6 +553,20 @@ fn key(code: u16) -> Key {
     }
 }
 
+fn switcher_system_key(k: Key, gesture: Option<u32>) -> bool {
+    match k {
+        Key::Delete => gesture.is_some(),
+        Key::Left
+        | Key::Right
+        | Key::Up
+        | Key::Down
+        | Key::Enter
+        | Key::Escape
+        | Key::Other(49..=57) => true,
+        _ => false,
+    }
+}
+
 fn refresh_period() -> Duration {
     let mut timing = DWM_TIMING_INFO {
         cbSize: size_of::<DWM_TIMING_INFO>() as u32,
@@ -570,6 +695,7 @@ fn pump(
     let mut tracking_leave = None;
     let mut touch: Option<(f32, f32)> = None;
     let mut panning = false;
+    let mut close_input = CloseInput::default();
     let mut selecting = false;
     let mut place_caret = None;
     let mut dirty = true;
@@ -657,6 +783,7 @@ fn pump(
                     }
                 }
                 if pending & (CANCEL | CAPTURE_LOST) != 0 {
+                    close_input.press = None;
                     if GetCapture() == hwnd {
                         ReleaseCapture()?
                     }
@@ -970,6 +1097,7 @@ fn pump(
                 0 => return Err(E_FAIL.into()),
                 _ => {}
             }
+            let input_source = CloseInput::source(&msg);
             if msg.message == VOICE_CHANGE && msg.hwnd.is_invalid() {
                 if !hidden && app.voice_changed() {
                     dirty = true;
@@ -1086,6 +1214,9 @@ fn pump(
             }
             let hwnd = active.hwnd();
             let (width, height, scale) = active.dimensions;
+            if input_source.is_some() && (hidden || msg.hwnd != hwnd) {
+                close_input.press = None;
+            }
             if active.owns(msg.hwnd) && !hidden {
                 if msg.hwnd != hwnd && matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
                     PRIOR_WINDOW.set(Some(GetForegroundWindow().0 as isize));
@@ -1099,6 +1230,33 @@ fn pump(
                 let x = msg.lParam.0 as i16 as f32 / scale;
                 let y = (msg.lParam.0 >> 16) as i16 as f32 / scale;
                 let hit = || target(app.hits(), x, y).cloned();
+                let gesture = input_source.and_then(|source| {
+                    let focused = msg.hwnd == hwnd
+                        && GetForegroundWindow() == hwnd
+                        && (!matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+                            || GetFocus() == hwnd)
+                        && (msg.message != WM_SYSKEYDOWN
+                            || (held.is_some()
+                                && app.switch_target().is_some()
+                                && [VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN]
+                                    .into_iter()
+                                    .all(|key| GetKeyState(i32::from(key.0)) >= 0)))
+                        && (msg.message != WM_LBUTTONUP || GetCapture() == hwnd)
+                        && !panning
+                        && PENDING.get() & (CANCEL | CAPTURE_LOST | BLUR) == 0;
+                    close_input.observe(&msg, source, focused, GetTickCount(), || {
+                        let prefix = if matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONUP) {
+                            "closeApp:"
+                        } else {
+                            "activate:"
+                        };
+                        target(app.hits(), x, y)?
+                            .action
+                            .strip_prefix(prefix)?
+                            .parse()
+                            .ok()
+                    })
+                });
                 let event = match msg.message {
                     WM_MOUSEMOVE => {
                         if tracking_leave != Some(msg.hwnd)
@@ -1158,9 +1316,8 @@ fn pump(
                     }
                     WM_LBUTTONDOWN => {
                         let _ = SetCapture(hwnd);
-                        let mut source = INPUT_MESSAGE_SOURCE::default();
-                        touch = (GetCurrentInputMessageSource(&mut source).is_ok()
-                            && source.deviceType == IMDT_TOUCH)
+                        touch = input_source
+                            .is_some_and(|input| input.deviceType == IMDT_TOUCH)
                             .then_some((x, y));
                         cursor = (x, y);
                         selecting = hit().is_some_and(|h| app.cursor(&h.action) == Cursor::Text);
@@ -1197,17 +1354,7 @@ fn pump(
                         ))
                     }
                     WM_SYSKEYDOWN
-                        if held.is_some()
-                            && matches!(
-                                key(param as u16),
-                                Key::Left
-                                    | Key::Right
-                                    | Key::Up
-                                    | Key::Down
-                                    | Key::Enter
-                                    | Key::Escape
-                                    | Key::Other(49..=57)
-                            ) =>
+                        if held.is_some() && switcher_system_key(key(param as u16), gesture) =>
                     {
                         if msg.lParam.0 & (1 << 30) == 0
                             || matches!(
@@ -1215,7 +1362,9 @@ fn pump(
                                 Key::Left | Key::Right | Key::Up | Key::Down
                             )
                         {
-                            app.event(Event::Key(key(param as u16), false, false));
+                            with_close_gesture(gesture, || {
+                                app.event(Event::Key(key(param as u16), false, false))
+                            });
                             if let Some(session) = &mut held {
                                 session.arm(app);
                             }
@@ -1273,7 +1422,7 @@ fn pump(
                         Event::Key(Key::Tab | Key::Up | Key::Down | Key::Left | Key::Right, ..)
                     );
                     let pointer_move = matches!(event, Event::Move(..));
-                    let changed = app.event(event);
+                    let changed = with_close_gesture(gesture, || app.event(event));
                     update_peers |= shared && changed;
                     dirty |= changed;
                     if !dirty && pointer_move {
@@ -1305,4 +1454,146 @@ fn desktop_hover_recovers_after_blur_without_clicks_or_repeated_motion() {
     assert_eq!(hover_update(restored, over), None);
     assert_eq!(hover_update(restored, None), Some(outside));
     assert_eq!(hover_update(outside, None), None);
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+    use windows::Win32::UI::Input::{IMO_INJECTED, IMO_SYSTEM};
+
+    const MOUSE: INPUT_MESSAGE_SOURCE = INPUT_MESSAGE_SOURCE {
+        originId: IMO_HARDWARE,
+        deviceType: IMDT_MOUSE,
+    };
+
+    #[test]
+    fn only_a_matching_press_can_close_once() {
+        let mut input = CloseInput::default();
+        let mut click = |message, time, source, id, hwnd| {
+            let msg = MSG {
+                message,
+                time,
+                hwnd,
+                ..Default::default()
+            };
+            input.observe(&msg, source, true, time, || Some(id))
+        };
+        let owner = HWND(std::ptr::dangling_mut());
+        let touch = INPUT_MESSAGE_SOURCE {
+            deviceType: IMDT_TOUCH,
+            ..MOUSE
+        };
+        assert_eq!(click(WM_LBUTTONDOWN, 100, touch, 2, owner), None);
+        assert_eq!(click(WM_LBUTTONUP, 140, touch, 2, owner), Some(140));
+        assert_eq!(click(WM_LBUTTONDOWN, 100, touch, 2, owner), None);
+        assert_eq!(click(WM_LBUTTONUP, 140, MOUSE, 2, owner), None);
+        assert_eq!(click(WM_MBUTTONDOWN, 100, touch, 2, owner), None);
+        assert_eq!(click(WM_MBUTTONUP, 140, touch, 2, owner), None);
+        for (button, up) in [
+            (WM_LBUTTONDOWN, WM_LBUTTONUP),
+            (WM_MBUTTONDOWN, WM_MBUTTONUP),
+        ] {
+            assert_eq!(click(button, 100, MOUSE, 2, owner), None);
+            assert_eq!(click(up, 140, MOUSE, 2, owner), Some(140));
+            assert_eq!(click(up, 140, MOUSE, 2, owner), None);
+            let other = if up == WM_LBUTTONUP {
+                WM_MBUTTONUP
+            } else {
+                WM_LBUTTONUP
+            };
+            for (release, time, id, window) in [
+                (up, 140, 3, owner),
+                (up, 140, 2, HWND::default()),
+                (other, 140, 2, owner),
+                (up, 1101, 2, owner),
+            ] {
+                assert_eq!(click(button, 100, MOUSE, 2, owner), None);
+                assert_eq!(click(release, time, MOUSE, id, window), None);
+            }
+            for origin in [IMO_INJECTED, IMO_SYSTEM] {
+                let fake = INPUT_MESSAGE_SOURCE {
+                    originId: origin,
+                    ..MOUSE
+                };
+                assert_eq!(click(button, 100, fake, 2, owner), None);
+                assert_eq!(click(up, 140, MOUSE, 2, owner), None);
+                assert_eq!(click(button, 100, MOUSE, 2, owner), None);
+                assert_eq!(click(up, 140, fake, 2, owner), None);
+                assert_eq!(click(up, 140, MOUSE, 2, owner), None);
+            }
+        }
+    }
+
+    #[test]
+    fn only_first_focused_key_press_is_eligible() {
+        let keyboard = INPUT_MESSAGE_SOURCE {
+            deviceType: IMDT_KEYBOARD,
+            ..MOUSE
+        };
+        let keydown = |vk: VIRTUAL_KEY, flags, source, active, now| {
+            let msg = MSG {
+                message: WM_KEYDOWN,
+                time: 100,
+                wParam: WPARAM(usize::from(vk.0)),
+                lParam: LPARAM(flags),
+                ..Default::default()
+            };
+            CloseInput::default().observe(&msg, source, active, now, || None)
+        };
+        for key in [VK_DELETE, VK_RETURN, VK_SPACE] {
+            assert_eq!(keydown(key, 1, keyboard, true, 101), Some(100));
+            for flags in [0, 2, 1 | (1 << 30), 1 | (1 << 31)] {
+                assert_eq!(keydown(key, flags, keyboard, true, 101), None);
+            }
+            assert_eq!(keydown(key, 1, keyboard, false, 101), None);
+            assert_eq!(keydown(key, 1, keyboard, true, 351), None);
+            assert_eq!(keydown(key, 1, MOUSE, true, 101), None);
+            assert_eq!(
+                keydown(key, 1, INPUT_MESSAGE_SOURCE::default(), true, 101),
+                None
+            );
+        }
+        assert_eq!(keydown(VK_ESCAPE, 1, keyboard, true, 101), None);
+        assert!(fresh(u32::MAX - 4, 5));
+        assert!(!fresh(101, 100));
+    }
+
+    #[test]
+    fn switcher_delete_requires_a_focused_first_alt_press() {
+        let alt = 1 | (1 << 29);
+        let route = |vk: VIRTUAL_KEY, flags, origin, focused| {
+            let msg = MSG {
+                message: WM_SYSKEYDOWN,
+                time: 100,
+                wParam: WPARAM(usize::from(vk.0)),
+                lParam: LPARAM(flags),
+                ..Default::default()
+            };
+            let source = INPUT_MESSAGE_SOURCE {
+                deviceType: IMDT_KEYBOARD,
+                originId: origin,
+            };
+            let gesture = CloseInput::default().observe(&msg, source, focused, 101, || None);
+            (switcher_system_key(key(vk.0), gesture), gesture)
+        };
+        assert_eq!(route(VK_DELETE, alt, IMO_HARDWARE, true), (true, Some(100)));
+        for flags in [1, alt | (1 << 30), alt + 1] {
+            assert_eq!(route(VK_DELETE, flags, IMO_HARDWARE, true), (false, None));
+        }
+        assert_eq!(route(VK_DELETE, alt, IMO_HARDWARE, false), (false, None));
+        assert_eq!(route(VK_DELETE, alt, IMO_INJECTED, true), (false, None));
+        assert_eq!(route(VK_SPACE, alt, IMO_HARDWARE, true), (false, None));
+        assert_eq!(route(VK_RETURN, alt, IMO_HARDWARE, true), (true, None));
+    }
+
+    #[test]
+    fn permission_is_consumed_once_and_cleared_after_dispatch() {
+        with_close_gesture(Some(7), || {
+            assert_eq!(CLOSE_GESTURE.take(), Some(7));
+            assert_eq!(take_close_gesture(), None);
+        });
+        with_close_gesture(Some(10), || assert_eq!(CLOSE_GESTURE.get(), Some(10)));
+        assert_eq!(CLOSE_GESTURE.get(), None);
+        with_close_gesture(None, || assert_eq!(take_close_gesture(), None));
+    }
 }

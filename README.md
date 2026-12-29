@@ -2,14 +2,15 @@
 
 A Windows 11 desktop companion built with Rust and native Windows graphics. Glass puts a customisable taskbar on each selected display, keeps desktop widgets behind your apps and uses live Windows thumbnails for switching between windows on the current desktop.
 
-**Private test release · 0.1.26 · Windows 11 x64**
+**Private test build · 0.1.27 · Windows 11 x64**
 
 ## Getting started
 
 1. Obtain the complete signed kit and its independently supplied SHA-256 checksums. Extract the archive to a local folder and keep it for updates or recovery.
 2. Check the publisher and checksum of **GlassSetup.exe**, then open it as your normal Windows user. Review the proposed action before confirming. A first installation requires a verified restore point. Sign-in launch is optional.
-3. Launch **Glass** from Start. Right-click the bar to open Settings. Search for a setting or choose which displays show each pill. Select **None** to hide a pill everywhere.
-4. Open **Settings → Weather and accounts** for optional integrations. The [illustrated guide](docs/accounts.html) is also available offline inside the kit. On GitHub, download the HTML file and open it locally.
+3. **Close administrator windows from thumbnails** is selected by default during installation and updates. Clear it to skip the optional permission. Approving it lets a signed helper run on demand for your Windows account. You can change this later in [Glass Setup → Manage permission](packaging/README.md#closing-administrator-windows).
+4. Launch **Glass** from Start. Right-click the bar to open Settings. Search for a setting or choose which displays show each pill. Select **None** to hide a pill everywhere.
+5. Open **Settings → Weather and accounts** for optional integrations. The [illustrated guide](docs/accounts.html) is also available offline inside the kit. On GitHub, download the HTML file and open it locally.
 
 The private kit uses a test certificate. Setup stops if Windows does not trust the publisher. Setup never imports certificates or relaxes Windows security settings. A public release needs trusted signing and a clean-machine deployment rehearsal. See [installation, updates and recovery](packaging/README.md).
 
@@ -20,11 +21,12 @@ The private kit uses a test certificate. Setup stops if Windows does not trust t
 | Open apps and files | Select Start. Search your installed apps or continue to Windows file search. Select your account name to open Windows account settings. |
 | Lock or power down | Open **Start → Power**. Choose Lock, Sleep, Sign out, Restart or Shut down. Save your work before confirming. Windows policy and hardware determine which requests can succeed. |
 | Switch windows | Hold **Alt+Tab** and release Alt on the window you want. **Shift** reverses direction. **Esc** cancels. Disable the shortcut in Settings to keep Windows switching. |
+| Close a window | Hover over a running app and select **×** on its thumbnail. With the optional permission, eligible administrator windows close without another Glass or Windows approval. The app can still ask you to save or refuse to close. |
 | Control playback | Use Now Playing for Windows media controls. Use Quick Settings for the per-app volume mixer. The optional Spotify connection adds playlists. |
 | Manage widgets | Hold a widget to reposition or resize it. Add local apps to the dock, customise the clock and calendar, or select public news feeds. |
 | Copy a capture | Right-click the bar and choose **Clipboard history → ShareX → Copy file**. Hiding a capture leaves the original file intact. |
 | Restore the Windows taskbar | Choose **Exit Glass** or press **Ctrl+Alt+Shift+G**. The independent supervisor handles **Ctrl+Alt+Shift+R** for emergency recovery. |
-| Remove Glass | Turn off startup, exit Glass and confirm the Windows taskbar has returned. Open the matching kit and select **Review removal**. Keep the recovery receipt private. |
+| Remove Glass | Turn off startup, exit Glass and confirm the Windows taskbar has returned. Open the matching kit and select **Review removal**. Approve removal of the close task if prompted. Keep the recovery receipt private. |
 
 Explorer continues running. The packaged supervisor checks taskbar coverage before hiding Explorer’s bars. It attempts restoration on exit or failure. The application runs with normal user permissions. The power menu temporarily requests the existing Windows shutdown privilege only for actions that require it.
 

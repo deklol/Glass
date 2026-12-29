@@ -11,6 +11,7 @@ $required = @('Get-GlassManualIdentity','Assert-GlassStartup','Assert-GlassPath'
     'Get-GlassHookText','Assert-GlassHook','Get-GlassCodex','Remove-GlassCodex','Assert-GlassPair','Assert-GlassReboot',
     'Read-GlassTrial','Get-GlassSettings','Assert-GlassPhotos','Copy-GlassVerified',
     'Assert-GlassHelper','Assert-GlassUpgrade','Test-GlassCheckpointRequired','Restore-GlassUpdate','Initialize-GlassDesktop',
+    'Test-GlassCloseSupport','Assert-GlassCloseTask','Set-GlassClosePermission','Enable-GlassCloseAfterInstall','Invoke-GlassClosePlan',
     'Restore-GlassSettings','Restore-GlassPhotos','New-GlassLogo','Save-GlassSnapshot','Read-GlassSnapshot')
 foreach ($scriptName in 'Manage-Glass.ps1','Build-Glass.ps1','New-GlassRestorePoint.ps1','Test-GlassDeployment.ps1') {
     $errors = $null
@@ -48,6 +49,114 @@ Assert-Refused { Assert-GlassStartup ([xml]$manifest) $legacy }
 Assert-GlassStartup ([xml]($manifest -replace '(?s)<Extensions>.*?</Extensions>', '')) $legacy
 
 Initialize-GlassDesktop
+# Only synthetic objects reach these checks. Never load Task Scheduler or run a helper.
+& {
+    $kit = [pscustomobject]@{Data=[pscustomobject]@{Version='0.1.27.0'; CloseHelper='A'*64; Signer='B'*40}}
+    $sid = 'S-1-5-21-111-222-333-1001'
+    $user = [pscustomobject]@{User=[pscustomobject]@{Value=$sid}}
+    $install = 'C:\Fixture\Glass'
+    $exe = Join-Path $install 'glass-close.exe'
+    $exec = [pscustomobject]@{ Type=0; Path=$exe; Arguments=''; WorkingDirectory='' }
+    $actions = [pscustomobject]@{ Count=1; Exec=$exec }
+    $actions | Add-Member ScriptMethod Item { param($index) if ($index -ne 1) { throw 'Bad index.' }; $this.Exec }
+    $task = [pscustomobject]@{
+        Path="\Glass.Close.$sid"; Owner='O:BA'; Enabled=$true
+        Definition=[pscustomobject]@{
+            RegistrationInfo=[pscustomobject]@{Source='Glass.Desktop.Close.v1'}
+            Principal=[pscustomobject]@{UserId=$sid; LogonType=3; RunLevel=1}
+            Triggers=[pscustomobject]@{Count=0}; Actions=$actions
+        }
+    }
+    $task | Add-Member ScriptMethod GetSecurityDescriptor { param($flags) if ($flags -ne 1) { throw 'Only read owner.' }; $this.Owner }
+    Assert-GlassCloseTask $task $sid $exe
+    foreach ($change in @(
+        @{ Object=$task; Key='Owner'; Value="O:$sid" }
+        @{ Object=$task; Key='Path'; Value='\Other' }
+        @{ Object=$task.Definition.Principal; Key='UserId'; Value='S-1-5-18' }
+        @{ Object=$task.Definition.RegistrationInfo; Key='Source'; Value='Other' }
+        @{ Object=$task.Definition.Triggers; Key='Count'; Value=1 }
+        @{ Object=$actions; Key='Count'; Value=2 }
+        @{ Object=$exec; Key='Path'; Value='C:\Other.exe' }
+        @{ Object=$exec; Key='Arguments'; Value='extra' }
+    )) {
+        $prop = $change.Object.PSObject.Properties[$change.Key]
+        $before = $prop.Value
+        $prop.Value = $change.Value
+        Assert-Refused { Assert-GlassCloseTask $task $sid $exe }
+        $prop.Value = $before
+    }
+    $mock = @{ Present=$false; Calls=0; Cancel=$false; Verified=$false; Pin=$false }
+    function Get-GlassRegistration { [pscustomobject]@{InstallLocation=$install} }
+    function Assert-GlassRegistration($Package,$Release) { $mock.Verified = $true }
+    function Open-GlassInput($Path,$Hash,$Limit,$Signer) {
+        if (!$mock.Verified -or $Path -ne $exe -or $Hash -ne ('A'*64) -or $Signer -ne ('B'*40) -or $Limit -ne 16MB) {
+            throw 'Wrong helper verification.'
+        }
+        $mock.Pin = $true
+    }
+    function Get-GlassCloseTask($Sid,$Executable) { if ($mock.Present) { $task } }
+    function Start-Process($FilePath,$Verb,$WindowStyle,[switch]$Wait,[switch]$PassThru,$ArgumentList) {
+        if (!$mock.Pin -or $FilePath -ne $exe -or $Verb -ne 'RunAs' -or $WindowStyle -ne 'Hidden' -or !$Wait -or !$PassThru -or
+            $ArgumentList.Count -ne 2 -or $ArgumentList[1] -ne $sid -or $ArgumentList[0] -notin '--enable','--disable') {
+            throw 'Unexpected helper request.'
+        }
+        $mock.Calls++
+        if ($mock.Cancel) { throw 'Cancelled fixture.' }
+        $mock.Present = $ArgumentList[0] -eq '--enable'
+        $result = [pscustomobject]@{ExitCode=0}
+        $result | Add-Member ScriptMethod Dispose {}
+        $result
+    }
+    foreach ($legacyVersion in '0.1.25.0','0.1.26.0') {
+        $kit.Data.Version = $legacyVersion
+        Assert-Refused { Set-GlassClosePermission $kit $true }
+        Assert-Refused { Set-GlassClosePermission $kit $false }
+    }
+    $kit.Data.Version = '0.1.27.0'
+    Set-GlassClosePermission $kit $false
+    if ($mock.Calls) { throw 'Unexpected elevation for missing or legacy permission.' }
+    Set-GlassClosePermission $kit $true
+    if (!$mock.Present) { throw 'Enable missed.' }
+    $mock.Cancel = $true
+    Assert-Refused { Set-GlassClosePermission $kit $false }
+    if (!$mock.Present) { throw 'Failed disable must block removal.' }
+    $mock.Cancel = $false
+    Set-GlassClosePermission $kit $false
+    $mock.Cancel = $true
+    $result = Enable-GlassCloseAfterInstall $kit 6>&1
+    if ($mock.Present -or $mock.Calls -ne 4 -or "$result" -notlike 'Administrator close was declined*') {
+        throw 'Failed optional enable was misreported.'
+    }
+    function Lock-GlassDeployment { $mock.Locked = $true }
+    $control = [pscustomobject]@{Commit=$false}
+    $control | Add-Member ScriptMethod ShouldProcess { param($name,$description) $this.Commit }
+    $package = [pscustomobject]@{PackageFullName='Glass.Desktop_Test'}
+    $options = @{Action='EnableClose'; ReleaseHash='A'*64; WhatIf=$true}
+    Assert-Refused { Invoke-GlassClosePlan $null $kit $options $control }
+    Assert-Refused { Invoke-GlassClosePlan $package $kit @{Action='Remove'} $control }
+    foreach ($key in 'EnableAdminClose','Restart','RemoveCodex','PreviousRelease','TrialSettings','Snapshot') {
+        $mixed = $options.Clone()
+        $mixed[$key] = $true
+        Assert-Refused { Invoke-GlassClosePlan $package $kit $mixed $control }
+    }
+    Invoke-GlassClosePlan $package $kit $options $control
+    if ($mock.Calls -ne 4 -or $mock.ContainsKey('Locked')) { throw 'Dry run changed permission.' }
+    $control.Commit = $true
+    $options.Remove('WhatIf')
+    Assert-Refused { Invoke-GlassClosePlan $package $kit $options $control }
+    $mock.Cancel = $false
+    $result = Invoke-GlassClosePlan $package $kit $options $control 6>&1
+    if (!$mock.Locked -or !$mock.Present -or "$result" -notlike 'Administrator close enabled*') { throw 'Retry failed.' }
+    $options.Action = 'DisableClose'
+    $result = Invoke-GlassClosePlan $package $kit $options $control 6>&1
+    if ($mock.Present -or "$result" -notlike 'Administrator close disabled*') { throw 'Revoke failed.' }
+    # A present but disabled task must fail enable verification and still be retired.
+    $task.Enabled = $false
+    Assert-Refused { Set-GlassClosePermission $kit $true }
+    if (!$mock.Present) { throw 'Disabled registration fixture was not created.' }
+    Set-GlassClosePermission $kit $false
+    if ($mock.Present) { throw 'Disabled registration survived removal.' }
+}
 $oldKit = [pscustomobject]@{Data=[pscustomobject]@{Version='0.1.1.0'; Publisher='CN=Test'; Signer='A'*40}; Path='fixture.msix'}
 $newKit = [pscustomobject]@{Data=[pscustomobject]@{Version='0.1.3.0'; Publisher='CN=Test'; Signer='A'*40}}
 Assert-GlassUpgrade $oldKit $newKit

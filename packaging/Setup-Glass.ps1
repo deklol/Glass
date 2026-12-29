@@ -107,7 +107,8 @@ function Get-SetupMode($Release, $Installed) {
     'Update'
 }
 
-function Get-SetupArguments([string]$Mode, [string]$Hash, $Old, [bool]$Running, [long]$Manual) {
+function Get-SetupArguments([string]$Mode, [string]$Hash, $Old, [bool]$Running, [long]$Manual, [bool]$AdminClose = $false) {
+    if ($Mode -in 'EnableClose','DisableClose') { return @{ ReleaseHash=$Hash; Action=$Mode } }
     $options = @{ ReleaseHash = $Hash; Action = 'Install' }
     switch ($Mode) {
         'Install' {
@@ -127,7 +128,17 @@ function Get-SetupArguments([string]$Mode, [string]$Hash, $Old, [bool]$Running, 
         }
         default { throw 'Unknown setup action.' }
     }
+    if ($AdminClose -and $Mode -ne 'Remove') { $options.EnableAdminClose = $true }
     $options
+}
+
+function Get-SetupSelection([string]$Page, $Controls) {
+    if ($Page -ne 'Permission') { return $Page }
+    if ($Controls.EnableClose.IsChecked -eq $Controls.DisableClose.IsChecked) {
+        throw 'Select Enable or Disable first.'
+    }
+    if ($Controls.EnableClose.IsChecked) { return 'EnableClose' }
+    'DisableClose'
 }
 
 function Get-ManualCheckpoint {
@@ -202,6 +213,17 @@ function New-SetupWindow {
                        MaxLength="64" Padding="6" FontFamily="Consolas" FontSize="13"/>
             </StackPanel>
           </StackPanel>
+          <StackPanel Name="CloseOption" Visibility="Collapsed">
+            <CheckBox Name="AdminClose" Margin="0,15,0,0" Foreground="White" FontWeight="SemiBold"
+                      Content="Close administrator windows from thumbnails"/>
+            <TextBlock Margin="20,5,0,0" Foreground="#D5D7DE" FontSize="13" LineHeight="18"
+                       Text="Windows asks for approval during setup. A task for your account runs the signed Glass helper only when needed. Each X asks that window to close without extra approval. Apps can still ask you to save."/>
+          </StackPanel>
+          <StackPanel Name="Permission" Visibility="Collapsed" Orientation="Horizontal" Margin="0,14,0,0">
+            <RadioButton Name="EnableClose" GroupName="Permission" Foreground="White" Content="Enable" Margin="0,0,25,0"/>
+            <RadioButton Name="DisableClose" GroupName="Permission" Foreground="White" Content="Disable"/>
+          </StackPanel>
+          <Button Name="Manage" HorizontalAlignment="Left" Margin="0,14,0,0" Visibility="Collapsed" Content="Manage permission"/>
         </StackPanel>
       </Border>
       <ProgressBar Name="Progress" Height="3" Foreground="#F4B489" Background="#373942" Visibility="Collapsed" Margin="0,16,0,0"/>
@@ -223,6 +245,12 @@ function Show-SetupPlan($Ui, [string]$Mode, [string]$Version, [string]$Previous)
     $Ui.Version.Text = "Version $Version   /   Windows 11 x64"
     $Ui.Review.Content = "Review $($Mode.ToLowerInvariant())"
     $Ui.Status.Text = 'Review checks your PC first. You can cancel before anything changes.'
+    $supported = [version]$Version -ge [version]'0.1.27.0'
+    $offerClose = $Mode -in 'Install','Update' -and $supported
+    $Ui.AdminClose.IsChecked = $offerClose
+    $Ui.CloseOption.Visibility = if ($offerClose) { 'Visible' } else { 'Collapsed' }
+    $Ui.Manage.Visibility = if ($Mode -in 'Remove','Permission' -and $supported) { 'Visible' } else { 'Collapsed' }
+    $Ui.Permission.Visibility = if ($Mode -eq 'Permission') { 'Visible' } else { 'Collapsed' }
     switch ($Mode) {
         'Install' {
             $Ui.TitleText.Text = 'Install Glass for this account'
@@ -236,14 +264,29 @@ function Show-SetupPlan($Ui, [string]$Mode, [string]$Version, [string]$Previous)
             $Ui.Intro.Text = 'Keep your preferences and update this account. If Glass is open, it will close and restart. Unsaved timers reset. Other applications stay open.'
             $Ui.Caption.Text = 'Keep a way back'
             $Ui.Details.Text = "Choose Release.json from your extracted $Previous kit so setup can back up the current package before updating."
+            if ([version]$Previous -ge [version]'0.1.27.0') {
+                $Ui.Details.Text += ' If enabled, Windows asks to remove the previous close permission before updating.'
+            }
             $Ui.OldKit.Visibility = 'Visible'
         }
         'Remove' {
-            $Ui.TitleText.Text = 'Uninstall Glass'
+            $Ui.TitleText.Text = if ($supported) { 'Manage installed Glass' } else { 'Uninstall Glass' }
+            $Ui.Manage.Content = 'Manage permission'
             $Ui.Intro.Text = 'To disconnect accounts, unlink them in Glass first. Turn off launch at sign-in, then press Ctrl + Alt + Shift + G. Check that the Windows taskbar is back.'
             $Ui.Caption.Text = 'Keep a private recovery copy'
             $Ui.Details.Text = 'Remove Glass from this account. Setup saves the package, preferences and supported caches. Account sessions may be lost. Separate Codex hooks and Windows certificate trust stay unchanged.'
+            $Ui.Details.Text += ' If enabled, approve removal of the close permission first.'
             $Ui.Review.Content = 'Review removal'
+        }
+        'Permission' {
+            if (!$supported) { throw 'This version cannot change administrator close permission.' }
+            $Ui.TitleText.Text = 'Manage close permission'
+            $Ui.Intro.Text = 'Change how thumbnail X buttons handle administrator windows. Glass stays installed and can keep running.'
+            $Ui.Caption.Text = 'Only for your Windows account'
+            $Ui.Details.Text = 'Enable lets the signed helper run on demand to close one window without repeated approval. Disable removes this task. Windows may ask you to approve the change.'
+            $Ui.EnableClose.IsChecked = $Ui.DisableClose.IsChecked = $false
+            $Ui.Manage.Content = 'Back to installation options'
+            $Ui.Review.Content = 'Review permission'
         }
     }
 }
@@ -291,6 +334,12 @@ function Set-SetupBusy([bool]$Busy, [string]$Text) {
 function Confirm-SetupPlan {
     $summary = "$($ui.TitleText.Text)?"+[Environment]::NewLine+[Environment]::NewLine+
                $ui.Intro.Text+[Environment]::NewLine+[Environment]::NewLine+$ui.Details.Text
+    if ($state.Arguments.Action -in 'EnableClose','DisableClose') {
+        $change = if ($state.Arguments.Action -eq 'EnableClose') { 'Enable' } else { 'Disable' }
+        $summary = "$change administrator close permission for this Windows account?" + [Environment]::NewLine + $ui.Details.Text
+    } elseif ($state.Arguments.ContainsKey('EnableAdminClose')) {
+        $summary += [Environment]::NewLine+[Environment]::NewLine+'Allow the signed helper to request closing administrator windows for this account. You can decline Windows approval and keep Glass installed.'
+    }
     [Windows.MessageBox]::Show($window,$summary,'Confirm Glass Setup','YesNo','Question','No') -eq 'Yes'
 }
 
@@ -315,6 +364,12 @@ function Complete-SetupStep {
         Set-SetupBusy $true 'Applying the verified plan. Keep setup open until the final checks finish.'
         return
     }
+    if ($state.Arguments.Action -in 'EnableClose','DisableClose') {
+        $message = $messages | Where-Object { $_ -like 'Administrator close *' } | Select-Object -Last 1
+        if (!$message) { throw 'The permission change could not be verified.' }
+        Set-SetupBusy $false $message
+        return
+    }
     $ui.Receipt.Text = Get-SetupReceipt $messages $recovery $state.Arguments.Action
     $ui.Receipt.Visibility = 'Visible'
     $ui.Options.Visibility = $ui.Review.Visibility = 'Collapsed'
@@ -326,7 +381,13 @@ function Complete-SetupStep {
         $ui.TitleText.Text = 'Glass is ready'
         $ui.Intro.Text = 'Open Glass from Start. In Glass Settings, go to Weather and accounts and select Step-by-step guide for Spotify and Discord. Press Ctrl + Alt + Shift + G to exit Glass.'
     }
-    Set-SetupBusy $false "Save this receipt privately. Keep the extracted kit and the backup in $recovery."
+    $result = "Save this receipt privately. Keep the extracted kit and the backup in $recovery."
+    if ($state.Arguments.ContainsKey('EnableAdminClose')) {
+        $notice = $messages | Where-Object { $_ -like 'Administrator close *' } | Select-Object -Last 1
+        if (!$notice) { $notice = 'Administrator close permission could not be verified.' }
+        $result = $notice + [Environment]::NewLine + $result
+    }
+    Set-SetupBusy $false $result
 }
 
 Add-Type -AssemblyName PresentationFramework
@@ -337,12 +398,14 @@ try {
     $release = Open-SetupKit $PSScriptRoot $ReleaseHash $Signer $locks
     $installed = Get-AppxPackage -Name 'Glass.Desktop'
     $mode = Get-SetupMode $release $installed
+    $state.Page = $mode
     $previous = if ($installed) { $installed.Version }
     $window = New-SetupWindow
     $window.MaxHeight = [Math]::Min(680, [Windows.SystemParameters]::WorkArea.Height)
     $ui = @{}
     foreach ($name in 'TitleText','Version','Intro','Options','Caption','Details','Manual','OldKit','Choose',
-             'KitName','Legacy','Digest','Progress','Status','Receipt','Cancel','Review') {
+             'KitName','Legacy','Digest','CloseOption','AdminClose','Permission','EnableClose','DisableClose','Manage',
+             'Progress','Status','Receipt','Cancel','Review') {
         $ui[$name] = $window.FindName($name)
     }
     Show-SetupPlan $ui $mode $release.Version $previous
@@ -352,7 +415,7 @@ try {
         try { Complete-SetupStep }
         catch {
             Set-SetupBusy $false $_.Exception.GetBaseException().Message
-            if ($state.Commit) {
+            if ($state.Commit -and $state.Page -ne 'Permission') {
                 $ui.Review.Visibility = 'Collapsed'
                 $ui.Cancel.Content = 'Close'
                 $ui.Status.Text += " Setup stopped. Check Installed apps and keep any receipt in $recovery before retrying."
@@ -360,6 +423,10 @@ try {
         }
     })
     $window.Add_Closing({ param($sender,$eventArgs) $eventArgs.Cancel = $null -ne $state.Job -or $timer.IsEnabled })
+    $ui.Manage.Add_Click({
+        $state.Page = if ($state.Page -eq 'Remove') { 'Permission' } else { 'Remove' }
+        Show-SetupPlan $ui $state.Page $release.Version $previous
+    })
     $ui.Choose.Add_Click({
         $file = [Microsoft.Win32.OpenFileDialog]::new()
         $file.Title = "Choose Release.json from Glass $previous"
@@ -379,14 +446,15 @@ try {
     })
     $ui.Review.Add_Click({
         try {
+            $selection = Get-SetupSelection $state.Page $ui
             $running = $false
-            if ($installed) {
+            if ($installed -and $state.Page -ne 'Permission') {
                 $exe = Join-Path $installed.InstallLocation 'glass.exe'
                 $running = [bool](Get-Process -Name glass -ErrorAction SilentlyContinue | Where-Object Path -eq $exe)
             }
             $old = if ($state.Previous) { @{ Folder = $state.Previous; Hash = $ui.Digest.Text.Trim() } }
             $manual = if ($ui.Manual.IsChecked) { Get-ManualCheckpoint } else { 0 }
-            $state.Arguments = Get-SetupArguments $mode $ReleaseHash $old $running $manual
+            $state.Arguments = Get-SetupArguments $selection $ReleaseHash $old $running $manual $ui.AdminClose.IsChecked
             Start-SetupCheck $state $false
             Set-SetupBusy $true 'Checking the signed files, Windows and your current installation.'
         } catch { $ui.Status.Text = $_.Exception.GetBaseException().Message }

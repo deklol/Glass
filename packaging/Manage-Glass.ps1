@@ -2,10 +2,11 @@
 #Requires -PSEdition Desktop
 [CmdletBinding(SupportsShouldProcess, ConfirmImpact='High')]
 param(
-    [Parameter(Mandatory)][ValidateSet('Inspect','Verify','Install','Remove','Rollback')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Inspect','Verify','Install','Remove','Rollback','EnableClose','DisableClose')][string]$Action,
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ReleaseHash,
     [string]$PreviousRelease,
     [switch]$Restart,
+    [switch]$EnableAdminClose,
     [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$PreviousHash,
     [string]$TrialSettings,
     [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$TrialSettingsHash,
@@ -253,6 +254,97 @@ function Assert-GlassRegistration($Package, $Release) {
     }
 }
 
+function Test-GlassCloseSupport($Release) {
+    $null -ne $Release -and [version]$Release.Data.Version -ge [version]'0.1.27.0' -and
+        $Release.Data.PSObject.Properties['CloseHelper'] -and $Release.Data.CloseHelper -match '^[a-f0-9]{64}$'
+}
+
+# Only the signed installed helper can change the task. The controller checks
+# its identity and observed state independently before allowing removal.
+function Assert-GlassCloseTask($Task, [string]$Sid, [string]$Executable) {
+    $definition = $Task.Definition
+    $principal = $definition.Principal.UserId
+    if ($principal -notmatch '^S-1-') {
+        $principal = [Security.Principal.NTAccount]::new($principal).Translate([Security.Principal.SecurityIdentifier]).Value
+    }
+    $owner = [Security.AccessControl.RawSecurityDescriptor]::new($Task.GetSecurityDescriptor(1)).Owner.Value
+    if ($Task.Path -cne "\Glass.Close.$Sid" -or $owner -notin 'S-1-5-18','S-1-5-32-544' -or
+        $definition.RegistrationInfo.Source -cne 'Glass.Desktop.Close.v1' -or
+        $principal -ne $Sid -or $definition.Principal.LogonType -ne 3 -or $definition.Principal.RunLevel -ne 1 -or
+        $definition.Triggers.Count -ne 0 -or $definition.Actions.Count -ne 1) {
+        throw 'The administrator close task has an unexpected owner, principal or configuration. No task was changed.'
+    }
+    $command = $definition.Actions.Item(1)
+    if ($command.Type -ne 0 -or $command.Path -ne $Executable -or $command.Arguments -or $command.WorkingDirectory) {
+        throw 'The administrator close task does not point to this installed Glass helper. No task was changed.'
+    }
+}
+
+function Get-GlassCloseTask([string]$Sid, [string]$Executable) {
+    $scheduler = New-Object -ComObject 'Schedule.Service'
+    $scheduler.Connect()
+    $folder = $scheduler.GetFolder('\')
+    try { $task = $folder.GetTask("Glass.Close.$Sid") }
+    catch {
+        if ($_.Exception.GetBaseException().HResult -eq -2147024894) { return } # File not found
+        throw 'Windows could not inspect the administrator close task. Check Task Scheduler before continuing.'
+    }
+    Assert-GlassCloseTask $task $Sid $Executable
+    $task
+}
+
+function Set-GlassClosePermission($Release, [bool]$Enable) {
+    if (!(Test-GlassCloseSupport $Release)) { throw 'This release cannot change administrator close permission.' }
+    $package = Get-GlassRegistration
+    Assert-GlassRegistration $package $Release
+    $sid = $user.User.Value
+    $exe = Join-Path $package.InstallLocation 'glass-close.exe'
+    if (!$Enable -and !(Get-GlassCloseTask $sid $exe)) { return }
+    $verb = if ($Enable) { '--enable' } else { '--disable' }
+    # Pin only until the helper exits. A longer lock could obstruct MSIX removal.
+    $streams = [Collections.Generic.List[IDisposable]]::new()
+    try {
+        Open-GlassInput $exe $Release.Data.CloseHelper 16MB $Release.Data.Signer
+        $process = Start-Process -FilePath $exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList $verb,$sid
+        try {
+            if ($process.ExitCode -ne 0) { throw "Glass close permission change failed ($($process.ExitCode))." }
+        } finally { $process.Dispose() }
+    } finally { foreach ($stream in $streams) { $stream.Dispose() } }
+    $registered = Get-GlassCloseTask $sid $exe
+    if ($Enable -and (!$registered -or !$registered.Enabled)) {
+        throw 'The administrator close task is missing or disabled.'
+    }
+    if (!$Enable -and $registered) { throw 'The administrator close task is still registered.' }
+}
+
+function Enable-GlassCloseAfterInstall($Release) {
+    try {
+        Set-GlassClosePermission $Release $true
+        Write-Host 'Administrator close enabled for this Windows account.'
+    } catch {
+        Write-Host "Administrator close was declined or could not be verified. Glass is installed. $($_.Exception.GetBaseException().Message)"
+    }
+}
+
+function Invoke-GlassClosePlan($Package, $Release, $Options, $Controller) {
+    if (!(Test-GlassCloseSupport $Release) -or !$Package -or $Options.Action -notin 'EnableClose','DisableClose') {
+        throw 'Use the signed setup kit for an installed Glass version that supports administrator close.'
+    }
+    foreach ($key in $Options.Keys) {
+        if ($key -notin 'Action','ReleaseHash','WhatIf','Confirm' -and $key -notin [Management.Automation.PSCmdlet]::CommonParameters) {
+            throw "Cannot combine an administrator close change with -$key."
+        }
+    }
+    Assert-GlassRegistration $Package $Release
+    $enable = $Options.Action -eq 'EnableClose'
+    $change = if ($enable) { 'Enable' } else { 'Disable' }
+    if (!$Controller.ShouldProcess($Package.PackageFullName, "$change administrator close for this account")) { return }
+    Lock-GlassDeployment
+    Set-GlassClosePermission $Release $enable
+    if ($enable) { Write-Host 'Administrator close enabled for this Windows account.' }
+    else { Write-Host 'Administrator close disabled for this Windows account.' }
+}
+
 function Assert-GlassPhotos([string]$Path) {
     # Match the bounded GLASSP01 record layout without decoding public images.
     $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Path))
@@ -459,7 +551,7 @@ function Invoke-GlassCheckpoint([guid]$Id, [ValidateSet('Verify','Create')][stri
 function Assert-GlassClosed($Package) {
     if (-not $Package) { return }
     if (Get-Process -Name glass-close -ErrorAction SilentlyContinue) {
-        throw 'Finish or cancel the open Glass close confirmation first.'
+        throw 'Wait for the current Glass window close request to finish.'
     }
     $exe = Join-Path $Package.InstallLocation 'glass.exe'
     foreach ($process in [Diagnostics.Process]::GetProcessesByName('glass')) {
@@ -793,6 +885,13 @@ try {
     $current = Read-GlassRelease $PSScriptRoot $ReleaseHash
     Open-GlassInput $PSCommandPath $current.Data.Controller 128KB $current.Data.Signer
     $installed = Get-GlassRegistration
+    if ($Action -in 'EnableClose','DisableClose') {
+        Invoke-GlassClosePlan $installed $current $PSBoundParameters $PSCmdlet
+        return
+    }
+    if ($EnableAdminClose -and ($Action -ne 'Install' -or !(Test-GlassCloseSupport $current))) {
+        throw 'EnableAdminClose requires installation or update of a supported Glass version.'
+    }
     if ($Restart -and ($Action -ne 'Install' -or -not $installed)) {
         throw 'Restart is only available for an installed Glass upgrade.'
     }
@@ -883,6 +982,7 @@ try {
     }
 
     if ($remove) { Assert-GlassRegistration $installed $previous }
+    $retireClose = ($remove -or $install) -and (Test-GlassCloseSupport $previous)
     $requiresPoint = Test-GlassCheckpointRequired $Action $install $previous
     if ($Restart) {
         if (-not (Get-Command Add-AppxPackage).Parameters.ContainsKey('ForceUpdateFromAnyVersion')) {
@@ -892,9 +992,12 @@ try {
         $running = Get-GlassPair $installed
         if (-not $running -or -not [Glass.Update.Desktop]::Ready($running.ProcessId) -or
             (Get-Process -Name glass-close -ErrorAction SilentlyContinue)) {
-            throw 'Wait for both Glass bars and finish any pending administrator prompt.'
+            throw 'Wait for both Glass bars and finish any pending window close request.'
         }
-        if (-not $PSCmdlet.ShouldProcess($initialName, "Back up, update to $($current.Data.Version) and restart Glass")) { return }
+        $plan = "Back up, update to $($current.Data.Version) and restart Glass"
+        if ($retireClose) { $plan += ' and retire any previous administrator close permission' }
+        if ($EnableAdminClose) { $plan += ' and request administrator close permission' }
+        if (-not $PSCmdlet.ShouldProcess($initialName, $plan)) { return }
         Lock-GlassDeployment
         Assert-GlassRegistration (Get-GlassRegistration) $previous
         $resume = $true
@@ -922,6 +1025,8 @@ try {
     if ($requiresPoint) { $summary += ' after a verified restore point' }
     if ($ManualPointRecord) { $summary += " from manual System Restore event $ManualPointRecord" }
     if ($trial) { $summary += " with a copy of $TrialSettings" }
+    if ($retireClose) { $summary += ' and retire any previous administrator close permission' }
+    if ($EnableAdminClose) { $summary += ' and request administrator close permission' }
     if (-not $Restart) {
         if (-not $PSCmdlet.ShouldProcess($summary, 'Back up and apply changes')) { return }
         Lock-GlassDeployment
@@ -935,6 +1040,14 @@ try {
         "Glass $($transaction.ToString('N')) $sequence" | Out-File -LiteralPath (Join-Path $destination 'RestorePoint.txt') -Encoding UTF8 -NoClobber
     }
 
+    # An update changes the protected MSIX path. Retire a previous binding
+    # while its signed executable can still be verified and run.
+    if ($retireClose) {
+        try { Set-GlassClosePermission $previous $false }
+        catch {
+            throw "Setup stopped before changing Glass. Could not retire the previous close permission. $($_.Exception.GetBaseException().Message)"
+        }
+    }
     # Recheck after confirmation and UAC. Do not force-close apps or force a downgrade.
     $check = Get-GlassRegistration
     Assert-GlassClosed $check
@@ -987,6 +1100,7 @@ try {
         Write-Host "Verified updated Glass $($final.Version) and desktop handoff."
     }
     "$Action complete" | Out-File -LiteralPath (Join-Path $destination 'Completed.txt') -Encoding UTF8 -NoClobber
+    if ($EnableAdminClose) { Enable-GlassCloseAfterInstall $target }
     if (-not $Restart) { Write-Host "Verified $Action for this user. No launch was requested." }
 } catch {
     if ($resume) {

@@ -108,7 +108,18 @@ fn startup_row(status: Startup) -> Row {
 }
 
 // The confirmation is deliberately absent from the searchable settings list.
-fn removal_rows() -> [Row; 4] {
+fn removal_rows(via_setup: bool) -> [Row; 4] {
+    let (note, exit) = if via_setup {
+        (
+            "Exit Glass to restore the Windows taskbar. Open GlassSetup.exe from this version’s kit and choose Review removal. Setup checks and removes administrator close permission before uninstalling Glass.",
+            action_row("exitForSetup", "Exit to use Glass Setup"),
+        )
+    } else {
+        (
+            "Glass will exit and restore the Windows taskbar. In Installed apps, select Glass and choose Uninstall. Windows may delete your settings and notes. The separate Codex helper is managed independently.",
+            action_row("confirmRemoval", "Open Installed apps"),
+        )
+    };
     [
         Row {
             kind: Kind::Heading,
@@ -116,13 +127,10 @@ fn removal_rows() -> [Row; 4] {
         },
         Row {
             kind: Kind::Note,
-            ..action_row(
-                "",
-                "Glass will exit and restore the Windows taskbar. In Installed apps, select Glass and choose Uninstall. Windows may delete your settings and notes. The separate Codex helper is managed independently.",
-            )
+            ..action_row("", note)
         },
         action_row("cancelRemoval", "Keep Glass running"),
-        action_row("confirmRemoval", "Open Installed apps"),
+        exit,
     ]
 }
 
@@ -390,7 +398,7 @@ pub fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
     let page;
     let review;
     let rows: &[Row] = if d.review_removal {
-        review = removal_rows();
+        review = removal_rows(d.remove_via_setup);
         &review
     } else if browsing {
         page = session.rows(&d.cfg, d.page);
@@ -465,7 +473,7 @@ fn hint(row: &Row) -> Option<&'static str> {
         "spotifyApp" => "Public ID only. Never paste a secret. Press Enter to save.",
         "changeStartup" => "Start automatically when you sign in to Windows.",
         "system:startup" => "Manage startup in Windows Settings, then reopen Glass settings.",
-        "uninstall" => "Restore Windows and open Installed apps to remove Glass.",
+        "uninstall" => "Review how to restore Windows and remove Glass.",
         "showTools" => "F1 brings them back",
         "game" if row.kind == Kind::Toggle => {
             "Hide selected items until the full-screen app exits."
@@ -1185,9 +1193,12 @@ mod tests {
             assert!(search.rows.iter().any(|r| r.key == "uninstall"));
             assert!(!search.rows.iter().any(|r| r.key == "confirmRemoval"));
         }
-        let rows = removal_rows();
+        let rows = removal_rows(false);
         assert_eq!(rows[2].button(), "Cancel");
         assert_eq!(rows[3].button(), "Exit and open");
+        let managed = removal_rows(true);
+        assert!(managed[1].label.contains("GlassSetup.exe"));
+        assert_eq!(managed[3].button(), "Exit Glass");
     }
 
     #[test]
