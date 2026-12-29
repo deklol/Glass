@@ -8,7 +8,7 @@ mod tasks;
 #[cfg(test)]
 pub(crate) use audio::test_envelope;
 pub use audio::{MixerRow, Volume};
-pub(crate) use audio::{PulseStream, image as process_image};
+pub(crate) use audio::{PulseStream, firefox_key, image as process_image, known_browser};
 pub(crate) use media::LocalCover;
 pub use media::{Media, Track, Transport, is_spotify};
 pub use meters::Drive;

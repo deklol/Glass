@@ -1,3 +1,4 @@
+pub(crate) mod afterglow;
 mod backdrop;
 mod curves;
 mod droplet;
@@ -574,12 +575,8 @@ impl Layer {
             self.visual.Children()?.InsertAtBottom(&host)?;
             let far = compositor.CreateDropShadow()?;
             let near = compositor.CreateDropShadow()?;
-            for (host, shadow, offset, blur) in
-                [(&host, &far, 7., 26.), (&near_host, &near, 2., 7.)]
-            {
+            for (host, shadow) in [(&host, &far), (&near_host, &near)] {
                 shadow.SetMask(&mask)?;
-                shadow.SetOffset(Vector3::new(0., offset * scale, 0.))?;
-                shadow.SetBlurRadius(blur * scale)?;
                 host.SetShadow(shadow)?;
             }
             self.shadows.insert(Box::new(Shadows {
@@ -589,8 +586,8 @@ impl Layer {
                 mask,
             }))
         };
+        let bounds = shadow_bounds(model);
         if self.frame.is_none() {
-            let bounds = shadow_bounds(model);
             shadows
                 .host
                 .SetOffset(Vector3::new(bounds.x * scale, bounds.y * scale, 0.))?;
@@ -599,8 +596,14 @@ impl Layer {
                 .SetSize(Vector2::new(bounds.width * scale, bounds.height * scale))?;
             shadows.mask.SetInsetScales(model.radius * scale / 64.)?;
         }
-        shadows.far.SetOpacity(0.57 * model.shadow)?;
-        shadows.near.SetOpacity(0.32 * model.shadow)
+        let styles = afterglow::shadows(model.afterglow, bounds.height, model.shadow);
+        for (shadow, style) in [&shadows.far, &shadows.near].into_iter().zip(styles) {
+            shadow.SetColor(frame::color(style.rgb, 1.))?;
+            shadow.SetOffset(Vector3::new(0., style.offset * scale, 0.))?;
+            shadow.SetBlurRadius(style.blur_radius * scale)?;
+            shadow.SetOpacity(style.opacity)?;
+        }
+        Ok(())
     }
 }
 
@@ -1203,6 +1206,7 @@ impl Scene {
             }
             if prior.as_ref().is_none_or(|p| {
                 p.shadow != model.shadow
+                    || p.afterglow != model.afterglow
                     || p.radius != model.radius
                     || (model.shadow > 0. && shadow_bounds(p) != shadow_bounds(&model))
             }) {
@@ -1262,7 +1266,12 @@ impl Scene {
                     resized,
                 )?;
             }
-            if bind_rim || resized || prior.as_ref().is_none_or(|p| p.items != model.items) {
+            if bind_rim
+                || resized
+                || prior
+                    .as_ref()
+                    .is_none_or(|p| p.items != model.items || p.afterglow != model.afterglow)
+            {
                 let skip = match &layer.frame {
                     Some(frame) => {
                         frame.style(c, &model, prior.as_ref().filter(|_| !bind_rim), scale)?
@@ -1284,7 +1293,10 @@ impl Scene {
                     self.renderer
                         .painter
                         .paint(layer.surface()?, density, |canvas| {
-                            canvas.draw(&model.items[skip..])
+                            canvas.draw_glass(
+                                &model.items[skip..],
+                                model.afterglow.filter(|_| skip == 0),
+                            )
                         })?;
                 }
             }

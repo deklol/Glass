@@ -1,6 +1,6 @@
 //! Animate the backing and clip. The page stays at its final pixel density.
 use super::*;
-use glass_ui::view::{Draw, Paint};
+use glass_ui::view::{Afterglow, Draw, Paint};
 use windows::UI::Color;
 
 pub(super) fn supported(m: &Model) -> bool {
@@ -20,6 +20,21 @@ pub(super) fn color(rgb: u32, alpha: f32) -> Color {
         G: g,
         B: b,
     }
+}
+
+fn packed(c: Color) -> u32 {
+    u32::from_be_bytes([0, c.R, c.G, c.B])
+}
+
+fn gradient(c: &Compositor, spec: afterglow::Gradient) -> Result<CompositionLinearGradientBrush> {
+    let brush = c.CreateLinearGradientBrush()?;
+    brush.SetStartPoint(Vector2::new(spec.start_x, 0.))?;
+    brush.SetEndPoint(Vector2::new(spec.end_x, 1.))?;
+    let stops = brush.ColorStops()?;
+    for (offset, rgb, alpha) in spec.stops {
+        stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(offset, color(rgb, alpha))?)?;
+    }
+    Ok(brush)
 }
 
 // Let the live image show through the switcher. The lower edge carries a
@@ -287,11 +302,18 @@ impl Frame {
             self.plate.SetOpacity(0.)?;
             return Ok(0);
         };
-        if prior.and_then(glass) == Some((fill, rim, width)) {
+        if prior.is_some_and(|p| {
+            p.afterglow == m.afterglow
+                && (m.afterglow != Some(Afterglow::Pill) || p.bounds.height == m.bounds.height)
+                && glass(p) == Some((fill, rim, width))
+        }) {
             return Ok(2);
         }
         self.plate.SetOpacity(1.)?;
-        if m.key == "panel:switch" && fill.A < 255 {
+        if m.afterglow == Some(Afterglow::Pane) {
+            let tint = afterglow::pane(packed(fill), f32::from(fill.A) / 255.);
+            self.shape.SetFillBrush(&gradient(c, tint)?)?;
+        } else if m.key == "panel:switch" && fill.A < 255 {
             let tint = c.CreateLinearGradientBrush()?;
             tint.SetStartPoint(Vector2::new(0., 0.))?;
             tint.SetEndPoint(Vector2::new(0., 1.))?;
@@ -303,6 +325,14 @@ impl Frame {
         } else {
             self.shape
                 .SetFillBrush(&c.CreateColorBrushWithColor(fill)?)?;
+        }
+        if let Some(kind) = m.afterglow {
+            let stroke = gradient(c, afterglow::rim(kind, packed(rim)))?;
+            self.shape.SetStrokeBrush(&stroke)?;
+            // The frame clip keeps only the inner half of the stroke.
+            self.shape
+                .SetStrokeThickness(2. * afterglow::weight(kind, m.bounds.height) * scale)?;
+            return Ok(2);
         }
         let stroke = c.CreateLinearGradientBrush()?;
         let bottom = f32::from(rim.A > 128);
@@ -940,6 +970,61 @@ mod tests {
             assert_eq!(layer.visual.Children()?.Count()?, count);
             assert!(layer.underlight.is_none());
             Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "offscreen Windows Composition and Direct2D, synthetic glass surfaces"]
+    fn trial_afterglow_theme_switch_and_inset_pane() -> Result<()> {
+        with_renderer(|renderer| {
+            let c = &renderer.compositor;
+            let area = Rect::new(0., 0., 320., 72.);
+            let mut view = View::new(640., 320., (-1., -1.), true);
+            view.base = 0x161619;
+            view.effects.rim = Some(0xffffff);
+            view.layer("bar:apps", area);
+            view.effect(Effect::Pill {
+                hover: false,
+                pressed: false,
+                top: false,
+            });
+            view.glass(area, 36., 0.89, 0.58);
+            let pill = view.layers.pop().unwrap();
+            let mut layer =
+                Layer::new(c, &renderer.painter, area, 1.25, false, pill.effect, false)?;
+            let frame = Frame::new(c, &layer, &pill, 1.25, false)?;
+            // Identical draw commands must still change brushes on theme switches.
+            let mut legacy = pill.clone();
+            legacy.afterglow = None;
+            assert_eq!(frame.style(c, &legacy, None, 1.25)?, 2);
+            assert_eq!(frame.style(c, &pill, Some(&legacy), 1.25)?, 2);
+            assert_eq!(frame.shape.StrokeThickness()?, 4.);
+            let rim = frame
+                .shape
+                .StrokeBrush()?
+                .cast::<CompositionLinearGradientBrush>()?;
+            let stops = rim.ColorStops()?;
+            assert_eq!(stops.Size()?, 3);
+            assert_eq!(stops.GetAt(1)?.Offset()?, 0.44);
+            assert_eq!(stops.GetAt(1)?.Color()?, color(0xffffff, 0.12));
+            layer.frame = Some(Box::new(frame));
+            layer.shadow(c, &mut renderer.matte.borrow_mut(), &pill, 1.25)?;
+            let far = &layer.shadows.as_ref().unwrap().far;
+            assert_eq!(far.Color()?, color(0x060811, 1.));
+            assert_eq!(far.Offset()?.Y, 16.25);
+            assert_eq!(far.BlurRadius()?, 37.5);
+            let frame = layer.frame.as_ref().unwrap();
+            frame.style(c, &legacy, Some(&pill), 1.25)?;
+            assert_eq!(frame.shape.StrokeThickness()?, 2.5);
+
+            view.layer("widget:trial", area);
+            view.widget_glass(area.inset(8.), 20., 0.93, 0.62, false);
+            let pane = view.layers.pop().unwrap();
+            assert_eq!(pane.afterglow, Some(Afterglow::Pane));
+            assert_eq!(frame.style(c, &pane, None, 1.25)?, 0);
+            renderer.painter.paint(layer.surface()?, 1.25, |canvas| {
+                canvas.draw_glass(&pane.items, pane.afterglow)
+            })
         })
     }
 

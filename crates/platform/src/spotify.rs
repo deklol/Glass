@@ -3,7 +3,6 @@ mod http;
 mod oauth;
 mod renewal;
 mod tracks;
-mod vault;
 
 pub use tracks::Song;
 
@@ -33,10 +32,6 @@ pub struct Playlist {
 
 pub fn valid_client_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn valid_refresh_token(token: &str) -> bool {
-    (1..=8192).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_graphic())
 }
 
 pub fn valid_playlist_id(id: &str) -> bool {

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.28 · Windows 11 x64 · Rust · MIT licence" />
+  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.29 · Windows 11 x64 · Rust · MIT licence" />
 </p>
 
 <p align="center">
@@ -20,7 +20,7 @@
 
 ## Why Glass?
 
-Keep the game on one screen and the call on the other. Put Discord and Spotify on your second bar, leave just the launcher and clock on your main display, and give each control its own colour.
+Keep the game on one screen and the call on the other. Put Discord voice and Now Playing on your second bar, leave just the launcher and clock on your main display, and give each pill its own colour.
 
 [Smooth](https://github.com/fursonek/smooth#what-it-does) inspired the floating bar and live window switcher. Glass puts its own spin on those ideas with small controls called **pills**. A voice pill can show who just joined. A music pill can take you straight to a song. And if you want a pill we haven’t built, [you can make one](docs/pills.md) with a text editor.
 
@@ -36,6 +36,17 @@ Right-click the bar and choose **Clipboard history → ShareX → Copy file**. E
 **🪟 &nbsp; Find the right window**<br>
 Hover over an app for side-by-side live previews. Hold <kbd>Alt</kbd> + <kbd>Tab</kbd> to switch windows on the current desktop. Add <kbd>Shift</kbd> to go back or press <kbd>Esc</kbd> to cancel. Prefer the Windows switcher? Turn off Glass switching in **Shortcuts**.
 
+<img src="docs/images/widgets.svg" width="100%" alt="Desktop widgets · clock, launcher, calendar and newspaper on the primary display" />
+
+### Put your desktop to work
+
+Widgets sit behind your windows on the main screen. Press and hold to move, resize or remove one. Right-click for its settings.
+
+- **Time and date** · Choose a clock format and adjust the type, colour and transparency.
+- **Calendar** · See today, holidays and your events at a glance.
+- **Quick launch** · Select **+** to search for an app, pick a frequent one or browse for a file. Rearrange the dock and tune its magnification.
+- **Newspaper** · Mix RSS and Atom stories, football scores and crypto prices. Choose your feeds, show or hide the heading and adjust the background.
+
 <img src="docs/images/appearance.svg" width="100%" alt="Make it yours" />
 
 ### A different bar on each screen
@@ -46,16 +57,18 @@ Right-click the bar and open **Settings**. Search by name or description, or sta
 | --- | --- |
 | Move the launcher, resize icons or change the spacing | **Bar** · Choose an edge, alignment and icon size. Drag pills into order. |
 | Show Discord on just one display | **Pills → Discord voice → Show on** · Choose your display, or **None** to hide it and retain the connection settings. |
-| Give the highlights their own colours | **Appearance** · Pick a palette like Lagoon, Ember or Graphite. Set the hover light, audio glow, live preview highlight and active app indicator separately. |
+| Give the highlights their own colours | **Appearance → Theme** · Choose **Afterglow** for peach accents on dark glass. Set the hover light, audio glow, preview highlight and active app indicator separately. |
 | Make one pill transparent | **Pills** · Choose **Customise** beside that pill. Set its colour and opacity. Turn off the global override in **Backgrounds** to use individual values. |
 | Hide distractions while gaming | **General → Gaming mode** · Select what disappears when an app goes full screen. The selection stays hidden until the detected app exits. |
-| Connect an account or set the forecast | **Accounts** · Set up Spotify, Discord and public GitHub activity. **Weather** has its own page for location and units. |
+| Connect an account or set the forecast | **Accounts** · Set up Spotify, Discord, Gmail and public GitHub activity. **Weather** has its own page for location and units. |
 
-### Beyond the taskbar
+### Plugins and custom pills
 
-**On the desktop** · Hold a widget to move or resize it. Keep a clock and calendar on your main screen, add apps to the quick launch dock, or build a newspaper around your own RSS and Atom feeds. Widgets sit behind your windows.
+**Built-in plugins** · Open **Settings → Plugins** to turn Spotify, Discord or Gmail on or off. Use **Accounts** to connect or disconnect. Turning a plugin off pauses its work and keeps the saved connection.
 
-**On the bar** · Want CPU and memory in one pill? Start with **Pills → Copy template**, save it as a JSON file and select **Import pill**. A pill can show live readings and open an existing Glass panel. Glass accepts up to eight custom definitions and runs no plug-in code.
+**Gmail** · To see your unread inbox count, enable Gmail in **Plugins** and follow the [illustrated setup guide](docs/accounts.html#gmail). Google’s permission includes editing labels. Glass reads only the count and makes no changes.
+
+**On the bar** · Want CPU and memory in one pill? Start with **Pills → Copy template**, save it as a JSON file and select **Import pill**. A pill can show live readings and open an existing Glass panel. Glass accepts up to eight custom definitions. For a live value from another app, [pair a local data file](docs/plugin-feed.md). Templates cannot execute code or sign in to accounts.
 
 <p align="center">
   <a href="examples/pill.json"><strong>View the template</strong></a> &nbsp; · &nbsp;
@@ -72,7 +85,7 @@ Right-click the bar and open **Settings**. Search by name or description, or sta
 
 1. **Keep a way back.** Extract the kit to a local folder. A first install requires a verified restore point. For an update, keep the previous kit and select its `Release.json` when asked.
 2. **Review setup.** Check the publisher and checksum of **GlassSetup.exe**. Open it as your normal Windows user. Stop if the signer is unexpected or untrusted. The optional [permission to close administrator windows](packaging/README.md#closing-administrator-windows) is selected by default. Clear it to skip that permission.
-3. **Open Glass from Start.** Sign-in launch is optional. For music and voice, open **Settings → Accounts**. The [illustrated account guide](docs/accounts.html) opens offline from the kit. On GitHub, save the HTML file and open it locally.
+3. **Open Glass from Start.** Launch at sign-in is optional. Enable the integrations you want in **Settings → Plugins**, then open **Accounts** to connect. The [illustrated account guide](docs/accounts.html) works offline from the kit. On GitHub, save the HTML file and open it locally.
 4. **Choose when to update.** **Settings → About → View updates** opens the private releases page. Compare versions and [verify the new kit](docs/updates.md). Opening the page installs nothing.
 
 ### Back to the Windows taskbar
@@ -100,7 +113,9 @@ Setup never imports certificates or relaxes Windows security settings. A public 
 <summary><strong>Account access and local data</strong></summary>
 
 - **Spotify** requests playlist access through your browser. **Enable playback** adds [Spotify playback permission](https://developer.spotify.com/personal/documentation/web-api/reference/start-a-users-playback) separately. **Discord** uses the desktop client for voice activity and controls. Each integration needs its own public application ID and provider permission. Earlier Discord test builds used a fixed ID. Enter your own ID and reconnect once after upgrading. Never enter tokens, passwords or client secrets.
-- After you connect, installed Glass attempts to reconnect at startup. Windows protects Spotify’s refresh token under your user profile. Discord handles its own saved authorisation. Disconnect or unlink in Settings to stop future connections. An expired or revoked permission can require signing in again. See [Spotify token renewal](https://developer.spotify.com/documentation/web-api/tutorials/refreshing-tokens) and [Discord desktop authorisation](https://docs.discord.com/developers/topics/rpc#authorize).
+- **Gmail** uses a public desktop client ID and Google’s [labels permission](https://developers.google.com/workspace/gmail/api/auth/scopes). While active, the pill checks the inbox count about every two minutes. Glass never fetches email bodies, headers, senders or subjects. You can [remove Google access](https://myaccount.google.com/connections) separately.
+- **Saved connections** · Windows protects Spotify and Gmail refresh tokens for your account in the installed app’s local cache. Glass Setup excludes that cache from recovery copies. Discord handles its own authorisation. Glass can reconnect when the integration is active. Choose **Disconnect** or **Unlink** in **Accounts** to stop reconnection on this PC.
+- **Local pill data** · A paired helper writes a plain-text snapshot. The file may outlast the reading or the pairing. Keep sensitive information out of it and share the copied path only with a trusted helper.
 - **News, weather and GitHub** contact their providers when requested. Weather uses Open-Meteo and GeoNames. Review [Open-Meteo’s terms](https://open-meteo.com/en/terms) before commercial use. The public GitHub panel covers recent public events only.
 - **Codex** can display locally available usage and session status. The optional local hook has a separate installation and removal path. **Clipboard history** reads Windows history or local ShareX records on demand.
 - The installed desktop records local errors. Diagnostic trials are separate. See [Windows permissions and data handling](crates/platform/README.md).

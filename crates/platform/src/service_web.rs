@@ -1,4 +1,7 @@
 //! Bounded WinHTTP for fixed service endpoints. No automatic redirects or cookies.
+pub(crate) mod loopback;
+pub(crate) mod vault;
+
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::Value;
 use std::{
@@ -28,6 +31,9 @@ pub(crate) const DISCORD_REJECTED: &str = "Discord rejected the request. Connect
 pub(crate) const SPOTIFY_LIMIT: &str = "Spotify rate limit reached. Try again later.";
 pub(crate) const SPOTIFY_REVOKED: &str = "Spotify authorisation expired. Connect again.";
 pub(crate) const SPOTIFY_SIGN_IN: &str = "Spotify rejected the sign-in. Connect again.";
+pub(crate) const GMAIL_REVOKED: &str = "Gmail access expired. Connect again.";
+pub(crate) const GMAIL_LIMIT: &str = "Gmail is limiting requests. Try again later.";
+pub(crate) const GMAIL_ACCESS: &str = "Check Gmail API access and Google test users.";
 static SPOTIFY_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
 const CRYPTO: &str = "Windows could not secure the sign-in.";
 
@@ -130,6 +136,8 @@ impl Drop for Handle {
 }
 
 pub(crate) enum Endpoint<'a> {
+    GoogleToken(&'a str),
+    GmailUnread(&'a str),
     SpotifyToken(&'a str),
     SpotifyPlaylists {
         token: &'a str,
@@ -211,6 +219,15 @@ impl<'a> Endpoint<'a> {
             )
         };
         let (host, verb, path, headers, body, limit) = match self {
+            Self::GoogleToken(form) => form_post(w!("oauth2.googleapis.com"), "/token", form),
+            Self::GmailUnread(token) => (
+                w!("gmail.googleapis.com"),
+                w!("GET"),
+                HSTRING::from("/gmail/v1/users/me/labels/INBOX?fields=messagesUnread"),
+                format!("Authorization: Bearer {token}\r\n"),
+                None,
+                4096,
+            ),
             Self::SpotifyToken(form) => form_post(w!("accounts.spotify.com"), "/api/token", form),
             Self::DiscordToken(form) => form_post(w!("discord.com"), "/api/v10/oauth2/token", form),
             Self::DiscordAvatar { id, hash } => (
@@ -326,9 +343,14 @@ impl<'a> Endpoint<'a> {
                 Instant::now().checked_add(Duration::from_secs(seconds.into()));
             return Err(SPOTIFY_LIMIT);
         }
-        let token_error = matches!(self, Self::SpotifyToken(_)) && status == 400;
+        let token_error =
+            matches!(self, Self::SpotifyToken(_) | Self::GoogleToken(_)) && status == 400;
         match self {
             _ if token_error => {}
+            Self::GoogleToken(_) if status == 401 => {
+                return Err("Check the Google Desktop app client ID.");
+            }
+            Self::GoogleToken(_) | Self::GmailUnread(_) => google_status(status)?,
             Self::SpotifyToken(_) => spotify_status(status)?,
             _ if self.spotify_api() => self.spotify_status(status)?,
             _ if status == 429 => return Err(DISCORD_LIMIT),
@@ -361,9 +383,34 @@ impl<'a> Endpoint<'a> {
         }
         check()?;
         if token_error {
+            if matches!(self, Self::GoogleToken(_)) {
+                return Err(google_grant_error(&bytes));
+            }
             return Err(spotify_grant_error(&bytes));
         }
         Ok(bytes)
+    }
+}
+
+fn google_grant_error(bytes: &[u8]) -> &'static str {
+    let body = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
+    match body["error"].as_str() {
+        Some("invalid_grant") => GMAIL_REVOKED,
+        Some("invalid_client" | "invalid_request") => {
+            "Google rejected this Desktop client. Check its configuration."
+        }
+        _ => "Google did not approve Gmail access.",
+    }
+}
+
+fn google_status(status: u32) -> Outcome<()> {
+    match status {
+        200 => Ok(()),
+        401 => Err(GMAIL_REVOKED),
+        403 => Err(GMAIL_ACCESS),
+        408 | 500..=599 => Err(NETWORK),
+        429 => Err(GMAIL_LIMIT),
+        _ => Err("Gmail request failed. Check the connection."),
     }
 }
 
@@ -391,6 +438,24 @@ fn spotify_status(status: u32) -> Outcome<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn google_rejects_redirects_and_keeps_provider_error_text_private() {
+        assert!(google_status(200).is_ok());
+        for status in [204, 301, 302, 303, 307, 308] {
+            assert!(google_status(status).is_err());
+        }
+        assert_eq!(google_status(403), Err(GMAIL_ACCESS));
+        assert_eq!(google_status(429), Err(GMAIL_LIMIT));
+        assert_eq!(
+            google_grant_error(br#"{"error":"invalid_grant"}"#),
+            GMAIL_REVOKED
+        );
+        let message =
+            google_grant_error(br#"{"error":"invalid_client","error_description":"private"}"#);
+        assert_ne!(message, GMAIL_REVOKED);
+        assert!(!message.contains("private"));
+    }
 
     #[test]
     fn only_an_explicit_invalid_grant_clears_the_saved_session() {

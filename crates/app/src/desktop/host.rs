@@ -127,6 +127,24 @@ impl Host for Desktop {
             .then(|| self.top())
     }
 
+    fn set_monitors(&mut self, monitors: Vec<glass_platform::Monitor>) {
+        if !self.cfg.set_monitors(monitors) {
+            return;
+        }
+        if self
+            .selected_display
+            .as_ref()
+            .is_some_and(|key| !self.cfg.connected(key))
+        {
+            self.selected_display = None;
+            self.scroll = 0.;
+        }
+        self.settings_search = Default::default();
+        self.actions.clear();
+        self.focus = None;
+        self.pressed = None;
+    }
+
     fn bind_display(&mut self, display: Option<Display>) {
         self.display = display;
         self.tray_hint_dismissed = false;
@@ -261,6 +279,7 @@ fn transient_panel(panel: &str) -> bool {
             | "hardware"
             | "chatgpt"
             | "discord"
+            | "gmail"
             | "quick"
             | "history"
             | "overflow"
@@ -278,6 +297,7 @@ fn leaving_glass_closes_bar_panels_but_preserves_work_in_editors() {
         "hardware",
         "chatgpt",
         "discord",
+        "gmail",
         "history",
         "quick",
         "quick:Mixer",

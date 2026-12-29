@@ -1,0 +1,210 @@
+//! Built-ins own their integrations. A user template can only consume an
+//! explicitly paired, bounded local snapshot. It cannot register a provider.
+use crate::{desktop::Desktop, extensions::SLOTS, settings::Settings};
+use glass_platform::{
+    clipboard, gmail,
+    pill_feed::{self, Key, Snapshot},
+};
+
+#[derive(Clone, Copy)]
+pub(crate) struct Plugin {
+    pub key: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub default_on: bool,
+    pill: Option<&'static str>,
+}
+
+pub const SPOTIFY: Plugin = Plugin {
+    key: "plugin.spotify",
+    name: "Spotify",
+    default_on: true,
+    pill: None,
+    description: "Browse and play playlists in Now Playing. Windows media controls work independently.",
+};
+pub const DISCORD: Plugin = Plugin {
+    key: "plugin.discord",
+    name: "Discord",
+    default_on: true,
+    pill: Some("discord"),
+    description: "See your voice channel, participants and who is speaking. Requires Discord desktop.",
+};
+pub const GMAIL: Plugin = Plugin {
+    key: "plugin.gmail",
+    name: "Gmail",
+    default_on: false,
+    pill: Some("gmail"),
+    description: "Check the unread inbox count every two minutes while the pill is active. Connect in Accounts.",
+};
+pub const LOCAL: Plugin = Plugin {
+    key: "plugin.local",
+    name: "Local pill data",
+    default_on: false,
+    pill: None,
+    description: "Display text from a local helper. Pair a compatible custom pill under Pills → Customise. Glass never starts helpers.",
+};
+
+pub const ALL: [Plugin; 4] = [SPOTIFY, DISCORD, GMAIL, LOCAL];
+
+pub fn find(key: &str) -> Option<Plugin> {
+    key.starts_with("plugin.")
+        .then(|| ALL.into_iter().find(|p| p.key == key))
+        .flatten()
+}
+
+pub type FeedKeys = [Option<Key>; SLOTS.len()];
+pub type Feeds = Vec<(Key, Snapshot)>;
+
+impl Settings {
+    pub fn provider_enabled(&self, id: &str) -> bool {
+        ALL.iter()
+            .find(|p| p.pill == Some(id))
+            .is_none_or(|p| self.enabled(p.key))
+    }
+}
+
+impl Desktop {
+    pub fn sync_plugins(&mut self) -> bool {
+        let mut changed = self.cfg.enabled(SPOTIFY.key) && self.poll_spotify();
+        let running = self.overlay && self.writable && !cfg!(test);
+        let voice = running
+            && self.cfg.pill_active("discord")
+            && self.cfg.enabled("discordLink")
+            && !self.suppressed("discord");
+        changed |= self
+            .discord
+            .sync(voice, self.panel == "discord", self.cfg.text("discordApp"));
+
+        let wanted = running
+            && self.cfg.enabled(GMAIL.key)
+            && (self.gmail.interactive()
+                || self.cfg.pill_active("gmail") && !self.suppressed("gmail"));
+        if wanted {
+            if self.cfg.enabled("gmailLink") {
+                self.gmail.resume(self.cfg.text("gmailApp"));
+            }
+            let interactive = self.gmail.interactive();
+            if self.gmail.poll() {
+                self.remember_gmail(self.gmail.remembered());
+                if interactive && self.panel == "settings" {
+                    self.banner(self.gmail.message());
+                }
+                changed = true;
+            }
+        } else if self.gmail.busy() || self.gmail.connected() {
+            self.gmail.pause();
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn stop_plugin(&mut self, key: &str) {
+        if self.cfg.enabled(key) {
+            return;
+        }
+        if key == SPOTIFY.key {
+            self.player.leave();
+            self.player.spotify = Default::default();
+            if self.media.spotify_only() {
+                self.media.select_spotify(false);
+                self.track = self.media.current();
+            }
+        } else if key == DISCORD.key {
+            self.discord = Default::default();
+        } else if key == GMAIL.key {
+            self.gmail.pause();
+        } else if key == LOCAL.key {
+            self.feeds.clear();
+        }
+    }
+
+    fn remember_gmail(&mut self, remembered: bool) {
+        if self.cfg.enabled("gmailLink") != remembered {
+            self.cfg.toggle("gmailLink");
+            self.settings_search = Default::default();
+            self.changed = true;
+        }
+    }
+
+    pub fn gmail_action(&mut self, action: &str) -> Result<(), &'static str> {
+        let settings = self.panel == "settings";
+        match action {
+            "disconnect" if settings => {
+                self.remember_gmail(false);
+                self.gmail.disconnect()?;
+                self.banner("Disconnected on this PC. Revoke access in your Google Account.");
+            }
+            "console" if settings => {
+                if !gmail::open_console() {
+                    return Err("Could not open Google Cloud.");
+                }
+            }
+            _ if !self.cfg.enabled(GMAIL.key) => return Err("Enable Gmail under Plugins first."),
+            "connect" if settings => {
+                if !self.overlay || !self.writable || cfg!(test) {
+                    return Err("Use installed Glass with writable settings to connect Gmail.");
+                }
+                if !self.cfg.pill_active("gmail") {
+                    return Err("Show the Gmail pill on a display under Pills first.");
+                }
+                self.gmail.connect(self.cfg.text("gmailApp"))?;
+                self.banner(self.gmail.message());
+            }
+            "refresh" if self.panel == "gmail" => self.gmail.refresh()?,
+            "inbox" if self.panel == "gmail" => {
+                if !gmail::open_inbox() {
+                    return Err("Could not open Gmail.");
+                }
+                self.open("");
+            }
+            _ => return Err("This Gmail action is unavailable."),
+        }
+        Ok(())
+    }
+
+    pub fn feed_action(&mut self, action: &str, id: &str) -> Result<(), String> {
+        if !self.cfg.custom_pill(id).is_some_and(|p| p.uses_feed()) {
+            return Err("Choose a pill that uses local data.".into());
+        }
+        if !self.writable && action != "copyFeed" {
+            return Err("Pairing changes require writable settings.".into());
+        }
+        let current = self.cfg.feed_key(id);
+        if action == "unpairFeed" && current.is_some() {
+            self.cfg.set_feed_key(id, None);
+            self.feeds.retain(|(key, _)| Some(*key) != current);
+            self.changed = true;
+            self.banner("Unpaired. The helper and its file are unchanged.");
+            return Ok(());
+        }
+        if !self.cfg.enabled(LOCAL.key) {
+            return Err("Enable Local pill data under Plugins first.".into());
+        }
+        let key = match (action, current) {
+            ("pairFeed", None) => pill_feed::new_id()?,
+            ("copyFeed", Some(key)) => key,
+            _ => return Err("Check the current pairing and try again.".into()),
+        };
+        let path = pill_feed::location(key)?;
+        if !clipboard::copy_selection(path.to_str().ok_or("Cannot copy this folder name.")?) {
+            return Err("Could not copy the path. The pairing is unchanged.".into());
+        }
+        if current.is_none() {
+            self.cfg.set_feed_key(id, Some(key));
+            self.changed = true;
+        }
+        self.banner("Path copied. Give it to your local helper.");
+        Ok(())
+    }
+
+    pub fn pill_snapshot(&self, id: &str) -> Option<&Snapshot> {
+        if self.feeds.is_empty() || !self.cfg.enabled(LOCAL.key) {
+            return None;
+        }
+        let pair = self.cfg.feed_key(id)?;
+        self.feeds
+            .iter()
+            .find(|(key, _)| *key == pair)
+            .map(|(_, value)| value)
+    }
+}

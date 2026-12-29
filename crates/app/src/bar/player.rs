@@ -1,10 +1,7 @@
 //! Intrinsic widths and content placement for the shared media and alert pill.
 use super::{revision, track_revision, visible_track};
 use crate::{desktop::Desktop, panels::player};
-use glass_platform::{
-    sources::{Track, is_spotify},
-    text_width,
-};
+use glass_platform::{sources::Track, text_width};
 use glass_ui::view::{Effect, Rect, View};
 
 // Measure to the visible speaker, not the outer edge of its hit target.
@@ -47,9 +44,11 @@ fn title_limit(controls: bool, screen: f32) -> f32 {
     }
 }
 
-fn strip_width(track: &Track, controls: bool) -> f32 {
+fn strip_width(track: &Track, controls: bool, compact: bool) -> f32 {
     if track.volume_only() {
         5. + 26. - SPEAKER_EDGE
+    } else if controls && compact {
+        60.
     } else if controls {
         CONTROL_STRIP
     } else {
@@ -74,7 +73,11 @@ impl Pill {
         } else {
             "pillHeight"
         };
-        let side = (d.cfg.number(height) as f32 - 7.).min(31.);
+        let side = if d.cfg.afterglow() {
+            d.cfg.number(height) as f32 * 44. / 72.
+        } else {
+            (d.cfg.number(height) as f32 - 7.).min(31.)
+        };
         let timer = d.home.timer();
         let track = visible_track(d);
         let controls = track.is_some_and(|t| !t.volume_only() && d.cfg.enabled("spotify"));
@@ -97,8 +100,12 @@ impl Pill {
                 + text_width(timer_label(d.home.focus(), *paused), 13., false)
         } else if let Some(track) = track {
             let (title, artist) = player::metadata(track);
-            let lines = lines_width(title, artist).min(title_limit(controls, screen));
-            side + 10. + lines + strip_width(track, controls)
+            let lines = if d.cfg.compact_layout() && controls {
+                55.
+            } else {
+                lines_width(title, artist).min(title_limit(controls, screen))
+            };
+            side + 10. + lines + strip_width(track, controls, d.cfg.compact_layout())
         } else if d.cfg.enabled("media") {
             IDLE_STRIP
         } else {
@@ -109,7 +116,9 @@ impl Pill {
         let width = pill_width(d.cfg.number("pillWidth"), total, controls);
         // Keep the artwork and buttons usable at the smallest manual width.
         let minimum = track
-            .map_or(98., |t| side + 10. + 20. + strip_width(t, controls))
+            .map_or(98., |t| {
+                side + 10. + 20. + strip_width(t, controls, d.cfg.compact_layout())
+            })
             .min(inner);
         let pad = inset.min((width - minimum).max(0.) / 2.);
         Self {
@@ -240,31 +249,28 @@ impl Pill {
         let controls = !track.volume_only() && d.cfg.enabled("spotify");
         let side = self.side;
         let art = row.at(0., (row.height - side) / 2., side, side);
-        if track.volume_only()
-            && let Some(index) = d.apps.position("Discord")
-        {
-            v.app_icon(art, -(index as isize) - 1, "Discord");
-        } else if let Some(bytes) = &track.artwork {
-            v.photo(art, bytes.clone(), 9., 1., 0.5)
+        let compact = controls && d.cfg.compact_layout();
+        if compact && v.over(art) {
+            v.icon(art, speaker_glyph(d), 16., v.ink);
         } else {
-            v.icon(art, '\u{E8D6}', 18., v.accent_text())
+            player::media_image(v, art, track, &d.cfg);
         }
-        if controls && is_spotify(&track.source) {
-            let badge = art.at(side - 11., side - 13., 15., 15.);
-            v.rect(badge, 7.5, 0x142118, 1.);
-            if let Some(index) = d.apps.position("Spotify") {
-                v.app_icon(badge.inset(1.), -(index as isize) - 1, "Spotify");
-            } else {
-                v.icon(badge, '\u{E8D6}', 10., 0x1ed760);
-            }
+        if compact {
+            v.button_hit(art, "speaker", 7.);
         }
-        let x = side + 10.;
-        let space = row.width - x - strip_width(track, controls);
+        let x = side + if compact { 8. } else { 10. };
+        let space = row.width - x - strip_width(track, controls, d.cfg.compact_layout());
         let width = space.clamp(0., title_limit(controls, v.width));
         let (first, second) = lines(row.at(x, 0., width, row.height));
         let (title, artist) = player::metadata(track);
-        v.media_title(first, title, 13.);
-        v.text(second, artist, 11.5, v.dim, false);
+        v.media_title(first, title, if compact { 11. } else { 13. });
+        v.text(
+            second,
+            artist,
+            if compact { 10. } else { 11.5 },
+            v.dim,
+            false,
+        );
         if controls || track.volume_only() {
             transport(d, v, row, track);
         } else {
@@ -376,36 +382,49 @@ fn lines(r: Rect) -> (Rect, Rect) {
     )
 }
 
-fn transport(d: &Desktop, v: &mut View, r: Rect, track: &Track) {
+fn speaker_glyph(d: &Desktop) -> char {
     let muted = d
         .player_volume()
         .is_some_and(|vol| vol.muted || vol.percent == 0);
-    let speaker = (
-        "speaker",
-        if muted { '\u{E74F}' } else { '\u{E767}' },
-        15.,
-        true,
-    );
+    if muted { '\u{E74F}' } else { '\u{E767}' }
+}
+
+fn transport(d: &Desktop, v: &mut View, r: Rect, track: &Track) {
+    let compact = d.cfg.compact_layout() && !track.volume_only();
+    let speaker = ("speaker", speaker_glyph(d), 15., true);
+    let offsets = if compact {
+        [60., 40., 20., 0.]
+    } else {
+        [107., 81., 55., 26.]
+    };
     for ((cmd, glyph, size, enabled), offset) in player::transport(track)
         .into_iter()
         .chain([speaker])
-        .zip([107., 81., 55., 26.])
+        .zip(offsets)
     {
-        if track.volume_only() && cmd != "speaker" {
+        if track.volume_only() && cmd != "speaker" || compact && cmd == "speaker" {
             continue;
         }
-        let b = r.at(
-            r.width + SPEAKER_EDGE - offset,
-            r.height / 2. - 13.,
-            26.,
-            26.,
-        );
+        let edge = if compact { 20. } else { 26. };
+        let right = if compact {
+            r.width + 3.
+        } else {
+            r.width + SPEAKER_EDGE
+        };
+        let b = r.at(right - offset, (r.height - edge) * 0.5, edge, edge);
+        let size = if compact { size * 0.8 } else { size };
         let hover = v.fade(cmd, v.over(b));
         let ink = if !enabled {
             glass_ui::style::mix(v.base, v.dim, 0.55)
         } else if cmd == "play" {
-            v.rect(b, 13., v.ink, 1.);
-            v.base
+            player::play_face(
+                v,
+                b,
+                track,
+                d.home.seek_preview,
+                d.cfg.enabled("mediaProgress"),
+                hover,
+            )
         } else {
             v.rect(
                 b,

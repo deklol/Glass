@@ -1,5 +1,6 @@
 pub(crate) mod chatgpt;
 pub(crate) mod discord;
+pub(crate) mod gmail;
 mod guide;
 pub(crate) mod history;
 pub mod home;
@@ -80,7 +81,7 @@ impl PageSize {
 }
 
 fn page_size(d: &Desktop, nominal: f32, margin: f32) -> PageSize {
-    PageSize::fit(d.size, d.cfg.number("scale"), nominal, margin)
+    PageSize::fit(d.size, d.cfg.display_scale(d.display), nominal, margin)
 }
 
 fn page_zoom(d: &Desktop, nominal: f32) -> f32 {
@@ -103,6 +104,7 @@ pub(crate) fn placement(d: &Desktop, v: &View) -> (Rect, Effect, f32) {
         }
         "settings" => (880., 620., None),
         "chatgpt" => (chatgpt::SIZE.0, chatgpt::SIZE.1, Some("chatgpt")),
+        "gmail" => (374., 190., Some("gmail")),
         "discord" => (384., discord::height(d), Some("discord")),
         "hardware" => (478., 566., Some("hardware")),
         "gaming" => (500., 576., None),
@@ -129,8 +131,9 @@ pub(crate) fn placement(d: &Desktop, v: &View) -> (Rect, Effect, f32) {
     };
     let owner = d.panel_source.or(owner);
     let anchor = owner.and_then(|k| d.panel_rect(k).or_else(|| d.panel_rect("apps")));
-    let floating =
-        d.cfg.enabled("floating") || d.panel.starts_with("widget:") || d.panel == "discord";
+    let floating = d.cfg.enabled("floating")
+        || d.panel.starts_with("widget:")
+        || matches!(d.panel.as_str(), "discord" | "gmail");
     let margin = match anchor {
         None => 90.,
         Some(a) if floating => 36. + a.height,
@@ -203,8 +206,12 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
             v.glass(
                 r,
                 24.,
-                minimum.max(d.cfg.number("tint") as f32 / 100.),
-                d.shadow(),
+                if d.cfg.afterglow() && d.cfg.number("tint") == 89 {
+                    0.93
+                } else {
+                    minimum.max(d.cfg.number("tint") as f32 / 100.)
+                },
+                d.cfg.pane_shadow() as f32 / 100.,
             );
         }
         if let Some(model) = v.layers.last_mut() {
@@ -226,6 +233,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
             d.max_scroll = 0.;
             match d.panel.as_str() {
                 "settings" => preferences::draw(d, v, r),
+                "gmail" => gmail::panel(d, v, r),
                 "discord" => d.max_scroll = discord::panel(d, v, r),
                 "chatgpt" => {
                     d.max_scroll = d.chatgpt.draw(v, r, d.scroll, d.apps.position("ChatGPT"));

@@ -76,10 +76,7 @@ impl Scope {
         let Some(display) = display else {
             return screen_filter(cfg).map_or(Self::All, Self::Role);
         };
-        if cfg.enabled("both")
-            && (cfg.text("screenMode") == "Only its own"
-                || !display.primary && cfg.text("screenMode") == "All on main")
-        {
+        if cfg.enabled("both") && cfg.local_windows(display) {
             Self::Display(display.id)
         } else {
             Self::All
@@ -201,7 +198,9 @@ fn geometry(
     let mut parts = Vec::new();
     let tray = d.tray_count();
     for id in cfg.visible_order(tray > 0) {
-        if (id == "chatgpt" && !d.codex_running) || d.suppressed(id) || !cfg.shows_pill(id, primary)
+        if (id == "chatgpt" && !d.codex_running)
+            || d.suppressed(id)
+            || !cfg.visible_on(id, d.display, primary)
         {
             continue;
         }
@@ -210,6 +209,7 @@ fn geometry(
             "memory" | "cpu" | "disk" | "network" => meters.width(d, id, pad),
             "hardware" => d.monitor.pill_width(pad),
             "chatgpt" => d.chatgpt.pill_width(num("size"), pad),
+            "gmail" => 72. + 2. * pad,
             "discord" => crate::panels::discord::pill_width(d, num("size"), pad),
             "pill" => pill.width,
             "status" => status.width(false),
@@ -229,7 +229,7 @@ fn geometry(
         };
         parts.push((id.to_owned(), w, h));
     }
-    fit(parts, cfg, view, status.width(true))
+    fit(parts, cfg, view, status.width(true), d.display)
 }
 
 fn screen_time(d: &Desktop) -> String {
@@ -242,22 +242,26 @@ fn fit(
     cfg: &crate::settings::Settings,
     view: &View,
     compact_status: f32,
+    display: Option<glass_platform::Display>,
 ) -> Vec<(String, Rect)> {
     let (width, height) = (view.width, view.height);
     let num = |key| cfg.number(key) as f32;
     let gap = num("spacing");
     let avail = (width - 16.).max(1.);
-    let target = num("scale") / 100.;
+    let target = cfg.display_scale(display) as f32 / 100.;
     let minimum = target.min(0.84);
     let total =
         |parts: &[(String, f32, f32)]| (parts.iter().map(|p| p.1 + gap).sum::<f32>() - gap).max(1.);
     // Keep portraits and the overflow circle intact. Only the text lane can shrink.
     let over = (total(&parts) - avail / target).max(0.);
-    if let Some(voice) = parts.iter_mut().find(|p| p.0 == "discord") {
+    if let Some(voice) = parts.iter_mut().find(|p| p.0 == "discord")
+        && voice.1 > 190.
+    {
         let floor = (190. + 2. * num("padding")).min(voice.1);
         voice.1 = (voice.1 - over.min(crate::panels::discord::LABEL_SHRINK)).max(floor);
     }
     for id in crate::extensions::SLOTS.into_iter().rev().chain([
+        "gmail",
         "github",
         "screen",
         "wallpaper",
@@ -315,7 +319,7 @@ fn fit(
     } else {
         height - inset - h / 2.
     };
-    let mut x = match cfg.text("align") {
+    let mut x = match cfg.display_align(display) {
         "Left" => 8.,
         "Right" => width - w * zoom - 8.,
         _ => (width - w * zoom) / 2.,
@@ -413,7 +417,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
         Some(screen) => glass_platform::sources::has_other_screen().then_some(screen.primary),
         None => Some(d.cfg.text("role") != "Second screen"),
     };
-    let visible = |id| d.cfg.shows_pill(id, primary) && !d.suppressed(id);
+    let visible = |id| d.cfg.visible_on(id, d.display, primary) && !d.suppressed(id);
     let launcher_visible = visible("apps");
     let apps = if launcher_visible {
         launcher_items(
@@ -432,7 +436,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
     };
     let inset = d.cfg.number("padding") as f32;
     let status = if visible("status") {
-        Status::new(&d.time, d.cfg.text("clock"), inset)
+        Status::new(&d.time, d.cfg.text("clock"), inset, d.cfg.compact_layout())
     } else {
         Status::default()
     };
@@ -453,9 +457,9 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
     );
     // With every pill hidden, keep its display controls reachable.
     if d.bar.is_empty()
-        && d.cfg
-            .visible_order(d.tray_count() > 0)
-            .all(|id| !d.cfg.shows_pill(id, None) || (id == "chatgpt" && !d.codex_running))
+        && d.cfg.visible_order(d.tray_count() > 0).all(|id| {
+            !d.cfg.visible_on(id, d.display, primary) || (id == "chatgpt" && !d.codex_running)
+        })
     {
         let edge = (d.cfg.number("edge") as f32).max(2.);
         let y = if d.top() { edge } else { v.height - edge - 32. };
@@ -507,6 +511,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
             "hardware" => "hardware".into(),
             "chatgpt" => "openChatGPT".into(),
             "discord" => "openDiscord".into(),
+            "gmail" => "openGmail".into(),
             "tray" => "trayQuick".into(),
             "status" => "clockHome".into(),
             _ if cfg.custom_pill(name).is_some() => format!("customPill:{name}"),
@@ -570,6 +575,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
             "status" => v.page(r, scale, |v, r| status.draw(d, v, r)),
             "pill" => v.page(r, scale, |v, r| pill.draw(d, v, r)),
             "hardware" => v.page(r, scale, |v, r| d.monitor.pill(v, r, inset)),
+            "gmail" => v.page(r, scale, |v, r| crate::panels::gmail::pill(d, v, r, inset)),
             "discord" => v.page(r, scale, |v, r| {
                 crate::panels::discord::pill(d, v, r, inset)
             }),
@@ -608,7 +614,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
                 }
             }
             _ if let Some(custom) = cfg.custom_pill(name) => {
-                v.page(r, scale, |v, r| custom.draw(d, v, r));
+                v.page(r, scale, |v, r| custom.draw(d, v, r, d.pill_snapshot(name)));
             }
             _ => {}
         }
@@ -708,7 +714,13 @@ fn launcher(
         };
         let icon = Rect::new(x - edge / 2., mid - edge / 2., edge, edge);
         if let Some(active) = marker {
-            let indicator = if active { 15. } else { 4. } * scale;
+            let indicator = if active && cfg.afterglow() {
+                20.
+            } else if active {
+                15.
+            } else {
+                4.
+            } * scale;
             let marker = Rect::new(
                 x - indicator * 0.5,
                 r.y + r.height - 6. * scale,
@@ -823,7 +835,13 @@ mod tests {
             .zip([139., 140., 136., 177., 514., 310., 182.])
             .map(|(id, width)| (id, width, cfg.number("size") as f32))
             .collect();
-        let placed = fit(row, &cfg, &View::new(2560., 1440., (-1., -1.), false), 82.);
+        let placed = fit(
+            row,
+            &cfg,
+            &View::new(2560., 1440., (-1., -1.), false),
+            82.,
+            None,
+        );
         assert_eq!(placed.len(), 7);
         assert_eq!(placed[0].1, Rect::new(457., 1388., 139., 44.));
         assert_eq!(placed[4].1, Rect::new(1081., 1388., 514., 44.));
@@ -837,7 +855,13 @@ mod tests {
     fn packed_bar_preserves_five_discord_avatars_and_a_readable_caption() {
         let cfg = crate::settings::Settings::default();
         let row = vec![("apps".into(), 640., 44.), ("discord".into(), 360., 44.)];
-        let placed = fit(row, &cfg, &View::new(960., 600., (-1., -1.), false), 82.);
+        let placed = fit(
+            row,
+            &cfg,
+            &View::new(960., 600., (-1., -1.), false),
+            82.,
+            None,
+        );
         let voice = placed[1].1;
         let logical_width = voice.width * 44. / voice.height;
         assert!((logical_width - 346.).abs() < 0.001);
@@ -851,7 +875,13 @@ mod tests {
         cfg.set_text("position", "Top");
         cfg.set_number("scale", 125);
         let row = vec![("apps".into(), 52., 44.), ("pill".into(), 180., 62.)];
-        let placed = fit(row, &cfg, &View::new(800., 600., (-1., -1.), false), 82.);
+        let placed = fit(
+            row,
+            &cfg,
+            &View::new(800., 600., (-1., -1.), false),
+            82.,
+            None,
+        );
         assert_eq!(placed[0].1, Rect::new(492., 21.25, 65., 55.));
         assert_eq!(placed[1].1, Rect::new(567., 10., 225., 77.5));
     }
@@ -862,7 +892,7 @@ mod tests {
             let mut cfg = crate::settings::Settings::default();
             let mut view = View::new(width, height, (-1., -1.), false);
             let row = |cfg: &crate::settings::Settings, v: &View| {
-                fit(vec![("apps".into(), 300., 44.)], cfg, v, 82.)[0].1
+                fit(vec![("apps".into(), 300., 44.)], cfg, v, 82., None)[0].1
             };
             view.reserved = (0., 48.);
             let r = row(&cfg, &view);
@@ -891,6 +921,7 @@ mod tests {
                 &cfg,
                 &View::new(width, 600., (-1., -1.), false),
                 82.,
+                None,
             )
         };
         assert_eq!(at(840.)[1].0, "pill");

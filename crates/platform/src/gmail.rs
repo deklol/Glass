@@ -1,0 +1,325 @@
+//! Opt-in Gmail unread count. The application drives poll while a consumer
+//! is visible. There is no resident thread, notification relay or message cache.
+mod account;
+
+use crate::{
+    public_web::{GMAIL_INBOX, GOOGLE_CLIENTS, open_account_link},
+    service_web::{
+        GMAIL_LIMIT, GMAIL_REVOKED, NETWORK, TIMEOUT,
+        vault::{GMAIL, commit},
+    },
+};
+use account::{Login, Session, Update};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+type Outcome<T> = Result<T, &'static str>;
+const INVALID: &str = "Unexpected Gmail response.";
+const SIGN_IN: &str = "Connect Gmail to see the unread count.";
+const INTERVAL: Duration = Duration::from_secs(120);
+
+pub fn valid_client_id(id: &str) -> bool {
+    let Some(key) = id.strip_suffix(".apps.googleusercontent.com") else {
+        return false;
+    };
+    let (project, suffix) = key
+        .split_once('-')
+        .map_or((key, None), |(p, s)| (p, Some(s)));
+    id.len() <= 192
+        && !project.is_empty()
+        && project.bytes().all(|b| b.is_ascii_digit())
+        && suffix.is_none_or(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        })
+}
+
+pub fn open_inbox() -> bool {
+    open_account_link(GMAIL_INBOX)
+}
+
+pub fn open_console() -> bool {
+    open_account_link(GOOGLE_CLIENTS)
+}
+
+struct Job {
+    cancel: Arc<AtomicBool>,
+    interactive: bool,
+    thread: JoinHandle<Outcome<Update>>,
+}
+
+impl Job {
+    fn cancel(self) {
+        self.cancel.store(true, Ordering::Release);
+        self.thread.thread().unpark();
+    }
+}
+
+#[derive(Default)]
+pub struct Gmail {
+    client: String,
+    session: Option<Session>,
+    job: Option<Job>,
+    unread: Option<u32>,
+    remembered: bool,
+    next: Option<Instant>,
+    failures: u8,
+    message: &'static str,
+}
+
+impl Gmail {
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    pub fn interactive(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| job.interactive)
+    }
+
+    pub fn connected(&self) -> bool {
+        self.session.as_ref().is_some_and(Session::active)
+    }
+
+    pub fn remembered(&self) -> bool {
+        self.remembered
+    }
+
+    pub fn unread(&self) -> Option<u32> {
+        self.unread.filter(|_| self.connected())
+    }
+
+    pub fn message(&self) -> &'static str {
+        self.message
+    }
+
+    /// Only a user action can create a listener or open a browser.
+    pub fn connect(&mut self, client_id: &str) -> Outcome<()> {
+        let id = client_id.trim();
+        if !valid_client_id(id) {
+            return Err("Enter the Google Desktop app client ID.");
+        }
+        if self.busy() {
+            return Err("A Gmail request is still finishing.");
+        }
+        if (self.remembered || self.connected()) && !self.client.is_empty() && id != self.client {
+            return Err("Disconnect Gmail before changing client ID.");
+        }
+        let (login, url) = Login::prepare(id)?;
+        self.start(id.to_owned(), Some(login))?;
+        if !open_account_link(&url) {
+            self.cancel();
+            return Err("Could not open the Google sign-in page.");
+        }
+        self.message = "Approve Gmail label access in your browser.";
+        Ok(())
+    }
+
+    fn start(&mut self, client: String, login: Option<Login>) -> Outcome<()> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let current = self.session.clone();
+        let interactive = login.is_some();
+        let id = client.clone();
+        let thread = thread::Builder::new()
+            .name("gmail".into())
+            .spawn(move || account::check(&id, login, current, &flag))
+            .map_err(|_| "Could not start the Gmail worker.")?;
+        self.client = client;
+        self.next = None;
+        self.job = Some(Job {
+            cancel,
+            interactive,
+            thread,
+        });
+        Ok(())
+    }
+
+    pub fn resume(&mut self, client_id: &str) {
+        // Resume only an uninitialised or paused client. A permanent error
+        // stays idle until a manual retry, regardless of frame rate.
+        if !self.client.is_empty()
+            || self.busy()
+            || self.next.is_some()
+            || !valid_client_id(client_id)
+        {
+            return;
+        }
+        self.client = client_id.to_owned();
+        self.remembered = true;
+        if let Err(error) = self.refresh() {
+            self.failure(error);
+        }
+    }
+
+    pub fn refresh(&mut self) -> Outcome<()> {
+        if self.busy() {
+            return Err("A Gmail request is still finishing.");
+        }
+        if self.client.is_empty() || (!self.connected() && !self.remembered) {
+            return Err(SIGN_IN);
+        }
+        self.start(self.client.clone(), None)?;
+        self.message = "Checking Gmail…";
+        Ok(())
+    }
+
+    pub fn poll(&mut self) -> bool {
+        if let Some(job) = self.job.take_if(|job| job.thread.is_finished()) {
+            let result = job.thread.join().unwrap_or(Err("Gmail worker stopped."));
+            match result {
+                Ok(update) => self.accept(update),
+                Err(error) if job.interactive => self.message = error,
+                Err(error) => self.failure(error),
+            }
+            return true;
+        }
+        if !self.busy() && self.next.is_some_and(|time| time <= Instant::now()) {
+            if let Err(error) = self.refresh() {
+                self.failure(error);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn accept(&mut self, update: Update) {
+        self.remembered = update.session.remembered;
+        self.session = Some(update.session);
+        match update.count {
+            Ok(count) => {
+                self.unread = Some(count);
+                self.failures = 0;
+                self.next = Some(Instant::now() + INTERVAL);
+                self.message = if self.remembered {
+                    "Connected to Gmail."
+                } else {
+                    "Connected for this session only."
+                };
+            }
+            Err(error) => self.failure(error),
+        }
+    }
+
+    fn failure(&mut self, error: &'static str) {
+        if matches!(error, GMAIL_REVOKED | SIGN_IN) {
+            self.remembered = false;
+            self.session = None;
+        }
+        self.unread = None;
+        self.message = error;
+        self.next = matches!(error, NETWORK | TIMEOUT | GMAIL_LIMIT).then(|| {
+            let wait = INTERVAL * (1 << self.failures.min(4));
+            self.failures = self.failures.saturating_add(1);
+            Instant::now() + wait
+        });
+    }
+
+    fn cancel(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.cancel();
+        }
+    }
+
+    pub fn pause(&mut self) {
+        self.cancel();
+        self.client.clear();
+        self.next = None;
+        self.session = None;
+        self.unread = None;
+        self.failures = 0;
+        self.message = if self.remembered {
+            "Gmail paused."
+        } else {
+            SIGN_IN
+        };
+    }
+
+    /// Removal works even if no Gmail pill is visible or the token expired.
+    pub fn disconnect(&mut self) -> Outcome<()> {
+        self.pause();
+        self.remembered = false;
+        self.message = "Disconnected.";
+        commit(&AtomicBool::new(false), || GMAIL.clear()).inspect_err(|&error| self.message = error)
+    }
+}
+
+impl Drop for Gmail {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const ID: &str = "123456789012-example.apps.googleusercontent.com";
+
+    #[test]
+    fn public_id_is_a_single_field_and_invalid_ids_never_start_io() {
+        assert!(valid_client_id(ID));
+        let mut gmail = Gmail::default();
+        for input in [
+            "",
+            "id",
+            ".apps.googleusercontent.com",
+            "12-.apps.googleusercontent.com",
+            "1&scope=mail.apps.googleusercontent.com",
+            "1-user.apps.googleusercontent.com/extra",
+            "123\n.apps.googleusercontent.com",
+            &"0".repeat(193),
+        ] {
+            assert!(gmail.connect(input).is_err());
+            gmail.resume(input);
+            assert!(!gmail.busy() && !gmail.connected());
+        }
+        assert_eq!(gmail.refresh(), Err(SIGN_IN));
+    }
+
+    #[test]
+    fn transient_failures_back_off_and_hidden_pills_stop_work() {
+        let mut gmail = Gmail::default();
+        gmail.client.push_str(ID);
+        gmail.remembered = true;
+        gmail.unread = Some(99);
+        let before = Instant::now();
+        gmail.failure(NETWORK);
+        assert!(gmail.next.unwrap() >= before + INTERVAL);
+        assert_eq!(gmail.unread, None);
+        gmail.failure(GMAIL_LIMIT);
+        assert!(gmail.next.unwrap() >= before + INTERVAL * 2);
+        gmail.resume(ID);
+        assert!(!gmail.busy() && !gmail.poll());
+        gmail.pause();
+        assert!(gmail.remembered() && gmail.next.is_none() && !gmail.poll());
+        gmail.client.push_str(ID);
+        gmail.failure(crate::service_web::GMAIL_ACCESS);
+        gmail.resume(ID);
+        assert!(gmail.next.is_none() && !gmail.busy());
+        gmail.failure(GMAIL_REVOKED);
+        assert!(!gmail.remembered() && !gmail.connected());
+    }
+
+    #[test]
+    fn a_late_worker_cannot_reactivate_a_paused_pill() {
+        let mut gmail = Gmail::default();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        gmail.job = Some(Job {
+            cancel: cancelled.clone(),
+            interactive: true,
+            thread: thread::spawn(|| Err("Late response")),
+        });
+        assert!(gmail.interactive());
+        gmail.pause();
+        assert!(!gmail.interactive());
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(!gmail.poll() && !gmail.busy() && gmail.unread().is_none());
+        assert_ne!(gmail.message(), "Late response");
+    }
+}

@@ -10,8 +10,10 @@ pub mod discord;
 mod drawing;
 pub mod files;
 pub mod gaming;
+pub mod gmail;
 pub mod guardian;
 pub mod hardware;
+pub mod pill_feed;
 pub mod player;
 pub mod public_web;
 mod service_web;
@@ -27,7 +29,7 @@ pub mod wallpaper;
 mod window;
 
 use std::{mem::size_of, process::ExitCode};
-pub use window::{Display, GlowSource, Host, Overlay};
+pub use window::{Display, GlowSource, Host, Monitor, Overlay};
 use windows::UI::ViewManagement::{UIColorType, UISettings};
 
 use windows::{

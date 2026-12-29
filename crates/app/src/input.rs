@@ -155,6 +155,7 @@ impl Desktop {
     pub(crate) fn open(&mut self, panel: &str) {
         self.review_removal = false;
         self.selected_pill = None;
+        self.selected_display = None;
         if panel == "settings" && self.panel != panel {
             self.sign_in.refresh();
         }
@@ -202,7 +203,7 @@ impl Desktop {
         self.home.seek_preview = None;
         self.pressed = None;
         self.panel = panel.into();
-        if panel == "player" {
+        if panel == "player" && self.cfg.enabled(crate::plugins::SPOTIFY.key) {
             self.player
                 .enter(self.media.spotify_only() && !self.local.active());
         }
@@ -244,6 +245,25 @@ impl Desktop {
             return true;
         }
         self.field.clear();
+        if key == "gmailApp" {
+            let value = self.draft.value.trim();
+            if self.cfg.text(&key) == value {
+                return true;
+            }
+            if self.cfg.enabled("gmailLink") || self.gmail.busy() || self.gmail.connected() {
+                self.banner("Disconnect Gmail before changing its client ID.");
+                return false;
+            }
+            if !value.is_empty() && !glass_platform::gmail::valid_client_id(value) {
+                self.banner(
+                    "Use the public Desktop app client ID ending in .apps.googleusercontent.com.",
+                );
+                return false;
+            }
+            self.cfg.set_text(&key, value);
+            self.changed = true;
+            return true;
+        }
         if matches!(key.as_str(), "discordApp" | "spotifyApp") {
             let value = self.draft.value.trim();
             if self.cfg.text(&key) == value {
@@ -790,6 +810,14 @@ impl Desktop {
                 self.open(if self.panel == key { "" } else { key });
             }
             "gaming" => self.changed |= self.gaming.command(arg, &self.cfg),
+            "openGmail" if self.cfg.pill_active("gmail") => {
+                self.open(if self.panel == "gmail" { "" } else { "gmail" });
+            }
+            "gmail" if matches!(self.panel.as_str(), "settings" | "gmail") => {
+                if let Err(reason) = self.gmail_action(arg) {
+                    self.banner(reason);
+                }
+            }
             "openDiscord" if self.cfg.pill_active("discord") => {
                 self.open(if self.panel == "discord" {
                     ""
@@ -799,13 +827,16 @@ impl Desktop {
             }
             "accounts" if matches!(self.panel.as_str(), "settings" | "player" | "guide") => {
                 match arg {
-                    "spotify" | "discord" if !glass_platform::player::open_guide(arg) => {
+                    "spotify" | "discord" | "gmail" if !glass_platform::player::open_guide(arg) => {
                         self.banner("Open docs/accounts.html from the Glass release.");
                     }
                     "disconnect" if self.panel == "settings" => match self.disconnect_spotify() {
                         Ok(()) => self.banner("Spotify disconnected on this PC."),
                         Err(reason) => self.banner(reason),
                     },
+                    "library" if !self.cfg.enabled(crate::plugins::SPOTIFY.key) => {
+                        self.banner("Enable Spotify in Plugins first.")
+                    }
                     "library" => {
                         self.open("player");
                         let action = if self.cfg.enabled("spotifyLink")
@@ -830,7 +861,12 @@ impl Desktop {
             }
             "discord" if self.panel == "discord" || self.panel == "settings" => {
                 let arg = match (self.panel.as_str(), arg) {
-                    (_, "connect") if !self.cfg.shows_pill("discord", None) => return,
+                    (_, "connect")
+                        if self.cfg.enabled("island:discord")
+                            && !self.cfg.pill_active("discord") =>
+                    {
+                        return;
+                    }
                     ("settings", "connect" | "unlink") => arg,
                     ("settings", _) | ("discord", "unlink") => return,
                     ("discord", "cancel") if self.discord.snapshot().connecting => "unlink",
@@ -942,6 +978,15 @@ impl Desktop {
                     self.banner(message);
                 }
             }
+            "pairFeed" | "copyFeed" | "unpairFeed"
+                if self.panel == "settings"
+                    && self.selected_pill == Some(arg)
+                    && self.query.is_empty() =>
+            {
+                if let Err(reason) = self.feed_action(key, arg) {
+                    self.banner(reason);
+                }
+            }
             "removePill"
                 if self.panel == "settings"
                     && self.selected_pill == Some(arg)
@@ -953,6 +998,16 @@ impl Desktop {
                     self.command("settings:Pills");
                     self.banner("Pill removed. Your JSON file is unchanged.");
                 }
+            }
+            "editDisplay" if self.panel == "settings" && self.cfg.connected(arg) => {
+                self.command("settings:Displays");
+                self.selected_display = Some(arg.to_owned());
+            }
+            "resetDisplay"
+                if self.panel == "settings" && self.selected_display.as_deref() == Some(arg) =>
+            {
+                self.cfg.reset_display(arg);
+                self.changed = true;
             }
             "configurePill" => {
                 if let Some(id) = self.cfg.pill_id(arg) {
@@ -1003,7 +1058,7 @@ impl Desktop {
                     self.panel_bounds
                         .map_or(620., |r| r.height / self.panel_zoom)
                 } else {
-                    ((self.size.1 - 90.) / (self.cfg.number("scale") as f32 / 100.))
+                    ((self.size.1 - 90.) / (self.cfg.display_scale(self.display) as f32 / 100.))
                         .clamp(160., 620.)
                 };
                 self.nav_scroll = preferences::reveal_page(self.page, height, self.nav_scroll);
@@ -1035,6 +1090,9 @@ impl Desktop {
             }
             "toggle" => {
                 self.cfg.toggle(arg);
+                if crate::plugins::find(arg).is_some() {
+                    self.stop_plugin(arg);
+                }
                 self.changed = true
             }
             "resetOpacity" => {
@@ -1773,6 +1831,8 @@ impl Desktop {
                 self.command("clear")
             } else if self.panel == "player" && self.player.browsing_tracks() {
                 self.command("music:library")
+            } else if self.panel == "settings" && self.selected_display.is_some() {
+                self.command("settings:Displays");
             } else if self.panel == "settings" && self.selected_pill.is_some() {
                 self.command("allPills")
             } else if self.mixer_close.take().is_some() {
@@ -2654,6 +2714,100 @@ mod tests {
         d.notify("Glass", "hidden");
         assert!(d.toast.is_none());
         assert_eq!(d.notice.as_ref().unwrap().0, "hidden");
+    }
+
+    #[test]
+    #[ignore = "offscreen full bar and settings with synthetic monitor topology and no accounts"]
+    fn trial_afterglow_displays_plugins_and_media_actions() {
+        use glass_platform::{Display, Host, Monitor};
+        use glass_ui::view::{Afterglow, Application, Effect, Paint, View};
+        let mut d = Desktop::new();
+        d.cfg = crate::settings::Settings::default();
+        let screens = (1..=4)
+            .map(|id| Monitor {
+                display: Display {
+                    id,
+                    primary: id == 1,
+                },
+                name: format!("Display {id}"),
+                key: format!("{id:032x}"),
+                width: 2560,
+                height: 1440,
+            })
+            .collect::<Vec<_>>();
+        let key = &screens[2].key;
+        d.set_monitors(screens.clone());
+        let draw = |d: &mut Desktop| {
+            let mut v = View::new(2560., 1440., (-1., -1.), false);
+            v.collect_access = true;
+            d.draw(&mut v);
+            v
+        };
+        d.command("settings:Displays");
+        draw(&mut d);
+        for m in &screens {
+            assert!(
+                d.actions
+                    .iter()
+                    .any(|h| h.action == format!("editDisplay:{}", m.key))
+            );
+        }
+        d.command(&format!("editDisplay:{key}"));
+        draw(&mut d);
+        let select = format!("set:screen.{key}.align:Right");
+        assert!(d.actions.iter().any(|h| h.action == select));
+        d.command(&select);
+        assert_eq!(d.cfg.display_align(Some(screens[2].display)), "Right");
+        assert_eq!(d.cfg.display_align(Some(screens[3].display)), "Centre");
+        d.set_monitors(screens[..2].to_vec());
+        assert!(d.selected_display.is_none());
+        d.command("settings:Plugins");
+        draw(&mut d);
+        assert!(d.actions.iter().any(|h| h.action == "toggle:plugin.gmail"));
+        d.command("toggle:plugin.gmail");
+        d.command("settings:Accounts");
+        d.command("gmail:connect");
+        assert!(!d.gmail.busy());
+        d.command("toggle:plugin.spotify");
+        d.command("accounts:library");
+        assert_eq!(d.panel, "settings");
+        d.command("toggle:plugin.spotify");
+        d.command("set:theme:Afterglow");
+        let (id, _) = d
+            .cfg
+            .import_pill(crate::extensions::TEMPLATE.as_bytes())
+            .unwrap();
+        d.command("close");
+        let v = draw(&mut d);
+        for name in ["cpu", "apps", "pill", "status", "discord", "gmail", id] {
+            let layer = v
+                .layers
+                .iter()
+                .find(|l| l.key == format!("bar:{name}"))
+                .unwrap_or_else(|| panic!("missing {name}"));
+            assert!(matches!(layer.effect, Effect::Pill { .. }));
+            assert_eq!(layer.afterglow, Some(Afterglow::Pill));
+            assert!(layer.wave.is_some());
+            assert!(
+                layer
+                    .items
+                    .iter()
+                    .any(|i| matches!(i.paint, Paint::Fill(_,0x161619,a) if (a-0.89).abs()<0.001)),
+                "{name}"
+            );
+        }
+        d.command("openGmail");
+        draw(&mut d);
+        assert_eq!(d.panel, "gmail");
+        assert!(d.actions.iter().any(|h| h.action == "gmail:inbox"));
+        assert!(d.actions.iter().any(|h| h.action == "settings:Accounts"));
+        d.command("settings:Plugins");
+        d.command("toggle:plugin.gmail");
+        d.command("close");
+        draw(&mut d);
+        assert!(!d.actions.iter().any(|h| h.action == "openGmail"));
+        d.command("set:theme:Dark");
+        assert!(!d.cfg.compact_layout() && d.cfg.pill_active("network"));
     }
 
     #[test]

@@ -3,9 +3,8 @@
 use super::*;
 use glass_ui::view::{LauncherLens, Layer, Rect};
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DEVMODEW, ENUM_CURRENT_SETTINGS,
-    EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR, MONITORINFO, MONITORINFOEXW, RGN_ERROR,
-    RGN_OR, SetWindowRgn,
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, GetMonitorInfoW, HMONITOR, MONITORINFO,
+    RGN_ERROR, RGN_OR, SetWindowRgn,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,6 +38,7 @@ pub trait Host: Application {
     fn windowed(&mut self, reason: &str);
     fn warn(&mut self, reason: &str);
     fn reveal_edge(&self) -> Option<bool>;
+    fn set_monitors(&mut self, _monitors: Vec<Monitor>) {}
     fn bind_display(&mut self, display: Option<Display>);
     fn reset_backdrop(&mut self);
     fn can_follow_pointer(&self) -> bool;
@@ -60,7 +60,7 @@ pub(super) struct Screen {
     pub period: Option<Duration>,
 }
 
-fn surface_bounds(info: &MONITORINFO) -> RECT {
+pub(super) fn surface_bounds(info: &MONITORINFO) -> RECT {
     if crate::guardian::supervised_desktop() {
         info.rcMonitor
     } else {
@@ -86,10 +86,14 @@ fn project(bounds: RECT, (w, h): (f32, f32), (x, y): (f32, f32)) -> Option<(i32,
 
 impl Display {
     fn bounds(self) -> Option<RECT> {
-        crate::sources::screens()?
-            .into_iter()
-            .find(|(id, _)| id.0 as isize == self.id)
-            .map(|(_, info)| surface_bounds(&info))
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: Windows validates the borrowed handle, including after unplug.
+        unsafe { GetMonitorInfoW(HMONITOR(self.id as *mut _), &mut info) }
+            .as_bool()
+            .then(|| surface_bounds(&info))
     }
 
     pub fn screen_point(self, size: (f32, f32), point: (f32, f32)) -> Option<(i32, i32)> {
@@ -113,71 +117,6 @@ impl Display {
         };
         (left..right).contains(&point.x) && (top..bottom).contains(&point.y)
     }
-}
-
-// Read the configured mode only at enumeration or a topology change.
-fn display_period(display: HMONITOR) -> Option<Duration> {
-    let mut info = MONITORINFOEXW::default();
-    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    let mut mode = DEVMODEW {
-        dmSize: size_of::<DEVMODEW>() as u16,
-        ..Default::default()
-    };
-    // SAFETY: The extended struct starts with MONITORINFO. Both sized buffers
-    // stay live through the calls and the device name is terminated in bounds.
-    unsafe {
-        if !GetMonitorInfoW(display, &mut info.monitorInfo).as_bool()
-            || info.szDevice[0] == 0
-            || !info.szDevice.contains(&0)
-            || !EnumDisplaySettingsW(
-                windows::core::PCWSTR(info.szDevice.as_ptr()),
-                ENUM_CURRENT_SETTINGS,
-                &mut mode,
-            )
-            .as_bool()
-        {
-            return None;
-        }
-    }
-    let hz = mode.dmDisplayFrequency;
-    (24..=1000)
-        .contains(&hz)
-        .then(|| Duration::from_secs_f64(1. / f64::from(hz)))
-}
-
-pub(super) fn screens(all: bool) -> Result<Vec<Screen>> {
-    let mut screens: Vec<_> = crate::sources::screens()
-        .ok_or(E_FAIL)?
-        .into_iter()
-        .filter_map(|(id, m)| {
-            let primary = m.dwFlags & MONITORINFOF_PRIMARY != 0;
-            (primary || all).then_some(Screen {
-                display: Display {
-                    id: id.0 as isize,
-                    primary,
-                },
-                reserved: if crate::guardian::supervised_desktop() {
-                    (
-                        m.rcWork.top - m.rcMonitor.top,
-                        m.rcMonitor.bottom - m.rcWork.bottom,
-                    )
-                } else {
-                    (0, 0)
-                },
-                work: surface_bounds(&m),
-                period: display_period(id),
-            })
-        })
-        .collect();
-    screens.sort_by_key(|s| (!s.display.primary, s.work.left, s.work.top));
-    if !screens.first().is_some_and(|s| s.display.primary)
-        || screens
-            .iter()
-            .any(|s| s.work.left >= s.work.right || s.work.top >= s.work.bottom)
-    {
-        return Err(E_FAIL.into());
-    }
-    Ok(screens)
 }
 
 // The overlay's recovery chord is independent of Alt+Tab.

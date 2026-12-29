@@ -12,10 +12,10 @@ use glass_ui::{
 
 const ICONS: [char; PAGES.len()] = [
     '\u{E713}', '\u{E790}', '\u{ECA5}', '\u{E8A9}', '\u{E8A5}', '\u{E80F}', '\u{E721}', '\u{EA8F}',
-    '\u{E765}', '\u{E945}', '\u{E779}', '\u{E753}', '\u{EA18}', '\u{E946}',
+    '\u{E765}', '\u{E945}', '\u{E74C}', '\u{E779}', '\u{E753}', '\u{EA18}', '\u{E7F4}', '\u{E946}',
 ];
-const BRAND: f32 = 50.;
-const TAB: f32 = 38.;
+const BRAND: f32 = 48.;
+const TAB: f32 = 34.;
 
 #[derive(Default)]
 pub(crate) struct Search {
@@ -57,6 +57,9 @@ impl Session {
         session_status(&mut rows, self.writable, self.reduced_motion);
         for row in &mut rows {
             match row.key.as_str() {
+                "gmail:connect" if !self.desktop || !self.writable => {
+                    row.unavailable = Some("Use installed Glass with writable settings")
+                }
                 "clearWindows" if self.samples => row.unavailable = None,
                 "alertsOn" if self.alerts != Status::Off => {
                     row.unavailable = Some(if self.alerts == Status::Pending {
@@ -170,7 +173,9 @@ impl Search {
                         continue;
                     }
                     rows.extend(cfg.pill_rows(id).into_iter().filter(|row| {
-                        row.key != "allPills" && !row.key.starts_with("removePill:")
+                        row.key != "allPills"
+                            && !row.key.starts_with("removePill:")
+                            && !row.key.contains("Feed:")
                     }));
                 }
             }
@@ -331,7 +336,7 @@ fn navigation(v: &mut View, r: Rect, page: usize, scroll: f32, icon: &str) {
             && name.len() > 13
         {
             v.text(label.at(0., 3., label.width, 16.), first, 12., v.ink, false);
-            v.text(label.at(0., 19., label.width, 16.), last, 12., v.ink, false);
+            v.text(label.at(0., 17., label.width, 16.), last, 12., v.ink, false);
         } else {
             v.text(label, name, if narrow { 12. } else { 13. }, v.ink, false);
         }
@@ -423,6 +428,8 @@ pub fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
     } else if browsing {
         page = if let Some(id) = d.selected_pill {
             d.cfg.pill_rows(id)
+        } else if let Some(key) = d.selected_display.as_deref() {
+            d.cfg.display_rows(key, session.tray)
         } else {
             session.rows(&d.cfg, d.page)
         };
@@ -466,7 +473,8 @@ fn desktop_rows(rows: &mut Vec<Row>) {
             row.label = "Exit Glass".into();
             true
         }
-        "showTools" | "clearWindows" | "sampleShot" | "role" | "wallpaper" | "customWall" => false,
+        "showTools" | "clearWindows" | "sampleShot" | "role" | "both" | "wallpaper"
+        | "customWall" => false,
         "" if row.label == "Preview controls · F1" => false,
         "game" if row.kind == Kind::Action => false,
         "" if row.label == "Preview" => {
@@ -495,7 +503,7 @@ fn hint(row: &Row) -> Option<&'static str> {
     Some(match row.key.as_str() {
         "scale" => "Applies to the bar and menus",
         "discordApp" => "Public numeric ID only. Press Enter to save.",
-        "spotifyApp" => "Public ID only. Never paste a secret. Press Enter to save.",
+        "spotifyApp" | "gmailApp" => "Public ID only. Never paste a secret. Press Enter to save.",
         "changeStartup" => "Start automatically when you sign in to Windows.",
         "system:startup" => "Manage startup in Windows Settings, then reopen Glass settings.",
         "uninstall" => "Review how to restore Windows and remove Glass.",
@@ -542,6 +550,15 @@ fn hint(row: &Row) -> Option<&'static str> {
         }
         "screenMode" => {
             "Show all windows, show all on the primary display, or show each display’s own windows."
+        }
+        "afterglowLayout" => {
+            "Start with CPU, apps, media, voice and time. Use Pills to add more. Hover the clock for tray access and the media image for volume."
+        }
+        "mediaImage" => {
+            "Use the playing app’s icon or its artwork. Glass falls back to whichever is available."
+        }
+        "mediaProgress" => {
+            "Fill the play button as the song or video advances. Live streams with no duration stay plain."
         }
         "spotify" => "Show playback controls for Spotify, browsers and other media players.",
         "openReleases" => "Opens the private Glass repository in your browser.",
@@ -794,7 +811,7 @@ fn range_label(key: &str, value: i32) -> String {
         "seconds" => " sec",
         "scrollSpeed" => " px/s",
         "focus" => " min",
-        _ if key.starts_with("opacity:") => "%",
+        _ if key.starts_with("opacity:") || key.ends_with(".scale") => "%",
         _ => "px",
     };
     format!("{value}{unit}")
@@ -897,7 +914,7 @@ fn choice(v: &mut View, r: Rect, line: &Line<'_>, cfg: &Settings, items: &[&str]
                 let y = ((face.height - size) * 0.5).floor();
                 mark(v, face.at(x, y, size, size), item);
             } else if key == "palette" {
-                let shade = colours::sample(item, colours::light(cfg, v.system_light));
+                let shade = colours::sample(cfg, item, v.system_light);
                 v.rect(
                     face.at(7., (face.height - 10.) * 0.5, 10., 10.),
                     5.,

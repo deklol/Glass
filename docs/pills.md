@@ -1,5 +1,7 @@
 # Make a Glass pill
 
+For live text from an external app, see [Pair a local data file](plugin-feed.md).
+
 A custom pill is a small JSON file. You can give it one or two lines of text, a tinted icon and a panel to open when you click. It shares Glass’s animation, theme, spacing and display controls. You can import up to eight.
 
 ## Start with a working example

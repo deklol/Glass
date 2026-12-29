@@ -348,7 +348,7 @@ fn desktop_spotify(image: &str, root: &Path) -> bool {
             .is_some_and(|expected| image.eq_ignore_ascii_case(expected))
 }
 
-pub(super) fn browser_executable(source: &str) -> Option<&'static str> {
+pub(crate) fn known_browser(source: &str) -> Option<&'static str> {
     // Match only known source IDs and exact executable names, never a tab title.
     for exe in [
         "firefox.exe",
@@ -366,24 +366,28 @@ pub(super) fn browser_executable(source: &str) -> Option<&'static str> {
         "Mozilla.Firefox" | "Mozilla.Firefox_n80bbvh6b1yt2!App" => Some("firefox.exe"),
         "Google.Chrome" => Some("chrome.exe"),
         "Microsoft.MicrosoftEdge_8wekyb3d8bbwe!MicrosoftEdge" => Some("msedge.exe"),
-        _ => {
-            // Firefox may publish its installation-specific Windows AppID.
-            // An opaque ID is never evidence by itself. Resolve only a bounded
-            // hex key in AppsFolder, then independently check the session image.
-            let id = firefox_key(source)?;
-            let key = HSTRING::from(format!(r"shell:AppsFolder\{id}"));
-            // SAFETY: The fixed namespace cannot contain a user-supplied path.
-            // Ask for metadata only. GetDisplayName transfers a task allocation.
-            let name = unsafe {
-                let item: IShellItem = SHCreateItemFromParsingName(&key, None).ok()?;
-                take_id(item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?)?
-            };
-            matches!(name.as_str(), "Firefox" | "Mozilla Firefox").then_some("firefox.exe")
-        }
+        _ => None,
     }
 }
 
-fn firefox_key(source: &str) -> Option<&str> {
+pub(super) fn browser_executable(source: &str) -> Option<&'static str> {
+    known_browser(source).or_else(|| {
+        // Firefox may publish its installation-specific Windows AppID.
+        // An opaque ID is never evidence by itself. Resolve only a bounded
+        // hex key in AppsFolder, then independently check the session image.
+        let id = firefox_key(source)?;
+        let key = HSTRING::from(format!(r"shell:AppsFolder\{id}"));
+        // SAFETY: The fixed namespace cannot contain a user-supplied path.
+        // Ask for metadata only. GetDisplayName transfers a task allocation.
+        let name = unsafe {
+            let item: IShellItem = SHCreateItemFromParsingName(&key, None).ok()?;
+            take_id(item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?)?
+        };
+        matches!(name.as_str(), "Firefox" | "Mozilla Firefox").then_some("firefox.exe")
+    })
+}
+
+pub(crate) fn firefox_key(source: &str) -> Option<&str> {
     let id = source
         .strip_suffix(";PrivateBrowsingAUMID")
         .unwrap_or(source);

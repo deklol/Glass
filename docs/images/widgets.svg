@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1000 384" width="1000" height="384" role="img" aria-labelledby="title desc">
+  <title id="title">Desktop widgets</title>
+  <desc id="desc">Illustrated Glass desktop with a clock and date, quick launch dock, monthly calendar and a newspaper showing a sample astronomy story.</desc>
+  <defs>
+    <clipPath id="frame"><rect width="1000" height="384" rx="24"/></clipPath>
+    <clipPath id="skyline"><rect width="258" height="108" rx="13"/></clipPath>
+    <linearGradient id="night" x2=".88" y2=".7">
+      <stop stop-color="#12141a"/><stop offset=".55" stop-color="#33212a"/><stop offset="1" stop-color="#171620"/>
+    </linearGradient>
+    <radialGradient id="sunset">
+      <stop stop-color="#ffe1aa"/><stop offset=".24" stop-color="#ffa561" stop-opacity=".94"/>
+      <stop offset=".66" stop-color="#d36546" stop-opacity=".58"/><stop offset="1" stop-color="#b5544f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="copper" x2=".14" y2=".95">
+      <stop stop-color="#ffe3bb" stop-opacity=".85"/><stop offset=".26" stop-color="#e38456" stop-opacity=".36"/>
+      <stop offset=".68" stop-color="#511f20" stop-opacity=".52"/><stop offset="1" stop-color="#160e17" stop-opacity=".86"/>
+    </linearGradient>
+    <linearGradient id="silk" x2=".12" y2="1">
+      <stop stop-color="#ecbdb0" stop-opacity=".76"/><stop offset=".25" stop-color="#b97f85" stop-opacity=".56"/>
+      <stop offset=".65" stop-color="#412638" stop-opacity=".56"/><stop offset="1" stop-color="#110e1a" stop-opacity=".92"/>
+    </linearGradient>
+    <linearGradient id="pane" x1=".1" y1="0" x2=".9" y2="1">
+      <stop stop-color="#49322f"/><stop offset=".55" stop-color="#292329"/><stop offset="1" stop-color="#1b1921"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity=".47"/><stop offset=".52" stop-color="#fff" stop-opacity=".13"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".23"/>
+    </linearGradient>
+    <linearGradient id="sky" x2=".2" y2="1">
+      <stop stop-color="#181f48"/><stop offset=".42" stop-color="#555099"/><stop offset=".75" stop-color="#c47e96"/><stop offset="1" stop-color="#ffc48a"/>
+    </linearGradient>
+    <linearGradient id="blue" x2=".35" y2="1">
+      <stop stop-color="#7ae1ff"/><stop offset="1" stop-color="#2875ff"/>
+    </linearGradient>
+    <linearGradient id="music" x2=".2" y2="1">
+      <stop stop-color="#ffad89"/><stop offset="1" stop-color="#dc4565"/>
+    </linearGradient>
+    <filter id="shade" x="-25%" y="-30%" width="150%" height="160%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+    <path id="ridge" d="M-12 260C223 365 404 37 642 33S824 174 1032 80"/>
+    <path id="crest" d="M-24 348C222 391 331 179 600 261S838 274 1020 123"/>
+    <g id="windows">
+      <rect x="36" y="268" width="304" height="80" rx="27"/>
+      <rect x="362" y="36" width="278" height="312" rx="24"/>
+      <rect x="662" y="36" width="302" height="312" rx="24"/>
+    </g>
+  </defs>
+  <g clip-path="url(#frame)" font-family="Segoe UI,Arial,sans-serif" fill="#fbfbfc">
+    <rect width="1000" height="384" fill="url(#night)"/>
+    <ellipse cx="428" cy="68" rx="352" ry="312" fill="url(#sunset)" opacity=".85"/>
+    <ellipse cx="132" cy="343" rx="306" ry="150" fill="url(#sunset)"/>
+    <ellipse cx="1052" cy="195" rx="393" ry="259" fill="url(#sunset)"/>
+    <path d="M-14 242C199 352 379 25 598 12S891 163 1022 43V410H-14Z" fill="url(#copper)"/>
+    <path d="M-12 260C223 365 404 37 642 33S824 174 1032 80V410H-12Z" fill="url(#copper)"/>
+    <path d="M-24 348C222 391 331 179 600 261S838 274 1020 123V410H-24Z" fill="url(#silk)"/>
+    <g fill="none" stroke="#ffe0bf">
+      <use xlink:href="#ridge" opacity=".72" stroke-width="1.6"/>
+      <use xlink:href="#crest" opacity=".66" stroke-width="1.6"/>
+      <g opacity=".24">
+        <use xlink:href="#ridge" y="6"/><use xlink:href="#ridge" y="14"/><use xlink:href="#ridge" y="24"/>
+        <use xlink:href="#crest" y="7"/><use xlink:href="#crest" y="16"/>
+      </g>
+    </g>
+    <use xlink:href="#windows" fill="#080710" opacity=".62" y="12" filter="url(#shade)"/>
+    <use xlink:href="#windows" fill="url(#pane)" fill-opacity=".93" stroke="url(#rim)" stroke-width="1.3"/>
+
+    <g text-anchor="middle">
+      <text x="188" y="79" font-size="37" font-weight="600" letter-spacing="-1.2">Desktop widgets</text>
+      <text x="187" y="185" font-size="94" font-weight="300" letter-spacing="-4">19:42</text>
+      <circle cx="102" cy="213" r="3.4" fill="#fcce95"/>
+      <text x="197" y="219" font-size="17" font-weight="600">Wednesday 14 April</text>
+    </g>
+
+    <g transform="translate(49 287)">
+      <path fill="#ffb84b" d="M4 6h15l5 5h21v26H3V8Z"/>
+      <rect x="3" y="14" width="42" height="24" rx="4" fill="#ffe196"/>
+      <path d="M15 34h18" stroke="#268ada" stroke-width="4"/>
+      <circle cx="82" cy="21" r="21" fill="url(#blue)"/>
+      <circle cx="82" cy="21" r="16" stroke="#f5fcff" stroke-width="1.6" fill="none"/>
+      <path fill="#fff" d="M69 34l8-18 18-8-8 18Z"/><path fill="#f96652" d="M77 16l18-8-8 18Z"/>
+      <rect x="119" width="42" height="42" rx="11" fill="url(#music)"/>
+      <path fill="#fff" d="M135 12l17-4v20a5 4 0 1 1-3-4V15l-11 3v13a5 4 0 1 1-3-4Z"/>
+      <rect x="177" y="3" width="42" height="36" rx="6" fill="#363641" stroke="#c6c5d1" stroke-opacity=".48"/>
+      <path d="M184 13l7 7-7 7m12 1h12" fill="none" stroke="#fff" stroke-width="2.7" stroke-linecap="round"/>
+      <circle cx="256" cy="21" r="20" fill="#fff" fill-opacity=".08" stroke="#fff" stroke-opacity=".2"/>
+      <path d="M248 21h16m-8-8v16" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/>
+    </g>
+
+    <g transform="translate(362 36)">
+      <text x="21" y="37" font-size="18" font-weight="600">April 2027</text>
+      <path d="M208 22l-6 6 6 6m28-12 6 6-6 6" fill="none" stroke="#fbfbfc" stroke-width="1.7" stroke-linecap="round"/>
+      <circle cx="104" cy="156" r="14" fill="#ffbb85"/>
+      <g font-size="14" text-anchor="middle">
+        <text x="34 69 104 139 174 209 244" y="70" font-size="12" fill="#d8d2d3">MTWTFSS</text>
+        <g fill="#b7afb4">
+          <text x="34" y="97">29</text><text x="69" y="97">30</text><text x="104" y="97">31</text>
+          <text x="209" y="225">1</text><text x="244" y="225">2</text>
+        </g>
+        <text x="139" y="97">1</text><text x="174" y="97">2</text><text x="209" y="97">3</text><text x="244" y="97">4</text>
+        <text x="34" y="129">5</text><text x="69" y="129">6</text><text x="104" y="129">7</text><text x="139" y="129">8</text><text x="174" y="129">9</text><text x="209" y="129">10</text><text x="244" y="129">11</text>
+        <text x="34" y="161">12</text><text x="69" y="161">13</text><text x="104" y="161" fill="#191614" font-weight="700">14</text><text x="139" y="161">15</text><text x="174" y="161">16</text><text x="209" y="161">17</text><text x="244" y="161">18</text>
+        <text x="34" y="193">19</text><text x="69" y="193">20</text><text x="104" y="193">21</text><text x="139" y="193">22</text><text x="174" y="193">23</text><text x="209" y="193">24</text><text x="244" y="193">25</text>
+        <text x="34" y="225">26</text><text x="69" y="225">27</text><text x="104" y="225">28</text><text x="139" y="225">29</text><text x="174" y="225">30</text>
+      </g>
+      <path d="M17 265h244" stroke="#fff" stroke-opacity=".16"/>
+      <g transform="translate(22 280)" fill="none" stroke="#ffbb85" stroke-width="1.4" stroke-linecap="round">
+        <rect width="13" height="12" rx="2"/><path d="M0 4h13M3-2v4m7-4v4"/>
+      </g>
+      <text x="46" y="291" font-size="13" font-weight="600">14 Apr   Add an event</text>
+    </g>
+
+    <g transform="translate(662 36)">
+      <rect x="11" y="11" width="280" height="204" rx="16" fill="#101016" fill-opacity=".6"/>
+      <g transform="translate(22 22)" clip-path="url(#skyline)">
+        <rect width="258" height="108" fill="url(#sky)"/>
+        <g fill="#fff3d9">
+          <path d="M198 14a13 13 0 1 0 13 18 15 15 0 0 1-13-18"/>
+          <circle cx="20" cy="24" r="1.1"/><circle cx="55" cy="37" r="1.2"/><circle cx="68" cy="12" r=".8"/>
+          <circle cx="125" cy="33" r="1"/><circle cx="154" cy="14" r="1.1"/><circle cx="233" cy="43" r="1.3"/>
+          <path d="M91 15l1.4 5.6 5.6 1.4-5.6 1.4L91 29l-1.4-5.6L84 22l5.6-1.4Z"/>
+        </g>
+        <path d="M0 89l35-15 16 6 45-28 39 24 27-11 28 9 28-22 42 16v42H0Z" fill="#5c4668"/>
+        <path d="M72 67l24-15 17 11-14-3-5 5-9-1Z" fill="#ffc29e"/>
+        <path d="M0 83l48-19 12 9 21-3 48 19 39-12 26 6 30-16 36 10v35H0Z" fill="#362d50"/>
+        <path d="M0 82l52-3 30 10 61 7 55-7 60-17v36H0Z" fill="#17182f"/>
+        <g transform="translate(21 50)" fill="#18192f">
+          <path d="M0 33V19H3a15 15 0 0 1 30 0h3v14Z"/>
+          <path d="M19 12L36 0" stroke="#18192f" stroke-width="5"/>
+          <path d="M7 23h5m3 0h4m4 0h4" stroke="#ffbd82" stroke-width="2.5"/>
+        </g>
+      </g>
+      <text x="23" y="154" font-size="12.5" font-weight="600" fill="#ffc99d">Science   14 Apr</text>
+      <text x="22" y="185" font-size="20" font-weight="600" letter-spacing="-.45">A guide to the night sky</text>
+      <rect x="11" y="223" width="280" height="78" rx="15" fill="#101016" fill-opacity=".6"/>
+      <rect x="21" y="232" width="260" height="30" rx="12" fill="#fff" fill-opacity=".075"/>
+      <rect x="24" y="235" width="69" height="24" rx="9" fill="#fff" fill-opacity=".14" stroke="#fff" stroke-opacity=".14"/>
+      <g font-size="13" text-anchor="middle">
+        <text x="58" y="252" font-weight="600">All</text>
+        <text x="139" y="252" font-weight="600">Science</text>
+        <text x="231" y="252" font-weight="600">Design</text>
+        <text x="57" y="285">Sources</text>
+        <text x="149" y="285" fill="#d8d2d3">Saved</text>
+      </g>
+      <g transform="translate(229 280)" fill="none" stroke="#fbfbfc" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M6-3A7 7 0 1 0 7 2M6-8v5H1"/>
+        <circle cx="35" r="3"/>
+        <path d="M32-6l1-2h4l1 2 2 1 2 1v3l-1 1 1 2-1 3-3 1-1 2h-4l-1-2-2-1-2-1V1l1-1-1-2 1-3Z"/>
+      </g>
+    </g>
+  </g>
+</svg>

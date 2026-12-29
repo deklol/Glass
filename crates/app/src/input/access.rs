@@ -329,6 +329,7 @@ impl Desktop {
                         .unwrap_or(&"Settings")
                         .to_string()
                 }
+                "openGmail" => "Gmail inbox count".into(),
                 "customPill" => self.cfg.pill_name(arg).unwrap_or("Custom pill").to_string(),
                 "toggle" => {
                     role = Role::Toggle;

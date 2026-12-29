@@ -1031,6 +1031,27 @@ mod tests {
     }
 
     #[test]
+    fn afterglow_keeps_the_story_and_footer_inset_on_dark_glass() {
+        use glass_ui::view::Paint;
+        let mut widgets = Widgets::default();
+        assert!(widgets.update_edition(&json!({"UK":[{"title":"News"}]})));
+        let area = Rect::new(0., 0., 302., 312.);
+        for (rim, own_theme, count) in [(true, 0, 2), (false, 0, 0), (true, 2, 0)] {
+            let mut view = View::new(302., 312., (-1., -1.), false);
+            view.effects.rim = rim.then_some(0xffffff);
+            widgets.prefs.paper.theme = own_theme;
+            view.layer("news", area);
+            widgets.draw_news(&mut view, area, 0.93, &widgets.sheet(area));
+            let cards = view
+                .layers
+                .iter()
+                .flat_map(|l| &l.items)
+                .filter(|item| matches!(item.paint, Paint::Fill(15. | 16., 0x101016, 0.6)));
+            assert_eq!(cards.count(), count);
+        }
+    }
+
+    #[test]
     fn next_grid_row_clears_the_taller_photo_card() {
         let mut widgets = Widgets::default();
         widgets.prefs.paper.style = 1;

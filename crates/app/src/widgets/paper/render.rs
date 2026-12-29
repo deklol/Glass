@@ -138,11 +138,21 @@ impl Widgets {
             markets,
             ..
         } = *sheet;
-        let backing = if bright(view.ink) { 0 } else { 0xffffff };
+        let afterglow = widget.afterglow(view) && !widget.custom && bright(view.ink);
+        let backing = if afterglow {
+            0x101016
+        } else if bright(view.ink) {
+            0
+        } else {
+            0xffffff
+        };
+        let card_radius = if afterglow { 16. } else { 14. };
         let alpha = if widget.custom {
             1.
         } else {
-            ((0.77 - opacity) / (1.001 - opacity)).max(0.)
+            // Keep the artwork’s inset panels and enough contrast on thinner glass.
+            let minimum = if afterglow { 0.6 } else { 0. };
+            ((0.77 - opacity) / (1.001 - opacity)).max(minimum)
         };
         let inner = Rect {
             height: sheet.height,
@@ -173,7 +183,7 @@ impl Widgets {
         }
         view.clip(Some(stories));
         if sheet.cards.is_empty() {
-            view.rect(stories, 14., backing, alpha);
+            view.rect(stories, card_radius, backing, alpha);
             let refreshing = self.web.refreshing();
             let step = ((stories.height - GAP * 2.) / 3.).clamp(16., 28.);
             let top = (stories.height
@@ -227,7 +237,7 @@ impl Widgets {
                 }
                 let article = &self.news.stories[section][index];
                 let photo = article.photo.as_ref().filter(|_| prefs.images);
-                view.rect(box_rect, 14., backing, alpha);
+                view.rect(box_rect, card_radius, backing, alpha);
                 let action = format!("wd:news:{}:{index}", SECTIONS[section].0);
                 if view.collect_access {
                     view.labels.insert(
@@ -237,7 +247,7 @@ impl Widgets {
                 }
                 let hovered = view.over(box_rect.intersection(stories)) && !self.edit;
                 let inset = view.fade(&action, hovered);
-                view.rect(box_rect, 14., view.ink, 0.08 * inset);
+                view.rect(box_rect, card_radius, view.ink, 0.08 * inset);
                 let mut text = box_rect.inset(PAD);
                 if photo.is_some() || (prefs.images && article.remote_photo) {
                     let mut image = text;
@@ -255,7 +265,13 @@ impl Widgets {
                         view.photo(
                             image,
                             bytes.clone(),
-                            if lead { 14. } else { 12. },
+                            if afterglow {
+                                13.
+                            } else if lead {
+                                14.
+                            } else {
+                                12.
+                            },
                             1. + 0.015 * zoom,
                             if lead { 0.1 } else { 0.5 },
                         );
@@ -266,7 +282,11 @@ impl Widgets {
                     text.at(0., 0., text.width, size * 1.35),
                     byline,
                     size * 0.88,
-                    glass_ui::style::mix(view.ink, view.accent, 0.22),
+                    if afterglow {
+                        glass_ui::style::mix(view.accent_text(), view.ink, 0.16)
+                    } else {
+                        glass_ui::style::mix(view.ink, view.accent, 0.22)
+                    },
                     true,
                 );
                 let title = text.at(0., size * 1.35, text.width, text.height - size * 1.35);
@@ -276,14 +296,14 @@ impl Widgets {
                     &article.title,
                     if lead { size * 1.53 } else { size },
                 );
-                view.button_hit(box_rect, action, 14.);
+                view.button_hit(box_rect, action, card_radius);
             }
         }
         view.clip(None);
         if view.motion && !self.edit {
             view.layer("news:footer", footer);
         }
-        view.rect(footer, 14., backing, alpha);
+        view.rect(footer, if afterglow { 15. } else { 14. }, backing, alpha);
         let body = footer.inset(PAD);
         let mut y = 0.;
         if scores {

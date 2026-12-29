@@ -251,6 +251,7 @@ impl Settings {
     fn validate(&self) -> io::Result<()> {
         if self.rejected.is_some()
             || !self.valid_custom_pills()
+            || !self.valid_profiles()
             || self.order.len() > ISLANDS.len() + self.custom.len()
             || self
                 .order
@@ -371,6 +372,9 @@ impl Settings {
         if doc.settings.text("discordApp").is_empty() && doc.settings.enabled("discordLink") {
             doc.settings.toggle("discordLink");
         }
+        if doc.settings.text("gmailApp").is_empty() && doc.settings.enabled("gmailLink") {
+            doc.settings.toggle("gmailLink");
+        }
         if doc.settings.text("spotifyApp").is_empty() && doc.settings.enabled("spotifyLink") {
             doc.settings.toggle("spotifyLink");
         }
@@ -473,6 +477,122 @@ mod tests {
         })
         .unwrap();
         Settings::decode(&bytes)
+    }
+
+    #[test]
+    fn paired_files_require_an_explicit_local_slot_and_replacement_revokes_access() {
+        let mut cfg = Settings::default();
+        let source = br#"{"version":1,"name":"Reader","text":"{value}","detail":"{detail}"}"#;
+        let (slot, _) = cfg.import_pill(source).unwrap();
+        let key =
+            glass_platform::pill_feed::Key::parse("aabbccdd11223344aabbccdd11223344").unwrap();
+        cfg.set_feed_key(slot, Some(key));
+        let mut cfg = decode_preferences(cfg).unwrap();
+        assert_eq!(cfg.feed_key(slot), Some(key));
+        assert!(!cfg.enabled("plugin.local"));
+        let mut invalid = json!(cfg);
+        invalid["values"]["feed.custom2"] = json!(key.to_string());
+        assert!(decode_preferences(invalid).is_err());
+        let mut bad = json!(cfg);
+        bad["values"]["feed.custom1"] = json!("../secrets");
+        assert!(decode_preferences(bad).is_err());
+        cfg.import_pill(source).unwrap();
+        assert_eq!(cfg.feed_key(slot), None);
+        cfg.set_feed_key(slot, Some(key));
+        assert!(cfg.remove_pill(slot));
+        assert!(decode_preferences(cfg).unwrap().feed_key(slot).is_none());
+    }
+
+    #[test]
+    fn display_profiles_follow_reconnected_monitors_without_saving_names_or_handles() {
+        use glass_platform::{Display, Monitor};
+        let monitor = |n: isize| Monitor {
+            display: Display {
+                id: n,
+                primary: n == 1,
+            },
+            key: format!("{n:032x}"),
+            name: format!("Private monitor {n}"),
+            width: 1920,
+            height: 1080,
+        };
+        let mut cfg = Settings::default();
+        let devices: Vec<_> = (1..=5).map(monitor).collect();
+        cfg.set_monitors(devices.clone());
+        let id = &devices[2].key;
+        cfg.set_text(&format!("screen.{id}.align"), "Right");
+        cfg.set_number(&format!("screen.{id}.scale"), 124);
+        cfg.set_text(&format!("screen.{id}.windows"), "This display");
+        cfg.set_text("display.cpu", "None");
+        assert!(!cfg.pill_active("cpu"));
+        cfg.toggle(&format!("displayPill.{id}.cpu"));
+        assert!(cfg.pill_active("cpu"));
+        assert!(cfg.visible_on("cpu", Some(devices[2].display), Some(false)));
+        assert!(!cfg.visible_on("cpu", Some(devices[1].display), Some(false)));
+        let doc = json!(cfg);
+        assert!(!doc.to_string().contains("Private monitor"));
+        let mut bad = doc.clone();
+        bad["profiles"][id]["scale"] = json!(300);
+        assert!(decode_preferences(bad).is_err());
+        let mut cfg = decode_preferences(doc).unwrap();
+        cfg.set_monitors(devices[..2].to_vec());
+        assert!(!cfg.pill_active("cpu"));
+        let mut reconnected = devices[2].clone();
+        reconnected.display.id = 99;
+        cfg.set_monitors(vec![devices[0].clone(), reconnected.clone()]);
+        assert!(cfg.pill_active("cpu"));
+        let screen = Some(reconnected.display);
+        assert!(cfg.local_windows(reconnected.display));
+        assert_eq!(cfg.display_scale(screen), 124);
+        assert_eq!(cfg.display_align(screen), "Right");
+        cfg.set_text("display.cpu", "None");
+        assert!(!cfg.pill_active("cpu"));
+        cfg.reset_display(id);
+        assert_eq!(cfg.display_scale(screen), cfg.number("scale"));
+        assert_eq!(cfg.display_align(screen), cfg.text("align"));
+    }
+
+    #[test]
+    fn service_switches_never_forget_accounts_or_change_display_choices() {
+        let mut cfg = Settings::default();
+        assert!(!cfg.pill_active("gmail"));
+        for (key, client, id, link) in [
+            (
+                "plugin.gmail",
+                "gmailApp",
+                "1234567-abcdef.apps.googleusercontent.com",
+                "gmailLink",
+            ),
+            (
+                "plugin.discord",
+                "discordApp",
+                "123456789012345678",
+                "discordLink",
+            ),
+            (
+                "plugin.spotify",
+                "spotifyApp",
+                "abcdef0123456789abcdef0123456789",
+                "spotifyLink",
+            ),
+        ] {
+            if !cfg.enabled(key) {
+                cfg.toggle(key);
+            }
+            cfg.set_text(client, id);
+            cfg.toggle(link);
+            cfg.set_text("display.gmail", "Secondary");
+            cfg.toggle(key);
+            cfg = decode_preferences(cfg).unwrap();
+            assert!(!cfg.enabled(key) && cfg.enabled(link));
+            assert_eq!(cfg.text(client), id);
+            if key == "plugin.gmail" {
+                assert!(!cfg.pill_active("gmail"));
+            }
+            cfg.toggle(key);
+            assert!(cfg.pill_active("gmail"));
+            assert_eq!(cfg.text("display.gmail"), "Secondary");
+        }
     }
 
     #[test]

@@ -17,6 +17,58 @@ use windows::{
 const HTTPS: &str = "https://";
 const MAX_URL: usize = 2048;
 
+pub(crate) const GMAIL_INBOX: &str = "https://mail.google.com/";
+pub(crate) const GOOGLE_CLIENTS: &str = "https://console.cloud.google.com/auth/clients";
+
+fn account_link(url: &str) -> bool {
+    matches!(url, GMAIL_INBOX | GOOGLE_CLIENTS)
+        || (url
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\\'))
+            && (url.starts_with("https://accounts.spotify.com/authorize?")
+                || url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?")))
+}
+
+/// Only explicit account actions use these fixed destinations. No server or
+/// plugin supplies a link, browser arguments, or a working directory.
+pub(crate) fn open_account_link(url: &str) -> bool {
+    if !account_link(url) {
+        return false;
+    }
+    // SAFETY: The validated HTTPS string lives through the call.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(url),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    result.0 as isize > 32
+}
+
+#[test]
+fn account_actions_only_open_fixed_browser_targets() {
+    for url in [
+        GMAIL_INBOX,
+        GOOGLE_CLIENTS,
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc",
+        "https://accounts.spotify.com/authorize?client_id=abc",
+    ] {
+        assert!(account_link(url));
+    }
+    for url in [
+        "https://mail.google.com/other",
+        "https://mail.google.com.example/",
+        "https://accounts.google.com/o/oauth2/v2/auth?bad\r\n",
+        "http://mail.google.com/",
+    ] {
+        assert!(!account_link(url));
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublicUrl {
     value: String,

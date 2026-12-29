@@ -49,7 +49,7 @@ $publish = @{
 .\tools\Update-Glass.ps1 @publish
 ```
 
-The publisher requires the private `deklol/Glass` repository. It checks the release version, local build hashes and guide, pins the draft to the commit on GitHub, uploads one asset and compares GitHub's reported size and SHA-256 with the reviewed ZIP. Only a matching upload can be published. The tag follows the package version, for example `v0.1.28` for MSIX `0.1.28.0`. The publisher verifies the tag and latest release after publication.
+The publisher requires the private `deklol/Glass` repository. It checks the release version, local build hashes and guide, pins the draft to the commit on GitHub, uploads one asset and compares GitHub's reported size and SHA-256 with the reviewed ZIP. Only a matching upload can be published. The tag follows the package version, for example `v0.1.29` for MSIX `0.1.29.0`. The publisher verifies the tag and latest release after publication.
 
 If the operation fails, inspect the Releases page before retrying. An interrupted upload can leave a draft. A failed final check can occur after publication. The tool never overwrites a release, deletes a draft or moves a tag. A new version is required for any correction to a published kit. Share the checksum and signer independently with intended recipients.
 

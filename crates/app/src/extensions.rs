@@ -1,6 +1,9 @@
 //! A pill describes text, local readings and a built-in destination. It never runs code.
 use crate::{bar, desktop::Desktop, widgets::calendar::Date};
-use glass_platform::sources::{LocalTime, MeterDemand, Stats};
+use glass_platform::{
+    pill_feed::{Snapshot, valid_label},
+    sources::{LocalTime, MeterDemand, Stats},
+};
 use glass_ui::{
     style::{parse_hex, readable},
     view::{Rect, View},
@@ -55,14 +58,6 @@ enum Panel {
     Network,
 }
 
-fn label(value: &str, limit: usize) -> bool {
-    !value.trim().is_empty()
-        && value.encode_utf16().count() <= limit
-        && !value.chars().any(|c| {
-            c.is_control() || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-        })
-}
-
 impl Pill {
     pub fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
         if bytes.len() > MAX_BYTES {
@@ -83,7 +78,7 @@ impl Pill {
         if self.version != 1 {
             return Err("This version of Glass supports version 1 pills.");
         }
-        if !label(&self.name, 24) || self.name.trim() != self.name {
+        if !valid_label(&self.name, 24) || self.name.trim() != self.name {
             return Err("Give the pill a short name up to 24 characters with no outer spaces.");
         }
         if self.width.is_some_and(|w| !(64..=280).contains(&w)) {
@@ -119,16 +114,25 @@ impl Pill {
         }
     }
 
+    fn fields(&self) -> impl Iterator<Item = Field> {
+        std::iter::once(&self.text)
+            .chain(&self.detail)
+            .flat_map(|line| line.fields.iter().map(|(_, field)| *field))
+    }
+
+    pub fn uses_feed(&self) -> bool {
+        self.fields()
+            .any(|field| matches!(field, Field::Value | Field::Detail))
+    }
+
     pub fn add_demand(&self, demand: &mut MeterDemand) {
-        for line in std::iter::once(&self.text).chain(&self.detail) {
-            for (_, field) in &line.fields {
-                match field {
-                    Field::Cpu => demand.cpu = true,
-                    Field::Memory => demand.memory = true,
-                    Field::DiskFree => demand.disk = true,
-                    Field::Down | Field::Up => demand.network = true,
-                    Field::Time | Field::Date | Field::Windows => {}
-                }
+        for field in self.fields() {
+            match field {
+                Field::Cpu => demand.cpu = true,
+                Field::Memory => demand.memory = true,
+                Field::DiskFree => demand.disk = true,
+                Field::Down | Field::Up => demand.network = true,
+                Field::Time | Field::Date | Field::Windows | Field::Value | Field::Detail => {}
             }
         }
     }
@@ -137,7 +141,7 @@ impl Pill {
         f32::from(self.width.unwrap_or(116)) + 2. * padding
     }
 
-    pub fn draw(&self, d: &Desktop, v: &mut View, r: Rect) {
+    pub fn draw(&self, d: &Desktop, v: &mut View, r: Rect, feed: Option<&Snapshot>) {
         let pad = d.cfg.number("padding") as f32;
         let mut x = pad;
         if let Some(icon) = self.icon {
@@ -167,7 +171,7 @@ impl Pill {
         }
         let width = (r.width - x - pad).max(0.);
         let render =
-            |line: &Line| line.render(&d.stats, d.time, d.cfg.text("clock"), d.windows.len());
+            |line: &Line| line.render(&d.stats, d.time, d.cfg.text("clock"), d.windows.len(), feed);
         if let Some(detail) = &self.detail {
             let mid = r.height * 0.5;
             let h = mid.min(16.);
@@ -202,6 +206,8 @@ enum Field {
     Time,
     Date,
     Windows,
+    Value,
+    Detail,
 }
 
 /// Compile the two short lines once on import or settings load. Only the
@@ -224,7 +230,7 @@ impl TryFrom<String> for Line {
 
     fn try_from(source: String) -> Result<Self, Self::Error> {
         use serde::de::value::{Error, StrDeserializer};
-        if !label(&source, 48) {
+        if !valid_label(&source, 48) {
             return Err("Use 1 to 48 characters per line.");
         }
         let mut fields = Vec::new();
@@ -245,7 +251,14 @@ impl TryFrom<String> for Line {
 }
 
 impl Line {
-    fn render(&self, stats: &Stats, time: LocalTime, clock: &str, windows: usize) -> String {
+    fn render(
+        &self,
+        stats: &Stats,
+        time: LocalTime,
+        clock: &str,
+        windows: usize,
+        feed: Option<&Snapshot>,
+    ) -> String {
         let mut text = String::with_capacity(self.source.len() + self.fields.len() * 8);
         let mut last = 0;
         for (range, field) in &self.fields {
@@ -278,6 +291,13 @@ impl Line {
                     write!(text, "{:02}/{:02}/{}", time.day, time.month, time.year).unwrap();
                 }
                 Field::Windows => write!(text, "{windows}").unwrap(),
+                Field::Value if let Some(data) = feed => text.push_str(&data.value),
+                Field::Detail
+                    if let Some(data) = feed
+                        && !data.detail.is_empty() =>
+                {
+                    text.push_str(&data.detail);
+                }
                 _ => text.push('—'),
             }
         }
@@ -304,7 +324,7 @@ mod tests {
             network: Some((1 << 20, 4 << 10)),
             ..Stats::default()
         };
-        let show = |line: &Line| line.render(&stats, LocalTime::default(), "24 h", 0);
+        let show = |line: &Line| line.render(&stats, LocalTime::default(), "24 h", 0, None);
         assert_eq!(show(&pill.text), "Down 1.0 MB/s");
         assert_eq!(show(pill.detail.as_ref().unwrap()), "Up 4 KB/s");
         let mut demand = MeterDemand {
@@ -339,6 +359,49 @@ mod tests {
     }
 
     #[test]
+    fn external_fields_are_display_only_and_never_reparsed() {
+        let example = include_str!("../../../docs/plugin-feed.md")
+            .split_once("```json")
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0;
+        let pill = Pill::parse(example.as_bytes()).unwrap();
+        assert!(pill.uses_feed());
+        assert!(!Pill::parse(TEMPLATE.as_bytes()).unwrap().uses_feed());
+        let mut demand = MeterDemand::default();
+        pill.add_demand(&mut demand);
+        assert_eq!(demand, MeterDemand::default());
+        let snapshot = Snapshot {
+            value: "{cpu}".into(),
+            detail: "Café ☕".into(),
+        };
+        let show = |line: &Line, feed: Option<&Snapshot>| {
+            line.render(&Stats::default(), LocalTime::default(), "24 h", 0, feed)
+        };
+        assert_eq!(show(&pill.text, None), "—");
+        assert_eq!(show(&pill.text, Some(&snapshot)), "{cpu}");
+        assert_eq!(
+            show(pill.detail.as_ref().unwrap(), Some(&snapshot)),
+            "Café ☕"
+        );
+        let secondary = Pill::parse(
+            br#"{"version":1,"name":"Jobs","text":"{windows}","detail":"Queue {detail}"}"#,
+        )
+        .unwrap();
+        assert!(secondary.uses_feed());
+        let empty = Snapshot {
+            detail: String::new(),
+            ..snapshot
+        };
+        assert_eq!(
+            show(secondary.detail.as_ref().unwrap(), Some(&empty)),
+            "Queue —"
+        );
+    }
+
+    #[test]
     fn multiple_readings_use_existing_samples_and_distinguish_zero_from_missing() {
         let pill = Pill::parse(
             br#"{"version":1,"name":"System","text":"{cpu} {memory} {diskFree}","detail":"{date} {time} ({windows})"}"#
@@ -359,13 +422,16 @@ mod tests {
             disk: Some((3, 1)),
             ..Stats::default()
         };
-        assert_eq!(pill.text.render(&stats, time, "24 h", 0), "— — —");
+        assert_eq!(pill.text.render(&stats, time, "24 h", 0, None), "— — —");
         stats.cpu = Some(0.);
         stats.memory = Some((8, 7));
         stats.disk = Some((1 << 30, 2 << 30));
-        assert_eq!(pill.text.render(&stats, time, "24 h", 0), "0% 13% 1 GB");
         assert_eq!(
-            pill.detail.unwrap().render(&stats, time, "12 h", 8),
+            pill.text.render(&stats, time, "24 h", 0, None),
+            "0% 13% 1 GB"
+        );
+        assert_eq!(
+            pill.detail.unwrap().render(&stats, time, "12 h", 8, None),
             "29/02/2028 1:04 PM (8)"
         );
     }
@@ -382,7 +448,7 @@ mod tests {
         assert_eq!(pill.action(), "home");
         let line = Line::try_from("Café ☕ {windows}件".to_owned()).unwrap();
         assert_eq!(
-            line.render(&Stats::default(), LocalTime::default(), "24 h", 3),
+            line.render(&Stats::default(), LocalTime::default(), "24 h", 3, None),
             "Café ☕ 3件"
         );
     }
@@ -407,6 +473,8 @@ mod tests {
             ("text", json!("{time}{time}{time}{time}{time}")),
             ("text", json!("a".repeat(49))),
             ("detail", json!("{clipboard}")),
+            ("path", json!("external.json")),
+            ("pairing", json!("fedcba9876543210fedcba9876543210")),
             ("detail", json!("label\u{202e}")),
             ("width", json!(63)),
             ("width", json!(281)),

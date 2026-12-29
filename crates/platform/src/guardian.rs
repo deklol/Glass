@@ -101,11 +101,17 @@ fn owner(hwnd: HWND) -> u32 {
 fn windows(class: PCWSTR, pid: u32) -> Vec<Window> {
     let mut result = Vec::new();
     let mut after = None;
-    for _ in 0..64 {
+    let mut seen = std::collections::HashSet::new();
+    loop {
         // SAFETY: Static, terminated class strings. Borrow top-level handles only.
         let Ok(hwnd) = (unsafe { FindWindowExW(None, after, class, None) }) else {
             break;
         };
+        // A z-order change can revisit an HWND mid-enumeration. Do not impose
+        // an arbitrary limit on legitimate display or widget window counts.
+        if !seen.insert(hwnd.0 as isize) {
+            break;
+        }
         if pid != 0 && owner(hwnd) == pid {
             result.push(Window { hwnd, pid, class });
         }
@@ -253,6 +259,15 @@ enum End {
     Emergency,
 }
 
+// An initial sign-in can be slower than a rebuild. Never extend the grace
+// period on each failed poll, and never wait with Explorer hidden.
+fn wait_for_coverage(deadline: &mut Option<Instant>, now: Instant) -> io::Result<()> {
+    if now >= *deadline.get_or_insert_with(|| now + Duration::from_secs(2)) {
+        return Err(io::Error::other("Glass could not cover every taskbar"));
+    }
+    Ok(())
+}
+
 fn supervise(
     child: &mut Child,
     mut bars: Vec<Window>,
@@ -263,6 +278,7 @@ fn supervise(
     let mut overlays = Vec::new();
     let mut attempts = 0;
     let mut next_check = started;
+    let mut deadline = Some(started + Duration::from_secs(20));
     let mut handed_off = false;
     while child.try_wait()?.is_none() {
         if emergency.is_some_and(Emergency::requested) {
@@ -283,21 +299,12 @@ fn supervise(
             overlays = windows(GLASS, child.id());
             if !covers(&bars, &overlays) {
                 if !hidden.0.is_empty() {
-                    // Closing the last window precedes saving settings and
-                    // shutting down composition. Restore first, then distinguish
-                    // orderly teardown from a running but broken desktop.
+                    // A display change can replace both sets of HWNDs. Restore
+                    // the old handoff before inspecting the replacement bars.
                     hidden.release()?;
-                    for _ in 0..20 {
-                        if child.try_wait()?.is_some() {
-                            return handoff_result(handed_off);
-                        }
-                        sleep(STEP);
-                    }
-                    return Err(io::Error::other("Glass lost desktop coverage"));
                 }
-                if started.elapsed() > Duration::from_secs(20) {
-                    return Err(io::Error::other("Desktop did not become ready"));
-                }
+                wait_for_coverage(&mut deadline, Instant::now())?;
+                bars = taskbars();
                 sleep(READINESS);
                 continue;
             }
@@ -321,6 +328,7 @@ fn supervise(
             sleep(STEP);
         } else {
             handed_off = true;
+            deadline = None;
             attempts = 0;
             // Wake immediately on child exit or emergency without a polling thread.
             let process = HANDLE(child.as_raw_handle());
@@ -617,6 +625,18 @@ mod recovery_tests {
         io::{BufRead, BufReader, Read},
         process::Stdio,
     };
+
+    #[test]
+    fn a_hotplug_retry_is_short_and_cannot_extend_its_own_deadline() {
+        let now = Instant::now();
+        let mut deadline = Some(now + Duration::from_secs(20));
+        assert!(wait_for_coverage(&mut deadline, now + Duration::from_secs(19)).is_ok());
+        assert!(wait_for_coverage(&mut deadline, now + Duration::from_secs(20)).is_err());
+        deadline = None;
+        assert!(wait_for_coverage(&mut deadline, now).is_ok());
+        assert!(wait_for_coverage(&mut deadline, now + Duration::from_millis(1999)).is_ok());
+        assert!(wait_for_coverage(&mut deadline, now + Duration::from_secs(2)).is_err());
+    }
 
     // Only this test is ever started as a child. An inherited pipe models
     // normal exit by EOF and prevents an orphan if the test runner stops.

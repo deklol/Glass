@@ -2,7 +2,7 @@
 use super::{Kind, Row, Settings};
 use Control::*;
 
-pub const PAGES: [&str; 14] = [
+pub const PAGES: [&str; 16] = [
     "General",
     "Appearance",
     "Backgrounds",
@@ -13,13 +13,15 @@ pub const PAGES: [&str; 14] = [
     "Notifications",
     "Shortcuts",
     "AI limits",
+    "Plugins",
     "Accounts",
     "Weather",
     "Privacy",
+    "Displays",
     "About",
 ];
 
-pub(crate) const ISLANDS: [(&str, &str); 16] = [
+pub(crate) const ISLANDS: [(&str, &str); 17] = [
     ("memory", "Memory"),
     ("cpu", "Processor"),
     ("disk", "Disks"),
@@ -36,6 +38,7 @@ pub(crate) const ISLANDS: [(&str, &str); 16] = [
     ("hardware", "Hardware monitor"),
     ("chatgpt", "ChatGPT"),
     ("discord", "Discord voice"),
+    ("gmail", "Gmail"),
 ];
 pub(crate) const WIDGETS: [(&str, &str, i32); 4] = [
     ("clock", "Time and date", 62),
@@ -62,6 +65,16 @@ pub(super) enum Control {
 
 type Field = (&'static str, &'static str, Control);
 const NOW_PLAYING: &[Field] = &[
+    (
+        "mediaImage",
+        "Now Playing image",
+        Choice(&["App icon", "Artwork"], 0),
+    ),
+    (
+        "mediaProgress",
+        "Playback progress on play button",
+        Toggle(true),
+    ),
     ("spotify", "Playback buttons in Now Playing", Toggle(true)),
     ("", "Audio glow", Heading),
     (
@@ -131,9 +144,10 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ),
         (
             "theme",
-            "Colour mode",
-            Choice(&["Dark", "Light", "System"], 0),
+            "Theme",
+            Choice(&["Dark", "Light", "System", "Afterglow"], 0),
         ),
+        ("afterglowLayout", "Compact Afterglow layout", Toggle(true)),
         (
             "palette",
             "Colour palette",
@@ -303,6 +317,7 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ("quick:Tray", "Tray icons", Action("Choose")),
         ("restoreApps", "Hidden apps", Action("Show all")),
         ("", "Monitors", Heading),
+        ("settings:Displays", "Displays", Action("Open")),
         ("both", "Show the bar on every display", Toggle(true)),
         (
             "role",
@@ -418,6 +433,17 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ),
     ],
     &[
+        ("", "Built-in plugins", Heading),
+        (
+            "",
+            "Turning a plugin off stops its work. Saved connections and display choices stay on this PC.",
+            Note,
+        ),
+        ("settings:Accounts", "Accounts", Action("Open")),
+        ("settings:Pills", "Pills", Action("Open")),
+    ],
+    &[
+        ("settings:Plugins", "Plugins", Action("Open")),
         ("", "Discord voice", Heading),
         (
             "accounts:discord",
@@ -450,6 +476,17 @@ const FORMS: [&[Field]; PAGES.len()] = [
             "Enter a public client ID and press Enter. Connect allows browsing. In a playlist, Enable playback adds permission to play songs on your active Spotify Premium device. Disconnect clears the saved sign-in.",
             Note,
         ),
+        ("", "Gmail", Heading),
+        ("accounts:gmail", "Step-by-step guide", Action("Open guide")),
+        ("gmail:console", "Google Cloud clients", Action("Open")),
+        ("gmailApp", "Desktop app client ID", Text("")),
+        (
+            "",
+            "Google allows reading and changing labels. Glass only reads the unread inbox count. It never retrieves emails.",
+            Note,
+        ),
+        ("gmail:connect", "Gmail inbox count", Action("Connect")),
+        ("gmail:disconnect", "Gmail on this PC", Action("Disconnect")),
         ("", "GitHub", Heading),
         ("githubUser", "GitHub username", Text("")),
         ("widget:github", "Public activity", Action("Open")),
@@ -497,11 +534,19 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ),
         (
             "",
-            "Manage Discord, Spotify and public GitHub activity in Accounts. Choose your forecast location in Weather.",
+            "Manage Discord, Spotify, Gmail and public GitHub activity in Accounts. Choose your forecast location in Weather.",
             Note,
         ),
         ("settings:Accounts", "Accounts", Action("Open")),
         ("settings:Weather", "Weather", Action("Open")),
+    ],
+    &[
+        ("", "Connected displays", Heading),
+        (
+            "",
+            "Glass uses one bar for each extended display. A monitor keeps its own choices when you disconnect it.",
+            Note,
+        ),
     ],
     &[
         ("", "Glass", Heading),
@@ -541,12 +586,15 @@ pub(super) fn control(key: &str) -> Option<Control> {
         fields.dedup_by_key(|field| field.0);
         fields.into_boxed_slice()
     });
+    if let Some(plugin) = crate::plugins::find(key) {
+        return Some(Toggle(plugin.default_on));
+    }
     if let Some(id) = key.strip_prefix("display.") {
         return super::island(id).then_some(Choice(PILL_DISPLAYS, 0));
     }
     match key {
         "disk" => Some(Choice(&["Free space", "Used"], 0)),
-        "discordLink" | "spotifyLink" => Some(Toggle(false)),
+        "discordLink" | "spotifyLink" | "gmailLink" => Some(Toggle(false)),
         "playerVolume" => Some(Range(0, 100, 76)),
         "codes" | "updates" => Some(Toggle(false)),
         _ => INDEX
@@ -576,6 +624,11 @@ impl Row {
             "system:startup" => return "Open Windows",
             key if key.starts_with("configurePill:") => return "Customise",
             key if key.starts_with("removePill:") => return "Remove",
+            key if key.starts_with("pairFeed:") => return "Pair and copy path",
+            key if key.starts_with("copyFeed:") => return "Copy path",
+            key if key.starts_with("unpairFeed:") => return "Unpair",
+            key if key.starts_with("editDisplay:") => return "Customise",
+            key if key.starts_with("resetDisplay:") => return "Reset",
             "allPills" => return "Back",
             key if key.starts_with("settings:") && key[9..] == self.label => return "Open",
             "uninstall" => return "Review",
@@ -606,7 +659,26 @@ impl Settings {
         let Some(fields) = FORMS.get(page) else {
             return Vec::new();
         };
-        self.form_rows(fields, has_tray)
+        let mut rows = self.form_rows(fields, has_tray);
+        if PAGES[page] == "Displays" {
+            self.display_directory(&mut rows);
+        }
+        if PAGES[page] == "Plugins" {
+            for plugin in crate::plugins::ALL {
+                for (key, label, kind) in [
+                    (plugin.key, plugin.name, Kind::Toggle),
+                    ("", plugin.description, Kind::Note),
+                ] {
+                    rows.push(Row {
+                        key: key.into(),
+                        label: label.into(),
+                        kind,
+                        unavailable: None,
+                    });
+                }
+            }
+        }
+        rows
     }
 
     pub(super) fn media_rows(&self) -> Vec<Row> {
@@ -620,10 +692,22 @@ impl Settings {
                 "accounts:library" if self.enabled("spotifyLink") => {
                     label = "Saved Spotify connection"
                 }
-                "accounts:disconnect" if !self.enabled("spotifyLink") => continue,
+                "accounts:disconnect"
+                    if !self.enabled("spotifyLink") && self.text("spotifyApp").is_empty() =>
+                {
+                    continue;
+                }
+                "gmail:disconnect"
+                    if !self.enabled("gmailLink")
+                        && !self.enabled(crate::plugins::GMAIL.key)
+                        && self.text("gmailApp").is_empty() =>
+                {
+                    continue;
+                }
                 "discord:unlink" if !self.enabled("discordLink") => continue,
                 "discord:connect" if self.enabled("discordLink") => continue,
                 "mediaPulseStrength" | "mediaBands" if !self.enabled("mediaPulse") => continue,
+                "afterglowLayout" if !self.afterglow() => continue,
                 "seconds" if !self.enabled("inPill") => continue,
                 "mediaFollowPlayer"
                     if !self.enabled("mediaPulse") || !self.enabled("mediaBands") =>
@@ -655,7 +739,18 @@ impl Settings {
                 label: label.into(),
                 kind,
                 unavailable: match key {
-                    "discord:connect" if !self.shows_pill("discord", None) => {
+                    "gmail:connect" if !self.enabled(crate::plugins::GMAIL.key) => {
+                        Some("Enable Gmail in Plugins first")
+                    }
+                    "accounts:library" if !self.enabled(crate::plugins::SPOTIFY.key) => {
+                        Some("Enable Spotify in Plugins first")
+                    }
+                    "discord:connect" if !self.enabled(crate::plugins::DISCORD.key) => {
+                        Some("Enable Discord in Plugins first")
+                    }
+                    "discord:connect"
+                        if self.enabled("island:discord") && !self.pill_active("discord") =>
+                    {
                         Some("Choose a display for Discord voice under Pills first")
                     }
                     "clearWindows" => Some("No preview windows"),

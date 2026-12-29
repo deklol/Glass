@@ -14,6 +14,7 @@ For installation, updates, removal and recovery, follow [Glass Setup](../../pack
 | `panels/` | Start, switcher, preferences, Home, calendar, timer, tasks, player, playlists, volume mixer, Stash and local image annotation |
 | `gaming.rs`, `hardware.rs` | Temporary visibility filters, sensor history and graphs |
 | `settings/` | Defaults, controls, input validation, bounded asynchronous saving and version conflicts |
+| `plugins.rs` | Built-in integrations, their defaults and when to start or pause updates |
 | `widgets/` | Clock, calendar, quick dock, newspaper, layout, edit mode, local editions and optional public feeds |
 | [UI](../ui/README.md) | Shared drawing instructions, hit regions, appearance rules and motion |
 | [Platform](../platform/README.md) | Windows rendering, observation and explicit actions |
@@ -43,21 +44,22 @@ Right-click the Glass clock and choose **Settings**. Search for a setting by its
 
 **Custom** preserves the original Glass colours. Try **Cobalt**, **Lagoon**, **Orchid**, **Ember**, **Sage**, **Rose** or **Graphite** for coordinated dark and light variants. Saved overrides stay in place when you switch palettes. Use the arrow beside a colour to restore that value, or **Reset colours** to return all Appearance colours to the selected palette. Individual pill tints and the taskbar strip are separate.
 
-To make a pill, select **Pills → Copy template**, paste the JSON into a plain text editor, save the file and choose **Import pill**. Importing the same name updates the existing pill. Glass accepts up to eight custom pills. Each definition can use local readings and open a supported Glass panel. It cannot run code. See [Make a Glass pill](../../docs/pills.md) for the example and permitted fields.
+To make a pill, select **Pills → Copy template**, paste the JSON into a plain text editor, save the file and choose **Import pill**. Importing the same name updates the existing pill. Glass accepts up to eight custom pills. Each definition can use local readings and open a supported Glass panel. It cannot run code. See [Make a Glass pill](../../docs/pills.md) for the example and permitted fields. To display text from a helper you run yourself, follow [Show local data in a custom pill](../../docs/plugin-feed.md).
 
 ## Connect accounts
 
-Open **Settings → Accounts** and choose **Open guide** under Spotify or Discord voice. Enter a public application ID if needed and press **Enter** to save it locally. Never enter a password, token or client secret.
+Choose which integrations to use under **Settings → Plugins**. Spotify and Discord start enabled. Gmail and Local pill data start disabled. Open **Settings → Accounts** and choose **Open guide** under Spotify, Discord voice or Gmail. Enter a public application ID and press **Enter** to save it locally. Never enter a password, token or client secret.
 
 - [Spotify playlists](../../docs/accounts.html#spotify) → **Connect** asks for permission to read your playlists. Installed Glass tries to reconnect after restart without opening your browser. Windows media controls work without connecting. **Enable playback** requests separate permission to start tracks on the active Spotify device.
 - **Settings → Accounts → Spotify → Disconnect** stops automatic reconnection and clears the saved refresh token while keeping manually pinned playlists. Changing the Spotify client ID also clears the token.
 - [Discord desktop](../../docs/accounts.html#discord) → **Connect** requests control of the local Discord desktop app for voice events and controls. Discord restricts access. Glass saves the application ID and your choice to connect. It asks Discord desktop for silent approval on restart and saves no Discord token. **Unlink** stops reconnection and updates, clears portraits and leaves the call running.
+- [Gmail](../../docs/accounts.html#gmail) → **Connect** uses a public Google **Desktop app** client ID. Google's permission includes editing labels. Glass only reads the unread message count for your inbox, about every two minutes while the pill is active. It never fetches messages or headers or changes labels. **Disconnect** clears the local connection. You can also [remove Google access](https://myaccount.google.com/connections).
 
-To hide Discord while keeping its connection preference, use **Pills → Discord voice → Customise → Show on → None**. Turning off **Show Discord voice** clears the connection preference.
+To hide Discord or Gmail, choose **Pills → Customise → Show on → None** beside that pill. Turning off a plugin pauses its work and keeps the saved connection. To stop reconnection, choose **Disconnect** or **Unlink** in **Accounts**.
 
 For public GitHub activity, enter a username under **Accounts**. For weather, set your town and temperature units under **Weather**. Open the relevant panel and refresh to request data.
 
-Installed Glass protects Spotify’s refresh token with Windows user encryption (DPAPI) in the package’s LocalCache. The access token and fetched playlists stay in memory. Glass Setup excludes this cache from backups. Windows normally removes it with the package. Trials and installations without secure storage use session-only access.
+Installed Glass protects Spotify and Gmail refresh tokens with Windows user encryption (DPAPI) in the package’s LocalCache. Access tokens and fetched playlists stay in memory. Glass Setup excludes this cache from backups. Windows normally removes it with the package. Without secure storage, access lasts for the current session.
 
 If a service is unavailable, wait for it to recover. You may need to choose **Connect** again if you change accounts or your permission expires or is revoked. The guides explain how to revoke permission at each provider.
 

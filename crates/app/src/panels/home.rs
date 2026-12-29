@@ -592,10 +592,19 @@ impl Home {
         if track.is_some() { 116. } else { 69. }
     }
 
-    pub(super) fn player(&self, v: &mut View, r: Rect, track: Option<&Track>, tint: bool) -> Rect {
+    pub(super) fn player(
+        &self,
+        v: &mut View,
+        r: Rect,
+        track: Option<&Track>,
+        settings: &Settings,
+    ) -> Rect {
         let w = r.width;
         let folder = w - if self.local_audio { 84. } else { 44. };
-        if let Some(rgb) = track.and_then(|t| t.tint).filter(|_| tint) {
+        if let Some(rgb) = track
+            .and_then(|t| t.tint)
+            .filter(|_| settings.enabled("album"))
+        {
             v.gradient(r, 18., rgb, 0.26, 0.07);
         } else {
             v.rect(
@@ -636,12 +645,7 @@ impl Home {
 
         let side = (w - 220.).clamp(48., 92.);
         let cover = r.at(12., (r.height - side) / 2., side, side);
-        if let Some(art) = &track.artwork {
-            v.photo(cover, art.clone(), 13., 1., 0.5);
-        } else {
-            v.rect(cover, 13., v.ink, 0.07);
-            v.icon(cover, '\u{e8d6}', 26., v.accent_text());
-        }
+        super::player::media_image(v, cover, track, settings);
         let x = side + 26.;
         let room = w - x - 12.;
         let (title, artist) = super::player::metadata(track);
@@ -661,11 +665,7 @@ impl Home {
         let y = if track.duration > 0 { 74. } else { 50. };
         let left = x + (room - 128.) / 2.;
         let label_width = (left - x - 4.).max(0.);
-        let position = if track.can_seek {
-            self.seek_preview.unwrap_or(track.position)
-        } else {
-            track.position
-        };
+        let position = super::player::media_position(track, self.seek_preview);
         if track.duration > 0 {
             timeline(
                 v,
@@ -708,13 +708,14 @@ impl Home {
             let face = v.button_face(button, action, false);
             let ink = if action == "play" {
                 let hover = v.fade("media-play", v.over(button));
-                v.rect(
+                super::player::play_face(
+                    v,
                     face,
-                    16.,
-                    glass_ui::style::mix(v.ink, v.accent, hover * 0.2),
-                    1.,
-                );
-                v.base
+                    track,
+                    self.seek_preview,
+                    settings.enabled("mediaProgress"),
+                    hover,
+                )
             } else {
                 v.ink
             };
@@ -821,12 +822,7 @@ impl Home {
         let mut y = 50.;
         if settings.enabled("media") {
             let height = Self::player_height(track);
-            let summary = self.player(
-                v,
-                body.at(0., y + 8., w, height),
-                track,
-                settings.enabled("album"),
-            );
+            let summary = self.player(v, body.at(0., y + 8., w, height), track, settings);
             v.button_hit(summary, "player", 13.);
             if track.is_some_and(Track::volume_only) {
                 let x = summary.x - body.x + summary.width + 14.;
@@ -1565,7 +1561,7 @@ mod tests {
             &mut view,
             Rect::new(0., 0., 420., 116.),
             Some(&track),
-            false,
+            &Settings::default(),
         );
         assert_eq!(summary, Rect::new(12., 12., 92., 92.));
         assert!(summary.contains(30., 24.));
@@ -1621,7 +1617,7 @@ mod tests {
                 &mut view,
                 Rect::new(0., 0., 420., height),
                 Some(&track),
-                true,
+                &Settings::default(),
             );
             assert!(matches!(
                 view.layers[0].items[0].paint,
@@ -1640,7 +1636,12 @@ mod tests {
             ..Home::default()
         };
         let mut view = View::new(420., 69., (0., 0.), false);
-        home.player(&mut view, Rect::new(0., 0., 420., 69.), None, true);
+        home.player(
+            &mut view,
+            Rect::new(0., 0., 420., 69.),
+            None,
+            &Settings::default(),
+        );
         assert!(view.hits.iter().any(|h| h.action == "stopAudio"));
         assert!(!view.hits.iter().any(|h| h.action == "seek"));
         assert_eq!(media_label(&"\u{1f3b5}".repeat(150)).chars().count(), 128);

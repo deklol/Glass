@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-Xkro+wFessm+1tu+owmEXpnTeNLOrRev4z+w1J7dZO8='; base-uri 'none'; form-action 'none'">
-<title>Glass · Spotify and Discord setup</title>
+<title>Glass · Spotify, Discord and Gmail setup</title>
 <style>
 :root {
   color-scheme: dark;
@@ -26,6 +26,7 @@ body {
               radial-gradient(ellipse 42rem 30rem at -16rem 28rem, #ffb2840c, transparent);
 }
 body:has(#discord:target, #discord :target) { --accent: var(--iris); --wash: #939dff1f }
+body:has(#gmail:target, #gmail :target) { --accent: #ffbd9b; --wash: #fa90631c }
 a { color: var(--accent); text-underline-offset: .2em }
 a:hover { text-decoration-thickness: 2px }
 strong { color: var(--ink); font-weight: 600 }
@@ -44,13 +45,15 @@ nav { border-radius: 999px; padding: .25rem; gap: .15rem; background: #ffffff08;
 nav a { padding: .55rem 1.2rem; gap: .55rem; font-size: .94rem; text-decoration: none; font-weight: 600; color: var(--sub); border-radius: inherit; justify-content: center }
 nav svg { width: 1.18rem; height: 1.18rem }
 nav a:hover, summary:hover, button:hover { background: #ffffff0e; color: var(--ink) }
-body:not(:has(#discord:target, #discord :target)) a[href="#spotify"],
-body:has(#discord:target, #discord :target) a[href="#discord"] {
+body:not(:has(#discord:target, #discord :target, #gmail:target, #gmail :target)) nav a[href="#spotify"],
+body:has(#discord:target, #discord :target) nav a[href="#discord"],
+body:has(#gmail:target, #gmail :target) nav a[href="#gmail"] {
   background: var(--wash); color: var(--accent); box-shadow: inset 0 0 0 1px var(--line);
 }
 @supports selector(:has(*)) {
   body:not(:has(#discord:target, #discord :target)) #discord,
-  body:has(#discord:target, #discord :target) #spotify { display: none }
+  body:not(:has(#gmail:target, #gmail :target)) #gmail,
+  body:has(#discord:target, #discord :target, #gmail:target, #gmail :target) #spotify { display: none }
 }
 article { scroll-margin-top: 18rem; margin-bottom: 3rem }
 article > section { margin-top: 2.5rem }
@@ -61,7 +64,7 @@ p { color: var(--sub); margin-top: .55rem; max-width: 68ch }
 .intro { font-size: 1.06rem; max-width: 70ch }
 .info { gap: 1rem; margin: 1.4rem 0; padding: 1rem 1.25rem; background: var(--wash); border: 1px solid var(--line); border-radius: 1.2rem }
 .info svg { color: var(--accent); width: 1.4rem; height: 1.4rem; align-self: flex-start; margin-top: .15rem }
-.info p { margin: 0; max-width: none }
+.info p { margin: 0; max-width: none; min-width: 0; overflow-wrap: anywhere }
 .hint, footer, details p { font-size: .94rem }
 .hint { max-width: 100%; margin-block: 1.2rem }
 ol { list-style: none; padding: 0; counter-reset: step }
@@ -114,6 +117,7 @@ figure {
 .panel { flex-direction: column; align-items: stretch }
 .panel > b { font-weight: 600; line-height: 1.35 }
 .row { gap: .42rem; justify-content: space-between; flex-wrap: wrap }
+.row > .button:last-child { margin-inline-start: auto }
 .panel svg, .pill svg { width: 1.2rem; height: 1.2rem; color: var(--accent) }
 .field { border: 1px solid #ffffff23; background: #ffffff08; padding: .35rem .55rem; border-radius: .5rem; font-size: .8rem; overflow-wrap: anywhere }
 .focus { border-color: var(--accent); color: var(--accent) }
@@ -142,6 +146,10 @@ figure .provider { font-size: .79rem; color: var(--accent) }
   .address { justify-content: flex-start }
   .address code { font-size: .81rem }
 }
+@media (max-width: 23rem) {
+  nav svg { display: none }
+  nav a { padding-inline: .2rem }
+}
 @media print {
   :root, body { background: white; color-scheme: light; --ink: black; --sub: #222; --accent: #17415d; --line: #777 }
   nav, button { display: none }
@@ -168,6 +176,12 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     <symbol id="voice" viewBox="0 0 24 24">
       <path d="M2 10v4m5-8v12m5-15v18m5-15v12m5-8v4" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>
     </symbol>
+    <symbol id="mail" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round">
+        <rect x="2" y="4.5" width="20" height="15" rx="3.5"/>
+        <path d="m3 6 9 7 9-7"/>
+      </g>
+    </symbol>
     <symbol id="shield" viewBox="0 0 24 24">
       <path d="M12 2 3 5v6q0 7 9 11 9-4 9-11V5ZM8 12l3 3 5-6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
     </symbol>
@@ -184,6 +198,7 @@ figure .provider { font-size: .79rem; color: var(--accent) }
   <nav aria-label="Choose a guide">
     <a href="#spotify"><svg aria-hidden="true"><use href="#music"/></svg>Spotify</a>
     <a href="#discord"><svg aria-hidden="true"><use href="#voice"/></svg>Discord</a>
+    <a href="#gmail"><svg aria-hidden="true"><use href="#mail"/></svg>Gmail</a>
   </nav>
 </header>
 <main>
@@ -245,7 +260,7 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     <li id="spotify-connect">
       <div>
         <h2>Connect in Glass</h2>
-        <p>Right-click the Glass clock and choose <strong>Settings → Accounts</strong>. Under <strong>Spotify</strong>, paste your public ID into <strong>Spotify client ID</strong> and press <strong>Enter</strong>. If the correct ID is already there, leave it in place.</p>
+        <p>Right-click the Glass clock and choose <strong>Settings</strong>. Check that Spotify is on in <strong>Plugins</strong>, then open <strong>Accounts → Spotify</strong>. Paste your public ID into <strong>Spotify client ID</strong> and press <strong>Enter</strong>. If the correct ID is already there, leave it in place.</p>
         <p>Choose <strong>Connect</strong> beside <strong>Spotify playlists</strong>. Glass opens your browser and waits up to two minutes for Spotify to respond.</p>
         <p>In installed Glass, connecting also turns on automatic reconnection for this Windows user. You can turn it off with <strong>Disconnect</strong>.</p>
       </div>
@@ -382,7 +397,7 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     <li id="discord-connect">
       <div>
         <h2>Connect in Glass</h2>
-        <p>Open Discord desktop and sign in. Right-click the Glass clock and choose <strong>Settings → Accounts</strong>. Under <strong>Discord voice</strong>, paste your public ID into <strong>Discord application ID</strong> and press <strong>Enter</strong>. If the correct ID is already there, leave it in place.</p>
+        <p>Open Discord desktop and sign in. Right-click the Glass clock and choose <strong>Settings</strong>. Check that Discord is on in <strong>Plugins</strong>, then open <strong>Accounts → Discord voice</strong>. Paste your public ID into <strong>Discord application ID</strong> and press <strong>Enter</strong>. If the correct ID is already there, leave it in place.</p>
         <p>Choose <strong>Connect</strong> beside <strong>Discord desktop</strong>. Discord desktop checks your permission. If you already approved this app, it can skip the prompt.</p>
       </div>
       <figure aria-hidden="true">
@@ -455,9 +470,148 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     <p class="hint">Discord documentation · <a href="https://docs.discord.com/developers/topics/rpc" target="_blank" rel="noopener">Desktop access and testers</a> · <a href="https://docs.discord.com/developers/topics/oauth2" target="_blank" rel="noopener">Authorisation and permissions</a></p>
   </section>
 </article>
+<article id="gmail" aria-labelledby="gmail-title">
+  <h1 id="gmail-title">Show your Gmail unread count</h1>
+  <p class="intro">The Gmail pill shows how many unread messages are in your inbox. To set it up for your own account, create a Google Cloud project and give Glass its public desktop client ID.</p>
+  <div class="info">
+    <svg aria-hidden="true"><use href="#shield"/></svg>
+    <p><strong>Check the permission</strong> · Google’s <a href="https://developers.google.com/workspace/gmail/api/auth/scopes" target="_blank" rel="noopener">Gmail labels permission</a> allows viewing <strong>and editing</strong> labels. Glass requests only the unread count for <code>INBOX</code>. It makes no label changes and fetches no messages, headers, subjects or senders. Leave Gmail disconnected if you don’t want to grant that permission.</p>
+  </div>
+  <p class="hint">These pictures are examples. Follow the steps in Glass and Google Cloud. <strong>Keep passwords, tokens, client secrets and credential files out of Glass.</strong></p>
+  <ol role="list">
+    <li id="gmail-plugin">
+      <div>
+        <h2>Enable the Gmail plugin</h2>
+        <p>Right-click the Glass clock and open <strong>Settings → Plugins → Gmail</strong>. Turn Gmail on, then go to <strong>Settings → Accounts → Gmail</strong>.</p>
+        <p>Google access starts only after you approve the connection. Already have a desktop client ID for a project you trust? <a href="#gmail-connect">Go to Connect in Glass</a>.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <b>Glass · Settings</b>
+          <div class="row"><span class="provider">Plugins</span><span>Gmail</span><span class="button">On</span></div>
+          <div class="row field focus"><span>Accounts</span><span>Gmail ›</span></div>
+          <svg class="pointer"><use href="#pointer"/></svg>
+        </div>
+      </figure>
+    </li>
+    <li id="gmail-project">
+      <div>
+        <h2>Enable the Gmail API</h2>
+        <p>Open <a href="https://console.cloud.google.com/" target="_blank" rel="noopener">Google Cloud</a>. Use the project picker at the top to select a project you control or choose <strong>New project</strong>. Give it a recognisable name, create it and select it.</p>
+        <p>Open the <a href="https://console.cloud.google.com/apis/library/gmail.googleapis.com" target="_blank" rel="noopener">Gmail API page</a>. Check the project name and select <strong>Enable</strong>. If you see <strong>Manage</strong>, it’s already enabled. Keep the same project selected through step 5.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <span class="provider">Google Cloud · Your project</span>
+          <b>APIs &amp; Services · Library</b>
+          <div class="row"><span><svg><use href="#mail"/></svg></span><span>Gmail API</span><span class="button">Enable</span></div>
+          <svg class="pointer"><use href="#pointer"/></svg>
+        </div>
+      </figure>
+    </li>
+    <li id="gmail-audience">
+      <div>
+        <h2>Add your Google account as a tester</h2>
+        <p>In <a href="https://console.cloud.google.com/auth/branding" target="_blank" rel="noopener">Google Auth Platform → Branding</a>, choose <strong>Get started</strong> if shown. Enter an app name you’ll recognise at sign-in and a support email. For a personal Gmail project choose <strong>External</strong>, supply your contact email and complete the setup.</p>
+        <p>Open <strong>Audience</strong>. For a project in <strong>Testing</strong>, go to <strong>Test users → Add users</strong>, enter the Gmail address you’ll connect and save it. You can keep a personal test project in Testing.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <b>Google Auth Platform · Audience</b>
+          <div class="row"><span>External</span><span class="provider">Testing</span></div>
+          <div class="row"><span>Test users</span><span class="button">Add users</span></div>
+          <svg class="pointer"><use href="#pointer"/></svg>
+        </div>
+      </figure>
+    </li>
+    <li id="gmail-scope">
+      <div>
+        <h2>Choose the labels permission</h2>
+        <p>Open <strong>Data Access → Add or remove scopes</strong>. Find the Gmail API entry ending in <code>gmail.labels</code>. Select that one scope, apply the selection and save. The full permission name is <code>https://www.googleapis.com/auth/gmail.labels</code>.</p>
+        <p>Glass uses the <a href="https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.labels/get" target="_blank" rel="noopener">label lookup</a> to read the <code>messagesUnread</code> number. It doesn’t need access to read, send or delete email.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <b>Data Access</b>
+          <div class="row field focus"><span>✓ Gmail API</span><span>gmail.labels</span></div>
+          <div class="row"><span class="muted">View and edit labels</span><span class="button">Save</span></div>
+          <svg class="pointer"><use href="#pointer"/></svg>
+        </div>
+      </figure>
+    </li>
+    <li id="gmail-client">
+      <div>
+        <h2>Create a desktop client ID</h2>
+        <p>Go to <a href="https://console.cloud.google.com/auth/clients" target="_blank" rel="noopener">Clients</a>, choose <strong>Create client</strong> and set the application type to <strong>Desktop app</strong>. Name it and select <strong>Create</strong>. Copy the full <strong>Client ID</strong> ending in <code>.apps.googleusercontent.com</code>.</p>
+        <p>Glass uses a temporary local browser return address on your PC. Desktop clients need no redirect URL pasted into Google Cloud. You can leave the credential file and client secret alone.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <b>Create OAuth client</b>
+          <div class="row field focus"><span>Desktop app</span><span>⌄</span></div>
+          <div class="row"><span>Client ID</span><span class="button">Copy</span></div>
+          <svg class="pointer"><use href="#pointer"/></svg>
+        </div>
+      </figure>
+    </li>
+    <li id="gmail-connect">
+      <div>
+        <h2>Connect in Glass</h2>
+        <p>Return to <strong>Settings → Accounts → Gmail</strong>. Paste the public ID into <strong>Desktop app client ID</strong> and press <strong>Enter</strong> to save it. Choose <strong>Connect</strong> beside <strong>Gmail inbox count</strong>. Leave Glass running while Google opens in your browser.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <b>Glass · Accounts · Gmail</b>
+          <span class="muted">Desktop app client ID</span>
+          <div class="field focus">….apps.googleusercontent.com</div>
+          <div class="row"><span>Gmail inbox count</span><span class="button">Connect</span></div>
+          <svg class="pointer"><use href="#pointer"/></svg>
+        </div>
+      </figure>
+    </li>
+    <li id="gmail-consent">
+      <div>
+        <h2>Review access and check the count</h2>
+        <p>Choose the Google account you added as a tester. Check the app name and the Gmail labels permission. Cancel if the project is unfamiliar or you see a request for wider mail access. If everything matches, approve the request and return to Glass.</p>
+        <p>The pill checks the inbox about every two minutes while active. The number counts unread messages, so Gmail’s conversation count can differ. Select the pill and choose <strong>Refresh</strong> or <strong>Open Gmail</strong>. Your browser may have a different Google account selected.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <span class="provider">Google · Your app</span>
+          <b>View and edit Gmail labels</b>
+          <div class="row"><span class="muted">Cancel</span><span class="button">Continue</span></div>
+        </div>
+        <div class="row" style="margin-top:.7rem">
+          <div class="pill"><svg><use href="#mail"/></svg><strong>3</strong></div>
+          <span>3 unread emails</span>
+        </div>
+      </figure>
+    </li>
+  </ol>
+  <section aria-labelledby="gmail-help">
+    <h2 id="gmail-help">Gmail help</h2>
+    <details>
+      <summary>Show or pause the pill</summary>
+      <p>Check that Gmail is on under <strong>Settings → Plugins</strong>. Open <strong>Pills</strong> and select <strong>Customise</strong> beside Gmail. Turn on <strong>Show Gmail</strong> and set <strong>Show on → All</strong>. To pause updates and keep the saved connection, choose <strong>None</strong> or turn off Gmail in <strong>Plugins</strong>.</p>
+    </details>
+    <details>
+      <summary>Why does Google ask me to reconnect after a week?</summary>
+      <p>For an external project in Testing, Google’s <a href="https://developers.google.com/identity/protocols/oauth2#expiration" target="_blank" rel="noopener">refresh token rules</a> give this Gmail permission a seven-day refresh token. Use <a href="#gmail-connect">Connect</a> again when it expires. Installed Glass can keep the refresh token encrypted for your Windows account in the package’s local cache. Without secure storage, access lasts for the session.</p>
+    </details>
+    <details>
+      <summary>Google blocked the sign-in or rejected the client</summary>
+      <p>Check that the <a href="#gmail-project">Gmail API</a>, <a href="#gmail-audience">test account</a> and <a href="#gmail-client">Desktop app client</a> all belong to the same project. Verify that you copied the complete public ID. If an organisation restricts access, ask its administrator. Keep the plugin disconnected if Google refuses the request.</p>
+    </details>
+    <details>
+      <summary>How do I disconnect and revoke access?</summary>
+      <p>Open <strong>Settings → Accounts → Gmail</strong> and choose <strong>Disconnect</strong> beside <strong>Gmail on this PC</strong> to stop updates and remove the saved sign-in. To revoke Google access too, open your <a href="https://myaccount.google.com/connections" target="_blank" rel="noopener">Google Account connections</a>, select the app name from step 3, choose <strong>See details → Remove access</strong> and confirm. This affects other clients using that authorisation.</p>
+    </details>
+    <p class="hint">Google documentation · <a href="https://developers.google.com/workspace/guides/configure-oauth-consent" target="_blank" rel="noopener">Consent and test accounts</a> · <a href="https://developers.google.com/identity/protocols/oauth2/native-app" target="_blank" rel="noopener">Desktop authorisation</a> · <a href="https://support.google.com/accounts/answer/13533235?hl=en-GB" target="_blank" rel="noopener">Remove access</a></p>
+  </section>
+</article>
 </main>
 <footer>
-  <a href="#spotify">Spotify guide</a>　·　<a href="#discord">Discord guide</a>
+  <a href="#spotify">Spotify guide</a>　·　<a href="#discord">Discord guide</a>　·　<a href="#gmail">Gmail guide</a>
   <p>This guide works offline. Provider links open in your browser and require internet access. Enter account details only on the provider’s sign-in screen.</p>
 </footer>
 <script>

@@ -46,6 +46,90 @@ pub(crate) fn metadata(track: &Track) -> (&str, &str) {
     }
 }
 
+/// Use one source identity for the bar, Home and player. A missing cover
+/// never displaces a known application icon.
+pub(crate) fn media_image(
+    v: &mut View,
+    rect: Rect,
+    track: &Track,
+    cfg: &crate::settings::Settings,
+) {
+    let cover_only =
+        cfg.compact_layout() && cfg.text("mediaImage") == "Artwork" && track.artwork.is_some();
+    let app = if cover_only {
+        None
+    } else {
+        glass_platform::catalog::resolve_media_icon(&track.source)
+    };
+    if let Some(bytes) = track
+        .artwork
+        .as_ref()
+        .filter(|_| app.is_none() || cfg.text("mediaImage") == "Artwork")
+    {
+        v.photo(
+            rect,
+            bytes.clone(),
+            (rect.width * if cover_only { 12. / 44. } else { 0.29 }).min(13.),
+            1.,
+            0.5,
+        );
+        if let Some(id) = app {
+            let side = (rect.width * 0.47).clamp(14., 24.);
+            let badge = rect.at(rect.width - side + 2., rect.height - side + 2., side, side);
+            v.rect(badge, side * 0.5, v.base, 0.96);
+            v.app_icon(badge.inset(1.5), id, &track.source);
+        }
+    } else if let Some(id) = app {
+        v.app_icon(rect, id, &track.source);
+    } else {
+        v.icon(
+            rect,
+            '\u{e8d6}',
+            (rect.width * 0.62).min(26.),
+            v.accent_text(),
+        );
+    }
+}
+
+pub(crate) fn media_position(track: &Track, preview: Option<u32>) -> u32 {
+    preview
+        .filter(|_| track.can_seek)
+        .unwrap_or(track.position)
+        .min(track.duration)
+}
+
+/// Clip the same circular face instead of scaling a second shape. Reuse the
+/// media timeline, so paused playback and seeking never need a separate timer.
+pub(crate) fn play_face(
+    v: &mut View,
+    face: Rect,
+    track: &Track,
+    preview: Option<u32>,
+    show_progress: bool,
+    hover: f32,
+) -> u32 {
+    use glass_ui::style::{mix, readable};
+    let radius = face.height * 0.5;
+    let plain = mix(v.ink, v.accent, hover * 0.2);
+    if !show_progress || track.duration == 0 {
+        v.rect(face, radius, plain, 1.);
+        return v.base;
+    }
+    let fraction = media_position(track, preview) as f32 / track.duration as f32;
+    let empty = readable(mix(v.base, v.ink, 0.52 + 0.07 * hover), v.base);
+    let full = readable(mix(v.accent, v.ink, 0.16 + 0.14 * hover), v.base);
+    v.rect(face, radius, empty, 1.);
+    if fraction > 0. {
+        let outer = v.current_clip();
+        let height = face.height * fraction;
+        let fill = face.at(0., face.height - height, face.width, height);
+        v.clip(Some(outer.map_or(fill, |r| fill.intersection(r))));
+        v.rect(face, radius, full, 1.);
+        v.clip(outer);
+    }
+    v.base
+}
+
 pub(crate) fn transport(track: &Track) -> [(&'static str, char, f32, bool); 3] {
     [
         ("prev", '\u{e892}', 12., track.can_previous),
@@ -241,6 +325,9 @@ impl Desktop {
 }
 
 pub fn command(d: &mut Desktop, action: &str) -> Result<(), &'static str> {
+    if !d.cfg.enabled(crate::plugins::SPOTIFY.key) && action != "auto" {
+        return Err("Enable Spotify in Plugins first.");
+    }
     let (verb, id) = action.split_once(':').unwrap_or((action, ""));
     if matches!(verb, "auto" | "only") {
         if d.local.active() {
@@ -406,16 +493,18 @@ pub fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
         "Now playing"
     };
     v.text(body.at(0., 0., w - 186., 33.), source, 19., v.ink, true);
-    tab_strip(
-        v,
-        body.at(w - 178., 0., 138., TAB_HEIGHT),
-        "music",
-        [
-            ("auto", "Auto", !library && !d.local.active()),
-            ("only", "Spotify", library),
-        ]
-        .into_iter(),
-    );
+    if d.cfg.enabled(crate::plugins::SPOTIFY.key) {
+        tab_strip(
+            v,
+            body.at(w - 178., 0., 138., TAB_HEIGHT),
+            "music",
+            [
+                ("auto", "Auto", !library && !d.local.active()),
+                ("only", "Spotify", library),
+            ]
+            .into_iter(),
+        );
+    }
     if v.collect_access {
         v.labels.insert("close".into(), "Close player".into());
         v.labels
@@ -425,8 +514,7 @@ pub fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
     }
     v.tool(body.at(w - 32., 0., 32., 32.), '\u{e711}', "close");
     let card = body.at(0., CARD_TOP, w, Home::player_height(d.track.as_ref()));
-    d.home
-        .player(v, card, d.track.as_ref(), d.cfg.enabled("album"));
+    d.home.player(v, card, d.track.as_ref(), &d.cfg);
     if d.track.is_some() {
         let volume = card.at(0., card.height + 8., w, 32.);
         volume_control(v, volume, d.player_volume());
@@ -451,6 +539,48 @@ fn field(v: &mut View, rect: Rect, text: &str, hint: &str) {
 mod tests {
     use super::*;
     const ID: &str = "0123456789abcdefghijkl";
+
+    #[test]
+    fn a_paused_track_seek_and_unknown_duration_use_the_same_clipped_button() {
+        let mut track = Track {
+            title: "".into(),
+            artist: "".into(),
+            source: "".into(),
+            position: 30,
+            duration: 120,
+            can_seek: true,
+            playing: false,
+            artwork: None,
+            tint: None,
+            can_toggle: true,
+            can_next: false,
+            can_previous: false,
+        };
+        let face = Rect::new(10., 10., 28., 28.);
+        for (preview, seconds, show, fill) in [
+            (None, 120, true, 7.),
+            (Some(60), 120, true, 14.),
+            (Some(140), 120, true, 28.),
+            (None, 0, true, 0.),
+            (None, 120, false, 0.),
+        ] {
+            track.duration = seconds;
+            let mut v = View::new(90., 90., (-1., -1.), false);
+            let outer = Rect::new(0., 1., 60., 62.);
+            v.layer("button", outer);
+            v.clip(Some(outer));
+            play_face(&mut v, face, &track, preview, show, 0.);
+            assert_eq!(v.current_clip(), Some(outer));
+            let items = &v.layers[0].items;
+            assert_eq!(items.len(), if fill > 0. { 2 } else { 1 });
+            if fill > 0. {
+                assert_eq!(
+                    items[1].clip,
+                    Some(Rect::new(10., 38. - outer.y - fill, 28., fill))
+                );
+            }
+        }
+    }
 
     #[test]
     fn no_implicit_library_or_playback_request_on_entry() {

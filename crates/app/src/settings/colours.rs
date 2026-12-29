@@ -33,11 +33,22 @@ pub(crate) fn light(cfg: &Settings, system_light: bool) -> bool {
     }
 }
 
-// Each pair is dark then light. The media glow and liquid reflection have
-// their own hues. In Custom mode every effect follows the original accent.
-fn palette(name: &str, light: bool) -> (u32, u32, Option<u32>, Option<u32>) {
-    let i = usize::from(light);
+// Afterglow uses the colours in docs/images/glass.svg. Changing palettes
+// keeps its white glass edge and typography while replacing the effect hues.
+fn palette(name: &str, light: bool, afterglow: bool) -> (u32, u32, EffectColours) {
+    let mut effects = EffectColours {
+        rim: afterglow.then_some(0xffffff),
+        ..EffectColours::default()
+    };
+    let i = usize::from(light && !afterglow);
     let (surface, accent, glow, liquid) = match name {
+        "Custom" if afterglow => {
+            effects.underlight = Some(0xffca93);
+            effects.indicator = Some(0xf4b489);
+            effects.glow = Some(0x79eaca);
+            effects.liquid = Some(0xe3d4ff);
+            return (0x161619, 0xffbe8f, effects);
+        }
         "Cobalt" => (
             [0x0c182e, 0xe9f2ff],
             [0x80beff, 0x61a7fc],
@@ -80,23 +91,33 @@ fn palette(name: &str, light: bool) -> (u32, u32, Option<u32>, Option<u32>) {
             0xaabfd4,
             0xe5ecf3,
         ),
-        _ => return ([style::BASE, 0xf9f8f5][i], style::ACCENT, None, None),
+        _ => return ([style::BASE, 0xf9f8f5][i], style::ACCENT, effects),
     };
-    (surface[i], accent[i], Some(glow), Some(liquid))
+    effects.glow = Some(glow);
+    effects.liquid = Some(liquid);
+    (surface[i], accent[i], effects)
 }
 
-pub(crate) fn sample(name: &str, light: bool) -> u32 {
-    palette(name, light).1
+pub(crate) fn sample(cfg: &Settings, name: &str, system_light: bool) -> u32 {
+    palette(
+        name,
+        light(cfg, system_light),
+        cfg.text("theme") == "Afterglow",
+    )
+    .1
 }
 
 fn resolve(cfg: &Settings, light: bool) -> Colours {
     // Only explicit values take precedence. Schema defaults for earlier
     // versions must not mask the selected palette or overwrite a saved tint.
     let colour = |key: &str| parse_hex(cfg.values.get(key)?.as_str()?);
-    let (surface, accent, glow, liquid) = palette(cfg.text("palette"), light);
+    let afterglow = cfg.text("theme") == "Afterglow";
+    let (surface, accent, effects) = palette(cfg.text("palette"), light, afterglow);
     let base = colour("surfaceColor").unwrap_or(surface);
     let (primary, secondary) = if bright(base) {
         (0x18181b, 0x45454c)
+    } else if afterglow {
+        (0xfbfbfc, 0xc8c6d2)
     } else {
         (style::INK, style::DIM)
     };
@@ -112,10 +133,11 @@ fn resolve(cfg: &Settings, light: bool) -> Colours {
         dim: readable(dim, base),
         accent: colour("accent").unwrap_or(accent),
         effects: EffectColours {
-            underlight: colour("underlightColor"),
-            glow: colour("glowColor").or(glow),
-            liquid: colour("liquidColor").or(liquid),
-            indicator: colour("indicatorColor"),
+            underlight: colour("underlightColor").or(effects.underlight),
+            glow: colour("glowColor").or(effects.glow),
+            liquid: colour("liquidColor").or(effects.liquid),
+            indicator: colour("indicatorColor").or(effects.indicator),
+            ..effects
         },
     }
 }
@@ -184,11 +206,12 @@ mod tests {
     #[test]
     fn all_palettes_match_their_swatches_and_keep_text_visible() {
         let mut cfg = Settings::default();
+        cfg.set_text("theme", "System");
         for light in [false, true] {
             for &name in PALETTES {
                 cfg.set_text("palette", name);
                 let c = resolve(&cfg, light);
-                assert_eq!(c.accent, sample(name, light));
+                assert_eq!(c.accent, sample(&cfg, name, light));
                 assert_eq!(bright(c.base), light);
                 for ink in [c.ink, c.dim, style::accent_text(c.accent, c.base)] {
                     assert!(style::contrast(ink, c.base) >= 4.5, "{name}");
@@ -197,6 +220,79 @@ mod tests {
                 assert_eq!(c.effects.liquid.is_none(), name == "Custom");
             }
         }
+    }
+
+    #[test]
+    fn afterglow_matches_the_artwork_in_both_windows_modes() {
+        let mut cfg = Settings::default();
+        cfg.set_text("palette", "Cobalt");
+        cfg.set_text("theme", "Afterglow");
+        assert_eq!(cfg.text("palette"), "Custom");
+        let mut view = View::new(1., 1., (0., 0.), true);
+        for system in [false, true] {
+            view.system_light = system;
+            apply(&cfg, &mut view);
+            assert!(!light(&cfg, system));
+            assert_eq!(view.base, 0x161619);
+            assert_eq!((view.ink, view.dim), (0xfbfbfc, 0xc8c6d2));
+            assert_eq!(view.accent, 0xffbe8f);
+            assert_eq!(view.accent, sample(&cfg, "Custom", system));
+            assert_eq!(view.effects.rim, Some(0xffffff));
+            for (key, expected) in [
+                ("underlightColor", 0xffca93),
+                ("glowColor", 0x79eaca),
+                ("liquidColor", 0xe3d4ff),
+                ("indicatorColor", 0xf4b489),
+            ] {
+                assert_eq!(preview(&cfg, key, false), expected);
+                assert!(style::contrast(expected, view.base) >= 4.5);
+            }
+        }
+        cfg.set_text("theme", "Dark");
+        apply(&cfg, &mut view);
+        assert_eq!(view.effects, EffectColours::default());
+        assert_eq!(view.dim, style::DIM);
+    }
+
+    #[test]
+    fn compact_artwork_and_clock_are_defaults_only() {
+        let mut cfg = Settings::default();
+        cfg.set_text("theme", "Afterglow");
+        assert_eq!(cfg.text("mediaImage"), "Artwork");
+        assert_eq!(cfg.text("clock"), "24 h");
+        cfg.toggle("afterglowLayout");
+        assert_eq!(cfg.text("mediaImage"), "App icon");
+        assert_eq!(cfg.text("clock"), "12 h");
+        cfg.set_text("mediaImage", "App icon");
+        cfg.set_text("clock", "12 h");
+        cfg.toggle("afterglowLayout");
+        assert_eq!(cfg.text("mediaImage"), "App icon");
+        assert_eq!(cfg.text("clock"), "12 h");
+    }
+
+    #[test]
+    fn afterglow_respects_manual_overrides_and_palette_changes() {
+        let mut cfg = Settings::default();
+        cfg.set_text("accent", "#ffe1aa");
+        cfg.set_text("glowColor", "#b97f85");
+        cfg.set_text("surfaceColor", "#fafffc");
+        cfg.set_text("theme", "Afterglow");
+        let c = resolve(&cfg, false);
+        assert_eq!(c.base, 0xfafffc);
+        assert_eq!(c.accent, 0xffe1aa);
+        assert_eq!(c.effects.glow, Some(0xb97f85));
+        for ink in [c.ink, c.dim] {
+            assert!(style::contrast(ink, c.base) >= 4.5);
+        }
+        clear(&mut cfg);
+        assert_eq!(preview(&cfg, "glowColor", false), 0x79eaca);
+        cfg.set_text("palette", "Orchid");
+        let c = resolve(&cfg, false);
+        assert_eq!(c.accent, sample(&cfg, "Orchid", true));
+        assert_eq!(c.base, 0x20172f);
+        assert_eq!(c.effects.rim, Some(0xffffff));
+        assert_eq!(c.effects.glow, Some(0xfe91c7));
+        assert_eq!(c.effects.indicator, None);
     }
 
     #[test]
@@ -225,6 +321,9 @@ mod tests {
         clear(&mut cfg);
         assert_eq!(cfg.text("stripColor"), "#781937");
         assert_eq!(cfg.text("palette"), "Orchid");
-        assert_eq!(preview(&cfg, "accent", false), sample("Orchid", false));
+        assert_eq!(
+            preview(&cfg, "accent", false),
+            sample(&cfg, "Orchid", false)
+        );
     }
 }

@@ -1092,6 +1092,7 @@ fn run(receive: Receiver<Request>, queue: Weak<Queue>, updates: &Mutex<Snapshot>
         if discord {
             track = Some(Track::discord_audio());
         }
+        crate::catalog::prepare_media_icon(track.as_ref().map(|track| track.source.as_str()));
         let rows = if mixer_open() {
             mixer.rows().map(Arc::from)
         } else {
@@ -1134,6 +1135,7 @@ fn run(receive: Receiver<Request>, queue: Weak<Queue>, updates: &Mutex<Snapshot>
         }
         active.publish(&mut snapshot, state);
     }
+    crate::catalog::prepare_media_icon(None);
     if let (Some(service), Some(token)) = (manager, subscription) {
         let _ = service.RemoveCurrentSessionChanged(token);
     }

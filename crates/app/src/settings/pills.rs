@@ -1,6 +1,7 @@
 //! Each imported pill keeps its slot across reimports, bar moves and monitor changes.
 use super::{ISLANDS, Kind, Row, Settings, schema::PILL_DISPLAYS};
 use crate::extensions::{Pill, SLOTS};
+use glass_platform::pill_feed::Key;
 use glass_ui::style::parse_hex;
 
 fn row(key: impl Into<String>, label: impl Into<String>, kind: Kind) -> Row {
@@ -57,6 +58,7 @@ impl Settings {
         let id = prior
             .or_else(|| SLOTS.into_iter().find(|&id| !self.custom.contains_key(id)))
             .ok_or("All eight custom pill slots are full. Remove one before adding another.")?;
+        self.set_feed_key(id, None);
         self.custom.insert(id.into(), pill);
         if prior.is_none() {
             let index = self
@@ -73,14 +75,36 @@ impl Settings {
         if self.custom.remove(id).is_none() {
             return false;
         }
+        self.set_feed_key(id, None);
         self.order.retain(|name| name != id);
         self.pill_opacity.remove(id);
+        self.clear_placement(id);
         self.values.remove(&format!("display.{id}"));
         self.values.remove(&format!("pillColor.{id}"));
         true
     }
 
+    pub(crate) fn feed_key(&self, id: &str) -> Option<Key> {
+        use std::ops::Bound::{Excluded, Included};
+        self.values
+            .range::<str, _>((Included("feed."), Excluded("feed/")))
+            .find_map(|(key, value)| (key.strip_prefix("feed.") == Some(id)).then_some(value))
+            .and_then(|value| Key::parse(value.as_str()?))
+    }
+
+    pub(crate) fn set_feed_key(&mut self, id: &str, key: Option<Key>) {
+        let field = format!("feed.{id}");
+        if let Some(key) = key {
+            if self.custom_pill(id).is_some_and(Pill::uses_feed) {
+                self.values.insert(field, key.to_string().into());
+            }
+        } else {
+            self.values.remove(&field);
+        }
+    }
+
     pub(super) fn valid_custom_pills(&self) -> bool {
+        let mut pairs = std::collections::HashSet::new();
         self.custom.len() <= SLOTS.len()
             && self.custom.iter().all(|(slot, pill)| {
                 SLOTS.contains(&slot.as_str())
@@ -93,6 +117,10 @@ impl Settings {
                     })
             })
             && self.values.keys().all(|key| {
+                if let Some(id) = key.strip_prefix("feed.") {
+                    return self.custom_pill(id).is_some_and(Pill::uses_feed)
+                        && self.feed_key(id).is_some_and(|value| pairs.insert(value));
+                }
                 key.strip_prefix("pillColor.")
                     .or_else(|| key.strip_prefix("display."))
                     .is_none_or(|id| self.pill_name(id).is_some())
@@ -120,6 +148,8 @@ impl Settings {
                 continue;
             };
             let display = match self.text(&format!("display.{id}")) {
+                _ if !self.provider_enabled(id) => "Plugin off",
+                _ if self.custom_placement(id) => "By display",
                 "None" => "Hidden",
                 "Primary" if self.enabled("both") => "Primary display",
                 "Secondary" if self.enabled("both") => "Secondary displays",
@@ -159,6 +189,12 @@ impl Settings {
             ));
         }
         if self.order.iter().any(|other| other == id) || id == "tray" {
+            if self.custom_placement(id) {
+                rows.push(row("","Individual display choices are active. Choosing Show on resets those choices for this pill.",Kind::Note));
+            }
+            if !self.monitors.is_empty() {
+                rows.push(row("settings:Displays", "Displays", Kind::Action));
+            }
             let choices = if self.enabled("both") {
                 PILL_DISPLAYS
             } else {
@@ -201,7 +237,7 @@ impl Settings {
             rows.extend(self.media_rows());
         }
         let link = match id {
-            "discord" | "github" => Some("Accounts"),
+            "discord" | "gmail" | "github" => Some("Accounts"),
             "weather" => Some("Weather"),
             "chatgpt" | "ai" => Some("AI limits"),
             "apps" | "tray" => Some("Bar"),
@@ -213,6 +249,35 @@ impl Settings {
         }
         if id == "wallpaper" {
             rows.push(row("", "Click the pill to choose a Glass preview image. Your Windows wallpaper stays unchanged.", Kind::Note));
+        }
+        if !self.provider_enabled(id) {
+            rows.push(row("", "Enable this plugin to show the pill.", Kind::Note));
+            rows.push(row("settings:Plugins", "Plugins", Kind::Action));
+        }
+        if self.custom_pill(id).is_some_and(Pill::uses_feed) {
+            let paired = self.feed_key(id).is_some();
+            if self.enabled(crate::plugins::LOCAL.key) {
+                let action = if paired { "copyFeed" } else { "pairFeed" };
+                rows.push(row(
+                    format!("{action}:{id}"),
+                    "Local pill data",
+                    Kind::Action,
+                ));
+            } else {
+                rows.push(row(
+                    "",
+                    "Enable Local pill data to receive text from a helper.",
+                    Kind::Note,
+                ));
+                rows.push(row("settings:Plugins", "Plugins", Kind::Action));
+            }
+            if paired {
+                rows.push(row(
+                    format!("unpairFeed:{id}"),
+                    "Stop reading this file",
+                    Kind::Action,
+                ));
+            }
         }
         if self.custom.contains_key(id) {
             rows.push(row(

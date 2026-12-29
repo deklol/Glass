@@ -200,8 +200,15 @@ pub struct Backdrop {
     pub saturation: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Afterglow {
+    Pill,
+    Pane,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct Layer {
+    pub afterglow: Option<Afterglow>,
     pub key: String,
     pub bounds: Rect,
     pub items: Vec<Draw>,
@@ -389,6 +396,7 @@ impl DrawBuffers {
 /// Unset channels follow the active accent, including temporary widget themes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EffectColours {
+    pub rim: Option<u32>,
     pub underlight: Option<u32>,
     pub glow: Option<u32>,
     pub liquid: Option<u32>,
@@ -511,6 +519,7 @@ impl View {
     pub fn layer(&mut self, key: impl Into<String>, bounds: Rect) {
         self.clip = None;
         self.layers.push(Layer {
+            afterglow: None,
             key: key.into(),
             bounds,
             items: self.buffers.take(),
@@ -688,6 +697,16 @@ impl View {
         else {
             return;
         };
+        if !own_theme
+            && self.effects.rim.is_some()
+            && let Some(layer) = self.layers.last_mut()
+        {
+            layer.afterglow = Some(if matches!(layer.effect, Effect::Pill { .. }) {
+                Afterglow::Pill
+            } else {
+                Afterglow::Pane
+            });
+        }
         self.rect(r, radius, self.base, backing.opacity);
         let light = self.light_surface();
         let rim = match (own_theme, light) {
@@ -698,7 +717,12 @@ impl View {
         };
         self.push(
             r.inset(0.5),
-            Paint::Rim((radius - 0.5).max(0.), 0xffffff, rim / 255., 1.),
+            Paint::Rim(
+                (radius - 0.5).max(0.),
+                self.effects.rim.filter(|_| !own_theme).unwrap_or(0xffffff),
+                rim / 255.,
+                1.,
+            ),
         );
         if let Some(layer) = self.layers.last_mut() {
             if self.blur.is_some() && backing.opacity < 1. {

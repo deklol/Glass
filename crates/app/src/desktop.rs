@@ -32,6 +32,7 @@ use std::{
 };
 
 struct Sample {
+    feeds: crate::plugins::Feeds,
     codex_running: bool,
     collected: Instant,
     stats: Stats,
@@ -51,6 +52,7 @@ struct HardwareSample {
 
 #[derive(Clone, Copy, Default)]
 struct Watch {
+    feeds: crate::plugins::FeedKeys,
     meters: sources::MeterDemand,
     codex: bool,
     gaming: bool,
@@ -60,7 +62,7 @@ struct Watch {
 }
 
 impl Watch {
-    fn update(&mut self, cfg: &Settings, panel: &str) -> bool {
+    fn update(&mut self, cfg: &Settings, panel: &str, hidden: Option<&Gaming>) -> bool {
         let details = panel.strip_prefix("widget:").unwrap_or(panel);
         let active = |id: &str| details == id || cfg.pill_active(id);
         let hardware = active("hardware");
@@ -71,14 +73,20 @@ impl Watch {
             disk: active("disk"),
             network: active("network") || active("status"),
         };
-        for (id, pill) in cfg.custom_pills() {
-            if cfg.pill_active(id) {
+        let mut feeds = crate::plugins::FeedKeys::default();
+        for (slot, (id, pill)) in cfg.custom_pills().enumerate() {
+            if cfg.pill_active(id) && !hidden.is_some_and(|g| g.hides(id)) {
                 pill.add_demand(&mut meters);
+                if pill.uses_feed() && cfg.enabled(crate::plugins::LOCAL.key) {
+                    feeds[slot] = cfg.feed_key(id);
+                }
             }
         }
         let changed = self.configure(cfg.enabled("game"), hardware)
+            || self.feeds != feeds
             || self.codex != codex
             || self.meters != meters;
+        self.feeds = feeds;
         self.codex = codex;
         self.meters = meters;
         changed
@@ -225,6 +233,12 @@ impl Observer {
                         }
                     });
                     publish.publish(Sample {
+                        feeds: watch
+                            .feeds
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|key| Some((key, glass_platform::pill_feed::read(key)?)))
+                            .collect(),
                         codex_running: watch.codex && codex.running(),
                         collected,
                         stats,
@@ -241,7 +255,7 @@ impl Observer {
             catalog: Some(catalog),
             due: now,
         };
-        observer.update(cfg, "", now);
+        observer.update(cfg, "", now, None);
         observer
     }
 
@@ -253,8 +267,8 @@ impl Observer {
         (next != current).then_some(next)
     }
 
-    fn update(&mut self, cfg: &Settings, panel: &str, now: Instant) {
-        if self.watch.update(cfg, panel) {
+    fn update(&mut self, cfg: &Settings, panel: &str, now: Instant, hidden: Option<&Gaming>) {
+        if self.watch.update(cfg, panel, hidden) {
             *self
                 .observations
                 .requested
@@ -343,11 +357,14 @@ pub struct Desktop {
     pub chatgpt: panels::chatgpt::State,
     pub(crate) insights: crate::insights::Insights,
     pub discord: glass_platform::discord::Voice,
+    pub gmail: glass_platform::gmail::Gmail,
+    pub feeds: crate::plugins::Feeds,
     pub codex_running: bool,
     pub(crate) settings_search: crate::panels::preferences::Search,
     pub(crate) sign_in: glass_platform::startup::Startup,
     pub(crate) review_removal: bool,
     pub(crate) selected_pill: Option<&'static str>,
+    pub(crate) selected_display: Option<String>,
     pub(crate) light_mode: bool,
     pub(crate) remove_via_setup: bool,
     pub(crate) mixer_close: Option<panels::mixer::ClosePrompt>,
@@ -496,11 +513,14 @@ impl Desktop {
             chatgpt: Default::default(),
             insights: Default::default(),
             discord: Default::default(),
+            gmail: Default::default(),
+            feeds: Vec::new(),
             codex_running: false,
             settings_search: Default::default(),
             sign_in: Default::default(),
             review_removal: false,
             selected_pill: None,
+            selected_display: None,
             light_mode: false,
             remove_via_setup: false,
             mixer_close: None,
@@ -820,18 +840,8 @@ impl Desktop {
         if self.notice.take_if(|(_, until)| now >= *until).is_some() {
             redraw = true;
         }
-        redraw |= self.poll_spotify();
+        redraw |= self.sync_plugins() || self.speaking_animation();
         redraw |= self.insights.poll(&self.cfg, &self.panel);
-        let voice_enabled = self.overlay
-            && self.writable
-            && !cfg!(test)
-            && self.cfg.pill_active("discord")
-            && self.cfg.enabled("discordLink");
-        redraw |= self.discord.sync(
-            voice_enabled,
-            self.panel == "discord",
-            self.cfg.text("discordApp"),
-        ) || self.speaking_animation();
         redraw |= self.chatgpt.sync(
             &self.cfg,
             matches!(self.panel.as_str(), "chatgpt" | "widget:ai"),
@@ -905,6 +915,9 @@ impl Desktop {
             if !self.codex_running && self.panel == "chatgpt" {
                 self.open("");
             }
+            self.feeds = sample.feeds;
+            self.feeds
+                .retain(|(key, _)| self.observer.watch.feeds.contains(&Some(*key)));
             self.stats = sample.stats;
             if let Some(hardware) = sample
                 .hardware
@@ -1040,7 +1053,12 @@ impl Application for Desktop {
         };
         if observe {
             let monitoring = self.observer.watch.hardware;
-            self.observer.update(&self.cfg, &self.panel, Instant::now());
+            let hidden = (self.cfg.enabled("game") && (self.game_active || self.game))
+                .then_some(&self.gaming);
+            self.observer
+                .update(&self.cfg, &self.panel, Instant::now(), hidden);
+            self.feeds
+                .retain(|(key, _)| self.observer.watch.feeds.contains(&Some(*key)));
             if monitoring && !self.observer.watch.hardware {
                 self.monitor.clear();
             }
@@ -1082,6 +1100,7 @@ impl Application for Desktop {
             || self.alerts.loading_icon()
             || self.panel == "quick:Mixer" && !self.devices.preview
             || self.player.spotify.busy()
+            || self.gmail.busy()
             || self.meter.is_some()
             || self.shot.is_some()
             || self.startup.elapsed().as_secs() < 2
@@ -1675,47 +1694,76 @@ mod observation_tests {
         let mut cfg = Settings::default();
         cfg.toggle("island:hardware");
         let mut watch = Watch::default();
-        assert!(watch.update(&cfg, ""));
+        assert!(watch.update(&cfg, "", None));
         assert!(watch.hardware && watch.codex && watch.meters.cpu);
         assert!(watch.meters.memory && watch.meters.disk && watch.meters.network);
         for id in ["memory", "cpu", "disk", "network", "hardware", "chatgpt"] {
             cfg.set_text(&format!("display.{id}"), "None");
         }
-        assert!(watch.update(&cfg, ""));
+        assert!(watch.update(&cfg, "", None));
         assert!(!watch.hardware && !watch.codex);
         assert!(
             watch.meters.network,
             "the status connection icon still needs network data"
         );
         cfg.set_text("display.status", "None");
-        assert!(watch.update(&cfg, ""));
+        assert!(watch.update(&cfg, "", None));
         assert_eq!(watch.meters, sources::MeterDemand::default());
-        assert!(!watch.update(&cfg, ""));
-        assert!(watch.update(&cfg, "widget:network"));
+        assert!(!watch.update(&cfg, "", None));
+        assert!(watch.update(&cfg, "widget:network", None));
         assert!(watch.meters.network && !watch.meters.cpu);
-        assert!(watch.update(&cfg, "hardware"));
+        assert!(watch.update(&cfg, "hardware", None));
         assert!(watch.hardware && watch.meters.cpu && !watch.meters.network);
-        assert!(watch.update(&cfg, "chatgpt"));
+        assert!(watch.update(&cfg, "chatgpt", None));
         assert!(watch.codex && !watch.hardware && !watch.meters.cpu);
         cfg.set_text("display.disk", "Secondary");
-        assert!(watch.update(&cfg, ""));
+        assert!(watch.update(&cfg, "", None));
         assert!(watch.meters.disk && !watch.codex);
         cfg.toggle("island:disk");
-        assert!(watch.update(&cfg, ""));
+        assert!(watch.update(&cfg, "", None));
         assert!(!watch.meters.disk);
         let (id, _) = cfg
             .import_pill(crate::extensions::TEMPLATE.as_bytes())
             .unwrap();
-        assert!(watch.update(&cfg, ""));
+        assert!(watch.update(&cfg, "", None));
         assert!(watch.meters.network);
         cfg.set_text(&format!("display.{id}"), "None");
-        assert!(!watch.update(&cfg, "widget:network"));
-        assert!(watch.update(&cfg, ""));
+        assert!(!watch.update(&cfg, "widget:network", None));
+        assert!(watch.update(&cfg, "", None));
         assert_eq!(watch.meters, sources::MeterDemand::default());
+    }
+
+    #[test]
+    fn local_snapshots_stop_when_hidden_unpaired_or_suppressed() {
+        let mut cfg = Settings::default();
+        let (id, _) = cfg
+            .import_pill(br#"{"version":1,"name":"Jobs","text":"{value}"}"#)
+            .unwrap();
+        let key =
+            glass_platform::pill_feed::Key::parse("aabbccdd11223344aabbccdd11223344").unwrap();
+        cfg.set_feed_key(id, Some(key));
+        let mut watch = Watch::default();
+        watch.update(&cfg, "", None);
+        assert!(!watch.feeds.contains(&Some(key)));
+        cfg.toggle("plugin.local");
+        assert!(watch.update(&cfg, "", None));
+        assert!(watch.feeds.contains(&Some(key)));
+        assert!(watch.update(&cfg, "", Some(&Gaming::new(&cfg))));
+        assert!(!watch.feeds.contains(&Some(key)));
+        cfg.set_text(&format!("display.{id}"), "None");
+        watch.update(&cfg, "", None);
+        assert!(!watch.feeds.contains(&Some(key)));
+        cfg.set_text(&format!("display.{id}"), "All");
+        watch.update(&cfg, "", None);
+        assert!(watch.feeds.contains(&Some(key)));
+        cfg.set_feed_key(id, None);
+        assert!(watch.update(&cfg, "", None));
+        assert!(!watch.feeds.contains(&Some(key)));
     }
 
     fn sample(cpu: f32, watch: Watch, at: Instant) -> Sample {
         Sample {
+            feeds: Vec::new(),
             codex_running: false,
             collected: at,
             stats: Stats {

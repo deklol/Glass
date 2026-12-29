@@ -5,10 +5,12 @@ use crate::{
 mod alt_tab;
 mod coverage;
 mod fullscreen;
+mod monitors;
 mod overlay;
 mod playback;
 mod surface;
 use glass_ui::view::{Application, Cursor, Event, Key, View, target};
+pub use monitors::Monitor;
 use overlay::ReturnShortcut;
 pub use overlay::{Display, GlowSource, Host, Overlay};
 use std::{
@@ -321,11 +323,17 @@ fn session(
             );
             return Ok(Route::Rebuild);
         };
-        for screen in overlay::screens(mode.all)? {
+        let (screens, monitors) =
+            monitors::enumerate(mode.all || crate::guardian::supervised_desktop())?;
+        app.set_monitors(monitors);
+        for screen in screens {
             windows.push(Surface::new(Some(screen), &renderer)?);
         }
         Some(keys)
     } else {
+        if let Ok((_, monitors)) = monitors::enumerate(false) {
+            app.set_monitors(monitors);
+        }
         windows.push(Surface::new(None, &renderer)?);
         None
     };
@@ -456,7 +464,7 @@ unsafe extern "system" fn window_message(
             }
             WM_DPICHANGED => {
                 if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_POPUP.0 != 0 {
-                    PENDING.set(PENDING.get() | TOPOLOGY | RESIZE);
+                    PENDING.set(PENDING.get() | TOPOLOGY | RESIZE | CANCEL);
                     let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
                     return LRESULT(0);
                 }
@@ -490,7 +498,10 @@ unsafe extern "system" fn window_message(
                 return LRESULT(0);
             }
             WM_SIZE => RESIZE,
-            WM_DISPLAYCHANGE => RESIZE | TOPOLOGY,
+            // Never dispatch a release against a layout from a different DPI
+            // or screen arrangement than the original pointer press.
+            WM_DISPLAYCHANGE => RESIZE | TOPOLOGY | CANCEL,
+            WM_DEVICECHANGE if w.0 == DBT_DEVNODES_CHANGED as usize => TOPOLOGY,
             WM_MOVE | WM_SETFOCUS => ACCESS_LAYOUT,
             WM_SETTINGCHANGE => SETTINGS | TOPOLOGY,
             WM_THEMECHANGED | WM_SYSCOLORCHANGE => SETTINGS,
@@ -769,17 +780,25 @@ fn pump(
                 if !IsWindow(Some(hwnd)).as_bool() {
                     return Ok(Route::Quit);
                 }
-                if pending & TOPOLOGY != 0
-                    && let Some(mode) = mode
-                {
-                    let current = overlay::screens(mode.all)?;
-                    if current.len() != peers.len() + 1
-                        || peers
-                            .iter()
-                            .chain([&*active])
-                            .any(|p| p.screen.is_none_or(|s| !current.contains(&s)))
-                    {
-                        return Ok(Route::Rebuild);
+                if pending & TOPOLOGY != 0 {
+                    if let Some(mode) = mode {
+                        let (current, monitors) =
+                            monitors::enumerate(mode.all || crate::guardian::supervised_desktop())?;
+                        if current.len() != peers.len() + 1 {
+                            return Ok(Route::Rebuild);
+                        }
+                        for surface in peers.iter_mut().chain([&mut *active]) {
+                            let Some(screen) = current
+                                .iter()
+                                .find(|s| Some(s.display) == surface.display())
+                            else {
+                                return Ok(Route::Rebuild);
+                            };
+                            surface.reposition(*screen)?;
+                        }
+                        app.set_monitors(monitors);
+                    } else if let Ok((_, monitors)) = monitors::enumerate(false) {
+                        app.set_monitors(monitors);
                     }
                 }
                 if pending & (CANCEL | CAPTURE_LOST) != 0 {
@@ -814,9 +833,11 @@ fn pump(
                             .update(hwnd, active.dimensions.2, &[], None);
                     }
                     if !hidden {
-                        active.dimensions = geometry(hwnd)?;
-                        for peer in peers.iter_mut() {
-                            peer.dimensions = geometry(peer.hwnd())?;
+                        if mode.is_none() || pending & TOPOLOGY == 0 {
+                            active.resize()?;
+                            for peer in peers.iter_mut() {
+                                peer.resize()?;
+                            }
                         }
                         period = refresh_period();
                     }

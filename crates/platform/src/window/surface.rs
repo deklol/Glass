@@ -99,6 +99,44 @@ pub(super) struct Surface {
 }
 
 impl Surface {
+    pub(super) fn resize(&mut self) -> Result<()> {
+        self.dimensions = geometry(self.hwnd())?;
+        if let Some(widgets) = &mut self.widgets {
+            widgets.dimensions = geometry(widgets.hwnd())?;
+        }
+        Ok(())
+    }
+
+    /// Preserve the interface and desktop planes when Windows moves or scales a
+    /// monitor. The widget window must never inherit the interface's topmost flag.
+    pub(super) fn reposition(&mut self, screen: Screen) -> Result<()> {
+        let hwnd = self.hwnd();
+        let mut actual = RECT::default();
+        let expected = screen.work;
+        // SAFETY: Only this STA moves these owned popup windows. Keep both
+        // z-order and focus unchanged, including on negative desktop origins.
+        unsafe {
+            GetWindowRect(hwnd, &mut actual)?;
+            if actual != expected {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    expected.left,
+                    expected.top,
+                    expected.right - expected.left,
+                    expected.bottom - expected.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                )?;
+            }
+        }
+        self.screen = Some(screen);
+        self.dimensions = geometry(hwnd)?;
+        if let Some(widgets) = &mut self.widgets {
+            widgets.reposition(screen)?;
+        }
+        Ok(())
+    }
+
     pub fn new(screen: Option<Screen>, renderer: &std::rc::Rc<Renderer>) -> Result<Self> {
         Self::build(screen, Plane::Interface, renderer)
     }
@@ -392,7 +430,9 @@ fn split_widgets(main: &mut View, widgets: &mut View) {
 #[cfg(feature = "measure-offscreen")]
 pub(super) fn measure(app: &mut impl Host) -> Result<()> {
     let renderer = Renderer::new()?;
-    let mut screens = overlay::screens(true)?
+    let (displays, monitors) = monitors::enumerate(true)?;
+    app.set_monitors(monitors);
+    let mut screens = displays
         .into_iter()
         .map(|screen| Surface::new(Some(screen), &renderer))
         .collect::<Result<Vec<_>>>()?;

@@ -1,4 +1,5 @@
-use glass_ui::view::{Draw, Paint, Rect};
+use crate::composition::afterglow;
+use glass_ui::view::{Afterglow, Draw, Paint, Rect};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -1068,6 +1069,27 @@ impl Canvas<'_> {
         }
     }
 
+    fn body_gradient(
+        &self,
+        r: Rect,
+        spec: afterglow::Gradient,
+    ) -> Result<ID2D1LinearGradientBrush> {
+        let axis = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2::new(spec.start_x, 0.),
+            endPoint: Vector2::new(spec.end_x, 1.),
+        };
+        let stops = spec.stops.map(|(position, rgb, alpha)| D2D1_GRADIENT_STOP {
+            position,
+            color: color(rgb, alpha),
+        });
+        let brush = self.gradient(axis, &stops)?;
+        // SVG gradients use the object's unit box, including on wide panes.
+        let transform = Matrix3x2::scale(r.width, r.height) * Matrix3x2::translation(r.x, r.y);
+        // SAFETY: Direct2D copies the transform before returning.
+        unsafe { brush.SetTransform(&transform) };
+        Ok(brush)
+    }
+
     fn glass_mark(&self, r: Rect, ink: u32) -> Result<()> {
         // Same 28-unit canvas and layer opacities as the menu emblem.
         let scale = r.width / 28.;
@@ -1256,7 +1278,31 @@ impl Canvas<'_> {
     }
 
     pub fn draw(&self, items: &[Draw]) -> Result<()> {
-        for item in items {
+        self.draw_glass(items, None)
+    }
+
+    pub fn draw_glass(&self, items: &[Draw], style: Option<Afterglow>) -> Result<()> {
+        // Inline widget backings can be inset inside the layer. Use their
+        // original fill bounds for both gradients and leave child paint alone.
+        let body = match (style, items) {
+            (
+                Some(kind),
+                [
+                    Draw {
+                        rect,
+                        paint: Paint::Fill(radius, ..),
+                        ..
+                    },
+                    Draw {
+                        paint: Paint::Rim(..),
+                        ..
+                    },
+                    ..,
+                ],
+            ) if rect.width > 0. && rect.height > 0. => Some((kind, *rect, *radius)),
+            _ => None,
+        };
+        for (index, item) in items.iter().enumerate() {
             let rect = item.rect;
             let clip = if matches!(item.paint, Paint::Text { .. } | Paint::Field { .. }) {
                 Some(item.clip.map_or(rect, |c| c.intersection(rect)))
@@ -1270,11 +1316,46 @@ impl Canvas<'_> {
                     self.context
                         .PushAxisAlignedClip(&bounds(c), D2D1_ANTIALIAS_MODE_ALIASED)
                 }
-                let result = self.item(rect, &item.paint);
+                let result = match body {
+                    Some((kind, r, radius)) if index < 2 => {
+                        self.afterglow_item(r, radius, kind, &item.paint)
+                    }
+                    _ => self.item(rect, &item.paint),
+                };
                 if clip.is_some() {
                     self.context.PopAxisAlignedClip()
                 }
                 result?;
+            }
+        }
+        Ok(())
+    }
+
+    fn afterglow_item(&self, r: Rect, radius: f32, kind: Afterglow, paint: &Paint) -> Result<()> {
+        let radius = radius.min(r.width.min(r.height) * 0.5);
+        // SAFETY: Direct2D consumes each brush and shape within its draw call.
+        unsafe {
+            match paint {
+                Paint::Fill(_, rgb, alpha) if kind == Afterglow::Pane => {
+                    let brush = self.body_gradient(r, afterglow::pane(*rgb, *alpha))?;
+                    let face = rounded(r.x, r.y, r.width, r.height, radius);
+                    self.context.FillRoundedRectangle(&face, &brush);
+                }
+                Paint::Rim(_, rgb, ..) => {
+                    let brush = self.body_gradient(r, afterglow::rim(kind, *rgb))?;
+                    let width = afterglow::weight(kind, r.height).min(r.width.min(r.height));
+                    let edge = r.inset(width * 0.5);
+                    let face = rounded(
+                        edge.x,
+                        edge.y,
+                        edge.width,
+                        edge.height,
+                        (radius - width * 0.5).max(0.),
+                    );
+                    self.context
+                        .DrawRoundedRectangle(&face, &brush, width, None);
+                }
+                _ => return self.item(r, paint),
             }
         }
         Ok(())

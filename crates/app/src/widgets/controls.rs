@@ -171,6 +171,7 @@ impl Widgets {
         let item = self.prefs.item(kind);
         let value = match key {
             "opacity" => item.opacity,
+            s if s.starts_with("opacity:") => s.strip_prefix("opacity:")?.parse().ok()?,
             "scale" if kind != Kind::Quick => item.scale,
             "size" if kind == Kind::Quick => self.prefs.dock.size,
             "gap" if kind == Kind::Quick => self.prefs.dock.space,
@@ -198,7 +199,9 @@ impl Widgets {
         let fraction = ((x - hit.rect.x) / hit.rect.width).clamp(0., 1.);
         let next = min + (fraction * f32::from(max - min)).round() as u8;
         match key {
-            "opacity" => self.prefs.item_mut(kind).opacity = next,
+            s if s == "opacity" || s.starts_with("opacity:") => {
+                self.prefs.item_mut(kind).set_opacity(next)
+            }
             "scale" => self.prefs.item_mut(kind).scale = next,
             s if s.starts_with("shadow:") => self.prefs.item_mut(kind).shadow = Some(next),
             "size" => self.prefs.dock.size = next,
@@ -221,7 +224,7 @@ impl Widgets {
         let outline = if active { shell_accent } else { 0xffffff };
         view.outline(
             bounds,
-            self.prefs.item(kind).radius(kind),
+            self.prefs.item(kind).radius(kind, view),
             outline,
             0.72,
             2.,
@@ -598,12 +601,18 @@ impl Widgets {
                 "settings:Backgrounds",
             ));
         } else {
-            rows.push(Row::number("Background", item.opacity, "%", "opacity"));
+            let level = item.background(settings, kind);
+            let key = if level == item.opacity {
+                "opacity".into()
+            } else {
+                format!("opacity:{level}")
+            };
+            rows.push(Row::number("Background", level, "%", &key));
         }
-        if item.opacity(settings) > 0. {
+        if item.opacity(settings, kind) > 0. {
             let shadow = item
                 .shadow
-                .unwrap_or_else(|| settings.number("shadow").clamp(0, 140) as u8);
+                .unwrap_or_else(|| settings.pane_shadow().clamp(0, 140) as u8);
             rows.push(Row::number(
                 "Drop shadow",
                 shadow,
@@ -706,7 +715,7 @@ impl Widgets {
         let styles = if kind == Kind::Calendar { 2 } else { 3 };
         if let Some((name, value)) = key.split_once(':')
             && let Ok(i) = value.parse::<u8>()
-            && name != "shadow"
+            && !matches!(name, "shadow" | "opacity")
         {
             match name {
                 "style" if i < styles => item.style = i,
@@ -721,7 +730,12 @@ impl Widgets {
             "style" => item.style = (item.style + 1) % styles,
             "theme" => item.theme = (item.theme + 1) % 3,
             "textOnly" => item.text_only ^= true,
-            "opacity" => item.opacity = adjust(item.opacity, 0, 100),
+            "opacity" => item.set_opacity(adjust(item.opacity, 0, 100)),
+            key if key.starts_with("opacity:") => {
+                if let Ok(n) = key[8..].parse::<u8>() {
+                    item.set_opacity(adjust(n, 0, 100));
+                }
+            }
             key if key.starts_with("shadow:") => {
                 if let Ok(value) = key[7..].parse::<u8>() {
                     item.shadow = Some(adjust(value, 0, 140));

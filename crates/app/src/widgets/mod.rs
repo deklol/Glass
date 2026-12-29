@@ -59,6 +59,7 @@ struct Item {
     suppressed: bool,
     placement: Option<Placement>,
     opacity: u8,
+    opacity_set: bool,
     shadow: Option<u8>,
     scale: u8,
     theme: u8,
@@ -76,6 +77,7 @@ impl Default for Item {
             suppressed: false,
             placement: None,
             opacity: 58,
+            opacity_set: false,
             shadow: None,
             scale: 100,
             theme: 0,
@@ -101,20 +103,40 @@ impl Item {
         }
     }
 
-    fn opacity(&self, settings: &Settings) -> f32 {
+    fn background(&self, settings: &Settings, kind: Kind) -> u8 {
+        if self.opacity_set || self.theme != 0 {
+            self.opacity
+        } else {
+            settings.pane_opacity(kind.id(), i32::from(self.opacity)) as u8
+        }
+    }
+
+    fn set_opacity(&mut self, level: u8) {
+        self.opacity = level;
+        self.opacity_set = true;
+    }
+
+    fn opacity(&self, settings: &Settings, kind: Kind) -> f32 {
         let percent = if settings.enabled("unifiedOpacity") {
             settings.number("sharedOpacity")
         } else if self.text_only {
             0
         } else {
-            i32::from(self.opacity)
+            i32::from(self.background(settings, kind))
         };
         percent.clamp(0, 100) as f32 / 100.
     }
 
-    fn radius(&self, kind: Kind) -> f32 {
+    fn afterglow(&self, view: &View) -> bool {
+        self.theme == 0 && view.effects.rim.is_some()
+    }
+
+    fn radius(&self, kind: Kind, view: &View) -> f32 {
         if kind != Kind::Quick {
-            return 26.;
+            return if self.afterglow(view) { 24. } else { 26. };
+        }
+        if self.style == 0 && self.afterglow(view) {
+            return 27.;
         }
         match self.style {
             1 => 18.,
@@ -373,15 +395,15 @@ impl Widgets {
                 view.dim = view.ink;
             }
             view.accent = item.accent.unwrap_or(view.accent) & 0xffffff;
-            let opacity = item.opacity(settings);
+            let opacity = item.opacity(settings, kind);
             let shadow = item
                 .shadow
                 .map(i32::from)
-                .unwrap_or_else(|| settings.number("shadow"));
+                .unwrap_or_else(|| settings.pane_shadow());
             if opacity > 0. {
                 view.widget_glass(
                     bounds,
-                    item.radius(kind),
+                    item.radius(kind, view),
                     opacity,
                     shadow.clamp(0, 140) as f32 / 100.,
                     item.theme != 0,

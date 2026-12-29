@@ -10,6 +10,7 @@ pub(super) struct Status {
     time: String,
     date_width: f32,
     time_width: f32,
+    compact_layout: bool,
     inset: f32,
 }
 
@@ -18,31 +19,42 @@ impl Status {
     const DATE_SIZE: f32 = 11.5;
     const QUICK: f32 = 9. + 14. + 8. + 15. + 9.;
 
-    pub(super) fn new(t: &LocalTime, format: &str, inset: f32) -> Self {
-        let date = status_date(t);
+    const COMPACT_FONT: f32 = 14.7;
+
+    pub(super) fn new(t: &LocalTime, format: &str, inset: f32, compact_layout: bool) -> Self {
         let time = clock(t, format);
+        let sample = if format == "24 h" {
+            "00:00"
+        } else {
+            "00:00 AM"
+        };
+        if compact_layout {
+            return Self {
+                time,
+                time_width: text_width(sample, Self::COMPACT_FONT, true).ceil().max(48.),
+                compact_layout,
+                inset: inset.max(13.),
+                ..Self::default()
+            };
+        }
         Self {
             // Reserve both lines once by format so the clock stays put at midnight.
             date_width: text_width("Wednesday 22nd", Self::DATE_SIZE, false)
                 .max(text_width("September 0000", Self::DATE_SIZE, false))
                 .ceil()
                 + 2.,
-            time_width: text_width(
-                if format == "24 h" {
-                    "00:00"
-                } else {
-                    "00:00 AM"
-                },
-                13.,
-                true,
-            ),
-            date,
+            time_width: text_width(sample, 13., true),
+            compact_layout,
+            date: status_date(t),
             time,
             inset,
         }
     }
 
     pub(super) fn width(&self, compact: bool) -> f32 {
+        if self.compact_layout {
+            return self.time_width + 20. + 2. * self.inset;
+        }
         let extra = if compact {
             0.
         } else {
@@ -52,6 +64,29 @@ impl Status {
     }
 
     pub(super) fn draw(&self, d: &Desktop, v: &mut View, r: Rect) {
+        if self.compact_layout {
+            let speaker = r.at(self.inset - 4., 0., 24., r.height);
+            let muted = d
+                .devices
+                .volume()
+                .or_else(|| d.media.system_volume())
+                .is_some_and(|volume| volume.muted);
+            let time = r.at(speaker.x - r.x + 27., 0., self.time_width, r.height);
+            v.icon(
+                speaker,
+                if muted { '\u{e74f}' } else { '\u{e767}' },
+                16.,
+                v.ink,
+            );
+            v.hit(speaker, "quick");
+            v.center(time, &self.time, Self::COMPACT_FONT, v.ink, true);
+            let tray = r.at(0., 0., 16., r.height);
+            if v.over(r) || d.panel == "overflow" {
+                v.icon(tray, '\u{e70e}', 9., v.ink);
+            }
+            v.hit(tray, "hiddenIcons");
+            return;
+        }
         let compact = r.width < self.width(false) - 0.5;
         let button = |x, width| r.at(x, r.height * 0.09, width, r.height * 0.82);
         let edge = self.inset.min(9.);
@@ -284,6 +319,8 @@ impl Meters {
         let reading = self.slot(name).insert(Reading::measure(d, name));
         if d.cfg.enabled("uniform") {
             d.cfg.number("units") as f32
+        } else if d.cfg.compact_layout() && name == "cpu" {
+            80. + 2. * inset
         } else {
             reading.width(inset)
         }
@@ -322,7 +359,33 @@ impl Meters {
                 let inner = r.width - 2. * d.cfg.number("padding") as f32;
                 let width = (inner - 29. - value).clamp(0., 52.);
                 let x = (r.width - 29. - value - width) * 0.5;
-                v.icon(r.at(x, 0., 15., r.height), '\u{EEA1}', 15., v.ink);
+                if d.cfg.afterglow() {
+                    let chip = r.at(x, (r.height - 15.) / 2., 15., 15.);
+                    v.outline(chip, 3., v.accent, 1., 1.5);
+                    v.outline(chip.inset(5.), 0.5, v.accent, 1., 1.4);
+                    for p in [4., 10.] {
+                        for (a, b) in [(-2., 0.), (15., 17.)] {
+                            v.line(
+                                chip.x + p,
+                                chip.y + a,
+                                chip.x + p,
+                                chip.y + b,
+                                1.5,
+                                v.accent,
+                            );
+                            v.line(
+                                chip.x + a,
+                                chip.y + p,
+                                chip.x + b,
+                                chip.y + p,
+                                1.5,
+                                v.accent,
+                            );
+                        }
+                    }
+                } else {
+                    v.icon(r.at(x, 0., 15., r.height), '\u{EEA1}', 15., v.ink);
+                }
                 v.center(label(x + 22., value), text, 13., v.ink, true);
                 v.graph(
                     r.at(x + 29. + value, (r.height - 18.) * 0.5, width, 18.),
@@ -363,11 +426,10 @@ mod tests {
     #[test]
     fn compact_status_keeps_clock_and_both_paddings_only() {
         let status = Status {
-            date: Default::default(),
-            time: String::new(),
             date_width: 37.,
             time_width: 56.,
             inset: 13.,
+            ..Status::default()
         };
         assert_eq!(status.width(true), 82.);
         assert_eq!(status.width(false), 206.);
@@ -387,7 +449,7 @@ mod tests {
             day: 22,
             ..LocalTime::default()
         };
-        let status = Status::new(&time, "12 h", 20.);
+        let status = Status::new(&time, "12 h", 20., false);
         assert_eq!(status.date, ["Wednesday 22nd", "September 2027"]);
         for label in &status.date {
             assert!(text_width(label, Status::DATE_SIZE, false) < status.date_width);
@@ -395,8 +457,28 @@ mod tests {
         time.day += 1;
         assert_eq!(
             status.width(false),
-            Status::new(&time, "12 h", 20.).width(false)
+            Status::new(&time, "12 h", 20., false).width(false)
         );
+    }
+
+    #[test]
+    fn compact_clock_reserves_room_for_the_selected_format() {
+        let time = LocalTime {
+            hour: 23,
+            minute: 58,
+            ..LocalTime::default()
+        };
+        for (format, expected) in [("24 h", "23:58"), ("12 h", "11:58 PM")] {
+            let status = Status::new(&time, format, 13., true);
+            assert_eq!(status.time, expected);
+            let width = status.width(false);
+            assert_eq!(width, status.width(true));
+            assert!(width >= 46. + text_width(expected, Status::COMPACT_FONT, true));
+            assert_eq!(
+                width,
+                Status::new(&LocalTime::default(), format, 13., true).width(false)
+            );
+        }
     }
 
     #[test]
@@ -405,7 +487,7 @@ mod tests {
         let desktop = Desktop::new();
         for (width, height) in [(1920., 1080.), (2560., 1440.)] {
             for scale in [0.84, 1., 1.25] {
-                let status = Status::new(&desktop.time, "24 h", 20.);
+                let status = Status::new(&desktop.time, "24 h", 20., false);
                 let mut view = View::new(width, height, (-1., -1.), true);
                 let bounds = Rect::new(0., 0., status.width(false) * scale, 44. * scale);
                 view.layer("bar:status", bounds);

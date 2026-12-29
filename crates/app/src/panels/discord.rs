@@ -22,7 +22,11 @@ fn green(v: &View) -> u32 {
     if v.light_surface() {
         0x087443
     } else {
-        0x70efb3
+        if v.effects.rim.is_some() {
+            0x60f3b7
+        } else {
+            0x70efb3
+        }
     }
 }
 
@@ -122,6 +126,9 @@ fn pile_width(count: usize, size: f32) -> f32 {
 pub fn pill_width(d: &Desktop, height: f32, inset: f32) -> f32 {
     let voice = d.discord.snapshot();
     let size = diameter(height);
+    if d.cfg.compact_layout() && voice.in_voice && !voice.members.is_empty() {
+        return 2. * inset + 29. + pile_width(voice.members.len(), size);
+    }
     let details = if voice.in_voice {
         LABEL_WIDTH + 8. + pile_width(voice.members.len(), size)
     } else {
@@ -236,6 +243,33 @@ fn state_label(s: &Snapshot) -> &'static str {
 }
 
 pub fn pill(d: &Desktop, v: &mut View, r: Rect, inset: f32) {
+    let voice = d.discord.snapshot();
+    if d.cfg.compact_layout() && voice.in_voice && !voice.members.is_empty() {
+        let mid = r.height * 0.5;
+        let size = diameter(r.height);
+        let width = pile_width(voice.members.len(), size);
+        for (i, h) in [6., 16., 10., 6.].into_iter().enumerate() {
+            v.rect(
+                r.at(inset + i as f32 * 4., mid - h * 0.5, 2.5, h),
+                1.25,
+                0x79eaca,
+                1.,
+            );
+        }
+        let speaker = avatars(
+            v,
+            r.at(r.width - inset - width, mid - size * 0.5, width, size),
+            &voice.members,
+        );
+        if v.collect_access {
+            let (label, _) = voice_label(voice.members.len(), speaker, d.discord.label(), v);
+            v.labels.insert(
+                "openDiscord".into(),
+                format!("Discord voice · {} · {label}", channel(voice)),
+            );
+        }
+        return;
+    }
     let travel = draw_pill(&VoiceView::new(d), v, r, inset);
     d.discord.allow_label_scroll(travel);
 }

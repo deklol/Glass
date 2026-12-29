@@ -1,9 +1,12 @@
 //! A pin is a catalogue key. Never interpret the displayed label as a path
 //! or pass a shortcut, arbitrary arguments or external URLs to the launcher.
 mod art;
+mod media;
 use crate::files::{self, FileKind};
 pub use art::Discovery;
 pub(crate) use art::{discard_unused, take_prepared};
+pub(crate) use media::prepare_media_icon;
+pub use media::resolve_media_icon;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
@@ -607,6 +610,9 @@ pub fn launch(index: usize, mode: Launch) -> bool {
 }
 
 pub(crate) fn large_icon(index: usize) -> Option<HICON> {
+    if index >= LIMIT {
+        return jumbo_icon(index);
+    }
     // Never hold the catalogue lock across disk access or a shell callback.
     let target = APPS.get()?.try_read().ok()?.get(index)?.target.clone();
     if matches!(&target, Target::Program(program) if program.large_art == Some(false)) {
@@ -615,8 +621,15 @@ pub(crate) fn large_icon(index: usize) -> Option<HICON> {
     art::extract(target).or_else(|| jumbo_icon(index))
 }
 
+fn image_list_key(index: usize) -> Option<(isize, i32)> {
+    if index >= LIMIT {
+        return media::registered_icon(index);
+    }
+    APPS.get()?.try_read().ok()?.get(index)?.icon
+}
+
 pub(crate) fn jumbo_icon(index: usize) -> Option<HICON> {
-    let (_, icon) = APPS.get()?.try_read().ok()?.get(index)?.icon?;
+    let (_, icon) = image_list_key(index)?;
     // SAFETY: Use only the discovered system image index. WIC copies the
     // returned icon, which belongs to the caller even for a padded image.
     unsafe {
@@ -628,7 +641,7 @@ pub(crate) fn jumbo_icon(index: usize) -> Option<HICON> {
 }
 
 pub(crate) fn icon(index: usize) -> Option<HICON> {
-    let (list, icon) = APPS.get()?.try_read().ok()?.get(index)?.icon?;
+    let (list, icon) = image_list_key(index)?;
     // SAFETY: This is the system image list and index obtained during discovery.
     // The caller owns the returned copy. No shortcut resolution occurs in paint.
     let copy = unsafe {
@@ -739,6 +752,56 @@ mod tests {
                 shortcut: None,
             }),
             icon: None,
+        }
+    }
+
+    #[test]
+    fn media_sources_resolve_by_identity_before_friendly_name() {
+        let spotify = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify";
+        let package = |name: &str, id: &str| Entry {
+            name: name.into(),
+            target: Target::Package(id.into(), None),
+            icon: Some((1, 17)),
+        };
+        let mut vlc = entry("vlc", 3);
+        vlc.name = "VLC media player".into();
+        let apps = [
+            entry("Spotify", 1),
+            package("Spotify Music", spotify),
+            vlc,
+            entry("Firefox", 4),
+            entry("Discord", 5),
+            package("Glass", "Glass.Desktop_local!Glass"),
+            package("Music", "Publisher.Player_family!Player"),
+            entry("Other", 8),
+        ];
+        for (source, index) in [
+            ("Spotify.exe", 0),
+            (spotify, 1),
+            ("VLC.EXE", 2),
+            ("VideoLAN.VLC", 2),
+            ("Mozilla.Firefox", 3),
+            ("Firefox.exe", 3),
+            ("Discord", 4),
+            ("com.squirrel.Discord.Discord", 4),
+            ("Glass", 5),
+            ("Publisher.Player_family!Player", 6),
+            (r"C:\Programs\Other.exe", 7),
+            ("Other.exe", 7),
+        ] {
+            assert_eq!(media::installed(&apps, source), Some(index), "{source}");
+        }
+        for unknown in [
+            "Other.exe.tmp",
+            r"\\server\Other.exe",
+            "https://example.invalid/Spotify.exe",
+            r"C:\Other\Firefox.exe",
+            "Firefox - tab title",
+            "Different_family!Player",
+            "0123456789abcdef",
+            "app Spotify helper",
+        ] {
+            assert_eq!(media::installed(&apps, unknown), None);
         }
     }
 

@@ -10,6 +10,7 @@ mod hardware;
 mod input;
 mod insights;
 mod panels;
+mod plugins;
 pub mod settings;
 pub mod widgets;
 
