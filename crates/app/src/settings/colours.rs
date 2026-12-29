@@ -1,5 +1,5 @@
 //! The picker and the renderer resolve the same light and dark palettes.
-use super::Settings;
+use super::{Settings, themes};
 use glass_ui::{
     style::{self, bright, mix, parse_hex, readable},
     view::{EffectColours, View},
@@ -26,16 +26,26 @@ struct Colours {
 }
 
 pub(crate) fn light(cfg: &Settings, system_light: bool) -> bool {
-    match cfg.text("theme") {
+    is_light(cfg.text("theme"), system_light)
+}
+
+fn is_light(theme: &str, system_light: bool) -> bool {
+    match theme {
         "Light" => true,
         "System" => system_light,
-        _ => false,
+        _ => themes::design(theme).is_some_and(|d| bright(d.surface)),
     }
 }
 
 // Afterglow uses the colours in docs/images/glass.svg. Changing palettes
 // keeps its white glass edge and typography while replacing the effect hues.
-fn palette(name: &str, light: bool, afterglow: bool) -> (u32, u32, EffectColours) {
+fn palette(name: &str, light: bool, theme: &str) -> (u32, u32, EffectColours) {
+    let afterglow = theme == "Afterglow";
+    if name == "Custom"
+        && let Some(d) = themes::design(theme)
+    {
+        return (d.surface, d.accent, EffectColours::default());
+    }
     let mut effects = EffectColours {
         rim: afterglow.then_some(0xffffff),
         ..EffectColours::default()
@@ -99,12 +109,12 @@ fn palette(name: &str, light: bool, afterglow: bool) -> (u32, u32, EffectColours
 }
 
 pub(crate) fn sample(cfg: &Settings, name: &str, system_light: bool) -> u32 {
-    palette(
-        name,
-        light(cfg, system_light),
-        cfg.text("theme") == "Afterglow",
-    )
-    .1
+    palette(name, light(cfg, system_light), cfg.text("theme")).1
+}
+
+pub(crate) fn theme_sample(name: &str, system_light: bool) -> (u32, u32) {
+    let (surface, accent, _) = palette("Custom", is_light(name, system_light), name);
+    (surface, accent)
 }
 
 fn resolve(cfg: &Settings, light: bool) -> Colours {
@@ -112,7 +122,7 @@ fn resolve(cfg: &Settings, light: bool) -> Colours {
     // versions must not mask the selected palette or overwrite a saved tint.
     let colour = |key: &str| parse_hex(cfg.values.get(key)?.as_str()?);
     let afterglow = cfg.text("theme") == "Afterglow";
-    let (surface, accent, effects) = palette(cfg.text("palette"), light, afterglow);
+    let (surface, accent, effects) = palette(cfg.text("palette"), light, cfg.text("theme"));
     let base = colour("surfaceColor").unwrap_or(surface);
     let (primary, secondary) = if bright(base) {
         (0x18181b, 0x45454c)
@@ -187,6 +197,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn installed_theme_swatches_match_every_default_and_keep_labels_legible() {
+        let mut cfg = Settings::default();
+        let mut view = View::new(1., 1., (0., 0.), true);
+        for &name in themes::NAMES {
+            cfg.set_text("theme", name);
+            assert_eq!(cfg.text("theme"), name);
+            assert_eq!(cfg.enabled("mono"), name == "Minimalist");
+            for system in [true, false] {
+                view.system_light = system;
+                apply(&cfg, &mut view);
+                assert_eq!(theme_sample(name, system), (view.base, view.accent));
+                for ink in [view.ink, view.dim] {
+                    assert!(style::contrast(ink, view.base) >= 4.5, "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn now_playing_and_appearance_edit_the_same_glow_colour() {
+        let mut cfg = Settings::default();
+        assert!(
+            cfg.pill_rows("pill")
+                .iter()
+                .any(|row| row.key == "glowColor")
+        );
+        cfg.set_text("glowColor", "#00E9AA");
+        assert_eq!(preview(&cfg, "glowColor", false), 0x00e9aa);
+        cfg.reset_colour("glowColor");
+        assert_eq!(preview(&cfg, "glowColor", false), style::ACCENT);
+    }
+
+    #[test]
     fn untouched_settings_keep_both_original_themes() {
         let mut cfg = Settings::default();
         let mut view = View::new(1., 1., (0., 0.), true);
@@ -249,6 +292,19 @@ mod tests {
             }
         }
         cfg.set_text("theme", "Dark");
+        // Switching back restores Dark's own palette and drops Afterglow's rim.
+        assert_eq!(cfg.text("palette"), "Cobalt");
+        apply(&cfg, &mut view);
+        assert_eq!((view.base, view.accent), (0x0c182e, 0x80beff));
+        assert_eq!(
+            view.effects,
+            EffectColours {
+                glow: Some(0x69e4ff),
+                liquid: Some(0xa4aaff),
+                ..EffectColours::default()
+            }
+        );
+        cfg.set_text("palette", "Custom");
         apply(&cfg, &mut view);
         assert_eq!(view.effects, EffectColours::default());
         assert_eq!(view.dim, style::DIM);
@@ -258,16 +314,23 @@ mod tests {
     fn compact_artwork_and_clock_are_defaults_only() {
         let mut cfg = Settings::default();
         cfg.set_text("theme", "Afterglow");
-        assert_eq!(cfg.text("mediaImage"), "Artwork");
+        assert_eq!(cfg.text("mediaImage"), "Automatic");
         assert_eq!(cfg.text("clock"), "24 h");
+        assert_eq!(cfg.text("taskbarDate"), "Hidden");
+        assert_eq!(cfg.taskbar_time(), "24 h");
         cfg.toggle("afterglowLayout");
-        assert_eq!(cfg.text("mediaImage"), "App icon");
+        assert_eq!(cfg.text("mediaImage"), "Automatic");
         assert_eq!(cfg.text("clock"), "12 h");
+        assert_eq!(cfg.text("taskbarDate"), "Full");
         cfg.set_text("mediaImage", "App icon");
         cfg.set_text("clock", "12 h");
+        cfg.set_text("taskbarDate", "Full");
+        cfg.set_text("taskbarTime", "24 h seconds");
         cfg.toggle("afterglowLayout");
         assert_eq!(cfg.text("mediaImage"), "App icon");
         assert_eq!(cfg.text("clock"), "12 h");
+        assert_eq!(cfg.text("taskbarDate"), "Full");
+        assert_eq!(cfg.taskbar_time(), "24 h seconds");
     }
 
     #[test]

@@ -5,12 +5,11 @@ mod droplet;
 mod frame;
 mod launcher;
 mod liquid;
-pub(crate) use launcher::launcher_top;
 mod transitions;
 use crate::drawing::Painter;
 use glass_ui::{
     motion::*,
-    view::{Effect, LauncherLens, Layer as Model, Rect, View},
+    view::{Effect, LauncherLayout, LauncherLens, Layer as Model, Rect, View},
 };
 use std::{
     cell::RefCell,
@@ -788,14 +787,14 @@ impl Scene {
         })
     }
 
-    pub(crate) fn visible_models(&self) -> impl Iterator<Item = (&Model, Option<f32>)> {
+    pub(crate) fn visible_models(&self) -> impl Iterator<Item = (&Model, Option<f32>, bool)> {
         self.cache.iter().map(|entry| {
             let pivot = entry
                 .layer
                 .opening
                 .filter(|_| entry.retiring.is_none())
                 .map(|opening| opening.pivot_y);
-            (&entry.model, pivot)
+            (&entry.model, pivot, entry.retiring.is_none())
         })
     }
 
@@ -803,9 +802,9 @@ impl Scene {
         self.renderer.painter.hardware()
     }
 
-    pub(crate) fn launcher_pointer(&mut self, strip: usize, x_dip: f32) {
+    pub(crate) fn launcher_pointer(&mut self, strip: usize, position: f32) {
         if let Some(lens) = &mut self.lenses[strip] {
-            lens.move_to(x_dip * self.scale);
+            lens.move_to(position * self.scale);
             lens.fallback(&self.cache, self.scale, strip);
         }
     }
@@ -897,13 +896,17 @@ impl Scene {
         // Desktop mode splits the strips across two scenes. Allocate only the
         // bindings actually used by this scene. In windowed mode both can coexist.
         let mut peak_changed = [false; 2];
+        let mut rebind = [false; 2];
         for (strip, lens) in self.lenses.iter_mut().enumerate() {
             let input = view.launcher_lenses[strip].filter(|_| view.motion);
-            if input.is_some() && lens.is_none() {
-                *lens = Some(launcher::Lens::new(c));
+            if let Some(input) = input
+                && lens.as_ref().is_none_or(|old| old.layout != input.layout)
+            {
+                *lens = Some(launcher::Lens::new(c, input.layout));
+                rebind[strip] = true;
             }
             if let Some(lens) = lens {
-                peak_changed[strip] = lens.update(input, scale, view.speed);
+                peak_changed[strip] = lens.update(input, scale, view.speed) || rebind[strip];
             }
         }
         let mut next = std::mem::take(&mut self.spare);
@@ -955,7 +958,7 @@ impl Scene {
                 .filter(|v| v.retiring.is_none())
                 .filter_map(|v| v.model.wave.as_mut())
             {
-                wave.retarget(view.cursor.0);
+                wave.retarget(wave.edge.axes(view.cursor.0, view.cursor.1).0);
                 farthest = farthest.max(wave.distance);
             }
             for wave in self.cache.iter_mut().filter_map(|v| v.model.wave.as_mut()) {
@@ -1143,25 +1146,23 @@ impl Scene {
                 && (fresh
                     || resized
                     || peak_changed[strip]
-                    || prior.as_ref().is_some_and(|p| p.bounds.y != r.y))
+                    || prior.as_ref().is_some_and(|p| p.bounds != r))
             {
                 let peak = if launcher::magnifies(&model) {
                     view.launcher_lenses[strip].map_or(1., |lens| lens.peak)
                 } else {
                     1.16
                 };
-                let y = if peak > 1. {
-                    launcher_top(r, view.height, peak) / (peak - 1.)
-                } else {
-                    r.height * 0.65
-                };
+                let layout =
+                    view.launcher_lenses[strip].map_or(LauncherLayout::Row, |lens| lens.layout);
+                let (x, y) = layout.pivot(r, view.width, view.height, peak);
                 layer
                     .face
-                    .SetCenterPoint(Vector3::new(r.width * scale * 0.5, y * scale, 0.))?;
+                    .SetCenterPoint(Vector3::new(x * scale, y * scale, 0.))?;
             }
-            if self.motion && fresh && launcher::magnifies(&model) {
+            if self.motion && (fresh || rebind[strip]) && launcher::magnifies(&model) {
                 self.lenses[strip]
-                    .get_or_insert_with(|| launcher::Lens::new(c))
+                    .get_or_insert_with(|| launcher::Lens::new(c, LauncherLayout::Row))
                     .bind(&layer);
             }
             if fade != prior.as_ref().and_then(local_fade) {
@@ -1268,9 +1269,11 @@ impl Scene {
             }
             if bind_rim
                 || resized
-                || prior
-                    .as_ref()
-                    .is_none_or(|p| p.items != model.items || p.afterglow != model.afterglow)
+                || prior.as_ref().is_none_or(|p| {
+                    p.items != model.items
+                        || p.afterglow != model.afterglow
+                        || p.monochrome != model.monochrome
+                })
             {
                 let skip = match &layer.frame {
                     Some(frame) => {
@@ -1293,9 +1296,10 @@ impl Scene {
                     self.renderer
                         .painter
                         .paint(layer.surface()?, density, |canvas| {
-                            canvas.draw_glass(
+                            canvas.draw_layer(
                                 &model.items[skip..],
                                 model.afterglow.filter(|_| skip == 0),
+                                model.monochrome,
                             )
                         })?;
                 }
@@ -1409,7 +1413,7 @@ impl Scene {
                     {
                         item.closing_app = true;
                         reorder = true;
-                        launcher::sink(c, &item.layer, wave.side, view.speed, view.calm)?
+                        launcher::sink(c, &item.layer, wave.edge, view.speed, view.calm)?
                     } else if showing_bar {
                         // make_room removes the owner and any neighbours which
                         // would leave the screen. Retain only their visuals under
@@ -1694,21 +1698,24 @@ impl Scene {
                 open,
             } => {
                 let button = &layer.content;
-                let bottom = Vector3::new(
-                    r.width * self.scale * 0.5,
-                    (r.height + button_height) * self.scale * 0.5,
+                let edge = m.wave.map_or(BarEdge::Bottom, |w| w.edge);
+                let (dx, dy) = edge.offset(0., button_height);
+                let pivot = Vector3::new(
+                    (r.width + dx) * self.scale * 0.5,
+                    (r.height + dy) * self.scale * 0.5,
                     0.,
                 );
                 if !matches!(previous, Some(Effect::Launcher { button_height: h, .. }) if h == button_height)
+                    || prior.and_then(|p| p.wave).is_some_and(|w| w.edge != edge)
                 {
-                    v.SetCenterPoint(bottom)?;
+                    v.SetCenterPoint(pivot)?;
                 }
                 if let Some((_, kind)) = hop
                     && !fresh
                     && !matches!(previous, Some(Effect::Launcher { hop: current, .. }) if current == hop)
                 {
-                    button.SetCenterPoint(bottom)?;
-                    self.hop(button, kind, m.wave.map_or(1., |w| w.side))?;
+                    button.SetCenterPoint(pivot)?;
+                    self.hop(button, kind, edge)?;
                 }
                 if let Some(Effect::Launcher { open: was_open, .. }) = previous
                     && open != was_open
@@ -1754,7 +1761,8 @@ impl Scene {
                 v.SetOffset(offset(0.))?;
                 if previous != Some(m.effect) {
                     let tilt = c.CreateScalarKeyFrameAnimation()?;
-                    let sign = if reverse { -0.5 } else { 0.5 };
+                    let angle = glass_ui::view::WIDGET_TILT;
+                    let sign = if reverse { -angle } else { angle };
                     tilt.InsertKeyFrame(0., -sign)?;
                     let ease = c.CreateCubicBezierEasingFunction(
                         Vector2::new(0.42, 0.),

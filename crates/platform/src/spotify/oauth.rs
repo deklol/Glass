@@ -7,7 +7,7 @@ pub(super) struct SignInUrl(String);
 
 fn scopes(playback: bool) -> &'static str {
     if playback {
-        "playlist-read-private%20playlist-read-collaborative%20user-modify-playback-state"
+        "playlist-read-private%20playlist-read-collaborative%20user-modify-playback-state%20user-read-playback-state"
     } else {
         "playlist-read-private%20playlist-read-collaborative"
     }
@@ -72,14 +72,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn playback_adds_one_explicit_grant_to_private_and_collaborative_read_access() {
+    fn only_explicit_playback_consent_requests_player_state_and_control() {
         assert_eq!(
             scopes(false),
             "playlist-read-private%20playlist-read-collaborative"
         );
         assert_eq!(
             scopes(true),
-            format!("{}%20{}", scopes(false), super::super::PLAYBACK_SCOPE)
+            format!(
+                "{}%20{}%20{}",
+                scopes(false),
+                super::super::PLAYBACK_SCOPE,
+                super::super::STATE_SCOPE
+            )
         );
     }
 

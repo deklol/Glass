@@ -57,6 +57,22 @@ pub(super) fn draw(d: &mut Desktop, v: &mut View) {
     let total = rows as f32 * CELL;
     let size = page.frame(v, total + 2. * PAD);
     let (r, effect) = bounds((v.width, v.height), size, anchor, top);
+    let (r, effect) = if crate::bar::themes::on_side(&d.cfg, "status")
+        && let Some(rail) = d.panel_rect("status")
+    {
+        let r = crate::bar::themes::beside((v.width, v.height), rail, anchor.1, r);
+        (
+            r,
+            Effect::Preview {
+                pivot_x: ((anchor.0 - r.x) / r.width).clamp(0., 1.),
+                pivot_y: (anchor.1 - r.y) / r.height,
+                card_span: [0., 0.],
+                focus: None,
+            },
+        )
+    } else {
+        (r, effect)
+    };
     d.panel_bounds = Some(r);
     d.panel_zoom = page.zoom;
     d.focus_base = v.hits.len();

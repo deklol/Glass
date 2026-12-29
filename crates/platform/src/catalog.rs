@@ -1,15 +1,20 @@
 //! A pin is a catalogue key. Never interpret the displayed label as a path
 //! or pass a shortcut, arbitrary arguments or external URLs to the launcher.
+mod actions;
 mod art;
 mod media;
 use crate::files::{self, FileKind};
+pub use actions::{ProgramAction, ProgramRequests, ProgramTarget};
 pub use art::Discovery;
-pub(crate) use art::{discard_unused, take_prepared};
+pub(crate) use art::{discard_unused, package_image, take_prepared};
 pub(crate) use media::prepare_media_icon;
 pub use media::resolve_media_icon;
 use serde_json::{Value, json};
 use std::{
+    cmp::Ordering,
+    ffi::OsStr,
     fs::{self, File},
+    ops::Deref,
     os::windows::{fs::MetadataExt, io::AsRawHandle},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock, RwLock},
@@ -46,7 +51,7 @@ use windows::{
 
 const LIMIT: usize = 2048;
 const MAX_SAVED: usize = 128;
-static APPS: OnceLock<RwLock<Vec<Entry>>> = OnceLock::new();
+static APPS: OnceLock<RwLock<Catalog>> = OnceLock::new();
 
 #[derive(Clone, PartialEq, Eq)]
 struct Identity {
@@ -78,12 +83,120 @@ struct Program {
     shortcut: Option<(PathBuf, Identity)>,
 }
 
+impl Program {
+    fn verified_file(&self) -> Option<File> {
+        if let Some((link, expected)) = &self.shortcut
+            && checked(link).is_none_or(|(_, id)| &id != expected)
+        {
+            return None;
+        }
+        let (file, id) = checked(&self.path)?;
+        (id == self.identity).then_some(file)
+    }
+}
+
 impl Entry {
+    fn lookup_key(&self) -> LookupKey<'_> {
+        match &self.target {
+            Target::Program(file) => LookupKey::Program(file.path.as_os_str()),
+            Target::Package(id, _) => LookupKey::Package(id),
+            Target::Computer => LookupKey::Computer,
+        }
+    }
+
     fn program(&self) -> Option<&Program> {
         match &self.target {
             Target::Program(program) => Some(program),
             Target::Package(..) | Target::Computer => None,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LookupKey<'a> {
+    Computer,
+    Program(&'a OsStr),
+    Package(&'a str),
+}
+
+impl LookupKey<'_> {
+    fn compare(self, other: Self) -> Ordering {
+        use LookupKey::*;
+        match (self, other) {
+            (Computer, Computer) => Ordering::Equal,
+            (Program(a), Program(b)) => {
+                // Match OsStr::eq_ignore_ascii_case without normalising separators,
+                // folding Unicode or converting a non-UTF path lossily.
+                let lower = u8::to_ascii_lowercase;
+                a.as_encoded_bytes()
+                    .iter()
+                    .map(lower)
+                    .cmp(b.as_encoded_bytes().iter().map(lower))
+            }
+            (Package(a), Package(b)) => a.cmp(b),
+            (Computer, _) | (Program(_), Package(_)) => Ordering::Less,
+            (_, Computer) | (Package(_), Program(_)) => Ordering::Greater,
+        }
+    }
+}
+
+// Launch indices stay in discovery order. The secondary index borrows no
+// paths and stores only one slot number per entry, including ambiguous aliases.
+struct Catalog {
+    entries: Vec<Entry>,
+    by_identity: Vec<usize>,
+}
+
+impl Deref for Catalog {
+    type Target = [Entry];
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl Catalog {
+    fn new(entries: Vec<Entry>) -> Self {
+        let mut by_identity: Vec<_> = (0..entries.len()).collect();
+        by_identity.sort_by(|&a, &b| entries[a].lookup_key().compare(entries[b].lookup_key()));
+        Self {
+            entries,
+            by_identity,
+        }
+    }
+
+    fn matching(&self, key: LookupKey<'_>) -> &[usize] {
+        let compare = |&i: &usize| self[i].lookup_key().compare(key);
+        let start = self.by_identity.partition_point(|i| compare(i).is_lt());
+        let tail = &self.by_identity[start..];
+        &tail[..tail.partition_point(|i| compare(i).is_eq())]
+    }
+
+    fn installed_app(&self, path: &str, package: Option<&str>) -> Option<(&str, isize)> {
+        let key = match package {
+            Some(id) => LookupKey::Package(id),
+            None => LookupKey::Program(OsStr::new(path)),
+        };
+        match self.matching(key) {
+            [index] => Some((&self[*index].name, -1 - *index as isize)),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn installed_label(&self, path: &str, package: Option<&str>) -> Option<&str> {
+        self.installed_app(path, package).map(|(label, _)| label)
+    }
+
+    fn program_icon(&self, path: &str) -> Option<isize> {
+        let stem = Path::new(path).file_stem()?.to_str()?;
+        // Artwork alone may fall back to a name or the first matching executable.
+        let index = self
+            .matching(LookupKey::Program(OsStr::new(path)))
+            .first()
+            .copied()
+            .or_else(|| self.iter().position(|e| e.name.eq_ignore_ascii_case(stem)))?;
+        Some(-1 - index as isize)
     }
 }
 
@@ -155,6 +268,13 @@ fn extension(path: &Path, wanted: &str) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case(wanted))
 }
 
+fn supported_binary(program: &HSTRING) -> bool {
+    let mut kind = 0;
+    // SAFETY: The caller keeps the verified executable open throughout the check.
+    unsafe { GetBinaryTypeW(program, &mut kind) }.is_ok()
+        && matches!(kind, SCS_32BIT_BINARY | SCS_64BIT_BINARY)
+}
+
 fn inspect(source: &Path) -> Option<Entry> {
     let name = source.file_stem()?.to_str()?.trim();
     if name.is_empty() || name.chars().count() > 128 || name.chars().any(char::is_control) {
@@ -177,16 +297,14 @@ fn inspect(source: &Path) -> Option<Entry> {
     }
     let (_file, identity) = checked(&path)?;
     let program = HSTRING::from(path.as_os_str());
-    let mut kind = 0;
+    if !supported_binary(&program) {
+        return None;
+    }
     let mut info = SHFILEINFOW::default();
     // SAFETY: Keep the validated executable open read-only across both calls.
     // Only its own system icon index is requested. Never use a link's icon
     // location. The shared system image list remains owned by Windows.
     let list = unsafe {
-        GetBinaryTypeW(&program, &mut kind).ok()?;
-        if !matches!(kind, SCS_32BIT_BINARY | SCS_64BIT_BINARY) {
-            return None;
-        }
         SHGetFileInfoW(
             &program,
             Default::default(),
@@ -460,7 +578,7 @@ fn discover_with(saved: &Value, prepare: impl FnOnce(&[String])) -> (Vec<String>
     // icon preparation. A cached list is readable even if COM is unavailable.
     let initialized = unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.is_ok();
     let apps = if initialized {
-        APPS.get_or_init(|| RwLock::new(scan(saved, &mut skipped)))
+        APPS.get_or_init(|| RwLock::new(Catalog::new(scan(saved, &mut skipped))))
     } else if let Some(apps) = APPS.get() {
         apps
     } else {
@@ -480,30 +598,14 @@ fn discover_with(saved: &Value, prepare: impl FnOnce(&[String])) -> (Vec<String>
 
 // A window's executable stem can differ entirely from the launcher's display
 // name. Use its installed package identity or full image path, never its title.
-pub(crate) fn window_label(path: &str, package: Option<&str>) -> Option<String> {
+pub(crate) fn window_app(path: &str, package: Option<&str>) -> Option<(String, isize)> {
     let apps = APPS.get()?.try_read().ok()?;
-    installed_label(&apps, path, package).map(str::to_owned)
+    let (name, icon) = apps.installed_app(path, package)?;
+    Some((name.to_owned(), icon))
 }
 
 pub(crate) fn program_icon(path: &str) -> Option<isize> {
-    let apps = APPS.get()?.try_read().ok()?;
-    let stem = Path::new(path).file_stem()?.to_str()?;
-    // Registered apps may expose only a package identity. A display-name
-    // match is used for artwork alone and never authorizes a process action.
-    let index = apps.iter().position(|entry| {
-        matches!(&entry.target, Target::Program(file) if file.path.as_os_str().eq_ignore_ascii_case(path))
-    }).or_else(|| apps.iter().position(|entry| entry.name.eq_ignore_ascii_case(stem)))?;
-    Some(-1 - index as isize)
-}
-
-fn installed_label<'a>(apps: &'a [Entry], path: &str, package: Option<&str>) -> Option<&'a str> {
-    let mut matches = apps.iter().filter(|entry| match (&entry.target, package) {
-        (Target::Package(id, _), Some(registered)) => id == registered,
-        (Target::Program(file), None) => file.path.as_os_str().eq_ignore_ascii_case(path),
-        _ => false,
-    });
-    let entry = matches.next()?;
-    matches.next().is_none().then_some(&entry.name)
+    APPS.get()?.try_read().ok()?.program_icon(path)
 }
 
 /// Called after an explicit selection on the picker STA. A conflicting label
@@ -529,8 +631,8 @@ pub fn add(path: &Path, saved: &mut Value) -> Option<(usize, String)> {
     Some((index, name))
 }
 
-fn register(all: &mut Vec<Entry>, mut entry: Entry) -> Option<(usize, String)> {
-    if let Some(i) = all
+fn register(all: &mut Catalog, mut entry: Entry) -> Option<(usize, String)> {
+    let index = if let Some(i) = all
         .iter()
         .position(|e| e.name.eq_ignore_ascii_case(&entry.name))
     {
@@ -538,15 +640,28 @@ fn register(all: &mut Vec<Entry>, mut entry: Entry) -> Option<(usize, String)> {
             return None;
         }
         entry.name.clone_from(&all[i].name);
-        all[i] = entry;
-        return Some((i, all[i].name.clone()));
-    }
-    if all.len() >= LIMIT {
-        return None;
-    }
-    let result = (all.len(), entry.name.clone());
-    all.push(entry);
-    Some(result)
+        all.entries[i] = entry;
+        all.by_identity.retain(|&other| other != i);
+        i
+    } else {
+        if all.len() >= LIMIT {
+            return None;
+        }
+        all.entries.push(entry);
+        all.len() - 1
+    };
+    // Replacing a shortcut can change its path without changing file identity.
+    // Equal keys stay ordered by slot so artwork always uses the first entry.
+    let key = all[index].lookup_key();
+    let position = all.by_identity.partition_point(|&other| {
+        all[other]
+            .lookup_key()
+            .compare(key)
+            .then(other.cmp(&index))
+            .is_lt()
+    });
+    all.by_identity.insert(position, index);
+    Some((index, all[index].name.clone()))
 }
 
 #[derive(Clone, Copy)]
@@ -586,17 +701,9 @@ pub fn launch(index: usize, mode: Launch) -> bool {
         Target::Package(id, _) => return activate_package(&id),
         Target::Computer => return system_page("explorer"),
     };
-    if let Some((link, expected)) = &entry.shortcut
-        && checked(link).is_none_or(|(_, id)| &id != expected)
-    {
-        return false;
-    }
-    let Some((_file, id)) = checked(&entry.path) else {
+    let Some(_file) = entry.verified_file() else {
         return false;
     };
-    if id != entry.identity {
-        return false;
-    }
     let path = HSTRING::from(entry.path.as_os_str());
     let Some(parent) = entry.path.parent() else {
         return false;
@@ -739,7 +846,7 @@ mod tests {
         assert!(uri.ends_with("%25"));
     }
 
-    fn entry(name: &str, index: u64) -> Entry {
+    pub(super) fn entry(name: &str, index: u64) -> Entry {
         Entry {
             name: name.to_owned(),
             target: Target::Program(Program {
@@ -874,6 +981,24 @@ mod tests {
     }
 
     #[test]
+    fn packaged_window_uses_the_start_icon_even_when_executable_names_differ() {
+        let id = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+        let calc = Entry {
+            name: "Calculator".into(),
+            target: Target::Package(id.into(), None),
+            icon: None,
+        };
+        let apps = Catalog::new(vec![entry("CalculatorApp", 8), calc]);
+        let image = r"C:\Programs\CalculatorApp.exe";
+        assert_eq!(
+            apps.installed_app(image, Some(id)),
+            Some(("Calculator", -2))
+        );
+        assert_eq!(apps.installed_app(image, None), Some(("CalculatorApp", -1)));
+        assert_eq!(apps.installed_app(image, Some("Other!App")), None);
+    }
+
+    #[test]
     fn installed_labels_follow_full_image_or_package_without_guessing_aliases() {
         let mut tool = entry("Cmd", 12);
         tool.name = "Command Prompt".into();
@@ -882,19 +1007,71 @@ mod tests {
             target: Target::Package("Music_example!Player".into(), None),
             icon: None,
         };
-        let mut apps = vec![tool.clone(), packaged];
+        let mut apps = Catalog::new(vec![tool.clone(), packaged]);
         let path = r"C:\Programs\cmd.exe";
-        assert_eq!(installed_label(&apps, path, None), Some("Command Prompt"));
-        assert_eq!(installed_label(&apps, r"C:\Other\cmd.exe", None), None);
+        assert_eq!(apps.installed_label(path, None), Some("Command Prompt"));
+        assert_eq!(apps.installed_label(r"C:\Other\cmd.exe", None), None);
         assert_eq!(
-            installed_label(&apps, path, Some("Music_example!Player")),
+            apps.installed_label(path, Some("Music_example!Player")),
             Some("Music")
         );
-        assert_eq!(installed_label(&apps, path, Some("Other!Player")), None);
+        assert_eq!(apps.installed_label(path, Some("Other!Player")), None);
+        assert_eq!(
+            apps.installed_label(path, Some("music_example!Player")),
+            None
+        );
+        assert_eq!(apps.installed_label(r"C:/Programs/cmd.exe", None), None);
         tool.name = "Alternate".into();
-        apps.push(tool);
-        assert_eq!(installed_label(&apps, path, None), None);
+        assert_eq!(register(&mut apps, tool), Some((2, "Alternate".into())));
+        assert_eq!(apps.installed_label(path, None), None);
+        assert_eq!(apps.program_icon(path), Some(-1));
+        assert_eq!(apps.program_icon(r"C:\Other\Music.exe"), Some(-2));
         assert!(register(&mut apps, entry("Music", 1)).is_none());
+    }
+
+    #[test]
+    fn refreshed_path_reindexes_the_original_slot_and_restores_unique_labels() {
+        let mut alias = entry("Reader", 4);
+        alias.name = "Alias".into();
+        let mut apps = Catalog::new(vec![entry("Reader", 4), alias]);
+        let reader = r"C:\Programs\Reader.exe";
+        assert_eq!(apps.installed_label(reader, None), None);
+        let mut replacement = entry("Alternative", 4);
+        replacement.name = "READER".into();
+        assert_eq!(register(&mut apps, replacement), Some((0, "Reader".into())));
+        assert_eq!(apps.installed_label(reader, None), Some("Alias"));
+        assert_eq!(
+            apps.installed_label(r"c:\programs\ALTERNATIVE.EXE", None),
+            Some("Reader")
+        );
+        assert_eq!(apps.program_icon(reader), Some(-2));
+        assert_eq!(
+            register(&mut apps, entry("Reader", 4)),
+            Some((0, "Reader".into()))
+        );
+        assert_eq!(apps.installed_label(reader, None), None);
+        assert_eq!(apps.program_icon(reader), Some(-1));
+    }
+
+    #[test]
+    fn duplicate_packages_and_non_utf_paths_never_match_by_lossy_conversion() {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+        let mut invalid = entry("Broken", 8);
+        let Target::Program(program) = &mut invalid.target else {
+            unreachable!()
+        };
+        program.path = OsString::from_wide(&[0xd800]).into();
+        let package = Entry {
+            name: "Player".into(),
+            target: Target::Package("App!Player".into(), None),
+            icon: None,
+        };
+        let apps = Catalog::new(vec![invalid, package.clone(), package, entry("Ä", 9)]);
+        assert_eq!(apps.installed_label("\u{fffd}", None), None);
+        assert_eq!(apps.installed_label("", Some("App!Player")), None);
+        assert_eq!(apps.installed_label(r"C:\Programs\ä.exe", None), None);
+        assert_eq!(apps.installed_label(r"C:\PROGRAMS\Ä.EXE", None), Some("Ä"));
     }
 
     #[test]
@@ -931,7 +1108,7 @@ mod tests {
 
     #[test]
     fn browsing_a_new_link_to_the_same_target_refreshes_the_source() {
-        let mut all = vec![entry("Reader", 4)];
+        let mut all = Catalog::new(vec![entry("Reader", 4)]);
         let mut selected = entry("READER", 4);
         let Target::Program(program) = &mut selected.target else {
             unreachable!()
@@ -947,7 +1124,7 @@ mod tests {
 
     #[test]
     fn additions_preserve_existing_indexes_and_reject_rebinding() {
-        let mut apps = vec![entry("Reader", 7)];
+        let mut apps = Catalog::new(vec![entry("Reader", 7)]);
         assert_eq!(
             register(&mut apps, entry("Editor", 9)),
             Some((1, "Editor".into()))
@@ -962,7 +1139,7 @@ mod tests {
 
     #[test]
     fn full_catalogue_keeps_existing_pins() {
-        let mut apps = vec![entry("Reader", 7); LIMIT];
+        let mut apps = Catalog::new(vec![entry("Reader", 7); LIMIT]);
         assert_eq!(register(&mut apps, entry("Editor", 9)), None);
         assert_eq!(
             register(&mut apps, entry("Reader", 7)),

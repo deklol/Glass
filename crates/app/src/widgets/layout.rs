@@ -1,26 +1,51 @@
 use super::{Kind, Rect, Widgets, paper::Sheet};
 use serde::{Deserialize, Serialize};
 
+// The host converts both input and painting to the same logical coordinates.
+pub(super) const EDGE: f32 = 8.;
+const GRID: f32 = 16.;
+
+pub(super) fn snap(value: f32) -> f32 {
+    EDGE + ((value - EDGE) / GRID).round() * GRID
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct Placement {
     x: f32,
     y: f32,
     width: f32,
     height: f32,
+    #[serde(default)]
+    detached: bool,
 }
 
 impl Placement {
-    pub fn capture(rect: Rect, width: f32, height: f32) -> Self {
+    pub fn capture(rect: Rect, width: f32, height: f32, detached: bool) -> Self {
         Self {
             x: rect.x / width,
             y: rect.y / height,
             width: rect.width,
             height: rect.height,
+            detached,
         }
     }
 
     fn restore(self, width: f32, height: f32) -> Rect {
         Rect::new(self.x * width, self.y * height, self.width, self.height)
+    }
+}
+
+impl Widgets {
+    pub(super) fn stacked(&self, kind: Kind, width: f32) -> bool {
+        width <= 960. && !self.prefs.item(kind).placement.is_some_and(|p| p.detached)
+    }
+
+    pub(super) fn draw_order(&self, width: f32) -> [Kind; 4] {
+        let mut order = Kind::ALL;
+        if self.grabbed.is_some() || width <= 960. {
+            order.sort_by_key(|&kind| (self.grabbed == Some(kind), !self.stacked(kind, width)));
+        }
+        order
     }
 }
 
@@ -33,8 +58,8 @@ pub(super) fn constrain(kind: Kind, mut r: Rect, width: f32, height: f32) -> Rec
     };
     r.width = r.width.clamp(min_w, (width - 18.).max(min_w));
     r.height = r.height.clamp(min_h, (height - 44.).max(min_h));
-    r.x = r.x.clamp(8., (width - r.width - 8.).max(8.));
-    r.y = r.y.clamp(8., (height - r.height - 8.).max(8.));
+    r.x = r.x.clamp(EDGE, (width - r.width - EDGE).max(EDGE));
+    r.y = r.y.clamp(EDGE, (height - r.height - EDGE).max(EDGE));
     r
 }
 
@@ -78,7 +103,7 @@ impl Layout {
         if width <= 960. {
             let mut y = 74.;
             for kind in [Kind::Quick, Kind::Clock, Kind::Calendar, Kind::Paper] {
-                if !prefs.item(kind).visible() {
+                if !prefs.item(kind).visible() || !widgets.stacked(kind, width) {
                     continue;
                 }
                 let r = &mut bounds[kind as usize];
@@ -97,16 +122,17 @@ impl Layout {
         let sheet = widgets.sheet(*paper);
         if prefs.paper.visible() {
             paper.height = sheet.height;
-            if width > 960.
-                && let Some(saved) = prefs.paper.placement
-            {
-                paper.y = (saved.y * height).clamp(8., (height - paper.height - 8.).max(8.));
+            if widgets.stacked(Kind::Paper, width) {
+                scroll_limit = (scroll_limit - (paper_cap - paper.height)).max(0.);
+            } else if let Some(saved) = prefs.paper.placement {
+                paper.y = (saved.y * height).clamp(EDGE, (height - paper.height - EDGE).max(EDGE));
             }
-            scroll_limit = (scroll_limit - (paper_cap - paper.height)).max(0.);
         }
         if width <= 960. {
-            for r in &mut bounds {
-                r.y -= scroll.clamp(0., scroll_limit);
+            for kind in Kind::ALL {
+                if widgets.stacked(kind, width) {
+                    bounds[kind as usize].y -= scroll.clamp(0., scroll_limit);
+                }
             }
         }
         Self {
@@ -133,6 +159,61 @@ mod tests {
         assert!(quick.x + quick.width + 18. <= news.x);
         assert_eq!(layout.paper_cap, 820.);
         assert!(news.height < layout.paper_cap);
+    }
+
+    #[test]
+    fn snapping_uses_raw_motion_and_resize_keeps_the_opposite_corner_fixed() {
+        let mut w = Widgets::default();
+        let bounds = |w: &Widgets| Layout::new(w, 2048., 1024., 0.).bounds[Kind::Clock as usize];
+        let original = Rect::new(40., 56., 320., 128.);
+        w.prefs.clock.placement = Some(Placement::capture(original, 2048., 1024., false));
+        w.command("wd:edit");
+        let move_by = |w: &mut Widgets, n| w.drag("wd:move:clock", n, n, 2048., 1024.);
+        move_by(&mut w, 3.5);
+        assert_eq!((bounds(&w).x, bounds(&w).y), (43.5, 59.5));
+        w.command("wd:release");
+        w.command("wd:snap");
+        assert_eq!(bounds(&w).x, 43.5);
+        for _ in 0..3 {
+            move_by(&mut w, 2.);
+        }
+        assert_eq!((bounds(&w).x, bounds(&w).y), (56., 72.));
+        move_by(&mut w, -1000.);
+        assert_eq!((bounds(&w).x, bounds(&w).y), (EDGE, EDGE));
+        move_by(&mut w, 1000.);
+        assert_eq!((bounds(&w).x, bounds(&w).y), (56., 72.));
+        w.command("wd:release");
+        w.drag("wd:resize:clock", 10., 12., 2048., 1024.);
+        assert_eq!(bounds(&w), Rect::new(56., 72., 336., 144.));
+        w.drag("wd:resize:clock", 6000., 6000., 2048., 1024.);
+        let r = bounds(&w);
+        assert_eq!((r.x, r.y), (56., 72.));
+        assert_eq!(
+            (r.x + r.width, r.y + r.height),
+            (2048. - EDGE, 1024. - EDGE)
+        );
+    }
+
+    #[test]
+    fn narrow_drag_detaches_one_widget_and_arrange_restores_the_stack() {
+        let mut w = Widgets::default();
+        let layout = |w: &Widgets, scroll| Layout::new(w, 768., 640., scroll);
+        let quick = Kind::Quick as usize;
+        let clock = Kind::Clock as usize;
+        let original = layout(&w, 0.).bounds[quick];
+        w.command("wd:edit");
+        w.drag("wd:move:quick", -71., 43., 768., 640.);
+        w.command("wd:release");
+        let first = layout(&w, 0.);
+        let moved = first.bounds[quick];
+        assert!((moved.x - (original.x - 71.)).abs() < 0.01);
+        assert!((moved.y - (original.y + 43.)).abs() < 0.01);
+        assert_eq!(w.at(200., 120., 768., 640.), Some("quick"));
+        let scrolled = layout(&w, 55.);
+        assert!(scrolled.bounds[clock].y < first.bounds[clock].y);
+        assert_eq!(scrolled.bounds[quick], moved);
+        w.command("wd:arrange");
+        assert_eq!(layout(&w, 0.).bounds[quick], original);
     }
 
     #[test]

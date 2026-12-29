@@ -93,6 +93,50 @@ impl Spring {
     }
 }
 
+/// Coordinates along a bar and outwards towards its physical screen edge.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum BarEdge {
+    Left,
+    Right,
+    Top,
+    #[default]
+    Bottom,
+}
+
+impl BarEdge {
+    pub fn new(position: &str) -> Self {
+        match position {
+            "Left" => Self::Left,
+            "Right" => Self::Right,
+            "Top" => Self::Top,
+            _ => Self::Bottom,
+        }
+    }
+
+    pub fn axes(self, x: f32, y: f32) -> (f32, f32) {
+        match self {
+            Self::Left | Self::Right => (y, x),
+            Self::Top | Self::Bottom => (x, y),
+        }
+    }
+
+    pub fn offset(self, along: f32, out: f32) -> (f32, f32) {
+        let sign = if matches!(self, Self::Left | Self::Top) {
+            -1.
+        } else {
+            1.
+        };
+        self.axes(along, sign * out)
+    }
+
+    pub fn distance(self, origin: (f32, f32), group: crate::interaction::Rect) -> f32 {
+        let point = self.axes(origin.0, origin.1).0;
+        let start = self.axes(group.x, group.y).0;
+        let length = self.axes(group.width, group.height).0;
+        (start - point).max(point - start - length).max(0.)
+    }
+}
+
 /// Geometry for one island in the preview's edge wave. A launcher's icons
 /// share the group transform and rise independently inside it.
 #[derive(Clone, Copy, PartialEq)]
@@ -103,35 +147,47 @@ pub struct Wave {
     pub nearest: f32,
     pub farthest: f32,
     pub shift: f32,
-    pub side: f32,
+    pub edge: BarEdge,
     pub origin: f32,
 }
 
 impl Wave {
     pub fn new(x: f32, group: crate::interaction::Rect, range: (f32, f32), top: bool) -> Self {
+        let edge = if top { BarEdge::Top } else { BarEdge::Bottom };
+        Self::from_edge(edge, (x, 0.), group, range)
+    }
+
+    pub fn from_edge(
+        edge: BarEdge,
+        pointer: (f32, f32),
+        group: crate::interaction::Rect,
+        range: (f32, f32),
+    ) -> Self {
         let centre = (group.x + group.width * 0.5, group.y + group.height * 0.5);
+        let origin = edge.axes(pointer.0, pointer.1).0;
         Self {
             centre,
-            half_width: group.width * 0.5,
-            distance: Self::distance(x, group),
+            half_width: edge.axes(group.width, group.height).0 * 0.5,
+            distance: edge.distance(pointer, group),
             nearest: range.0,
             farthest: range.1,
-            shift: ((x - centre.0) * 0.24).clamp(-150., 150.),
-            side: if top { -1. } else { 1. },
-            origin: x,
+            shift: ((origin - edge.axes(centre.0, centre.1).0) * 0.24).clamp(-150., 150.),
+            edge,
+            origin,
         }
     }
 
     pub fn distance(x: f32, r: crate::interaction::Rect) -> f32 {
-        (r.x - x).max(x - r.x - r.width).max(0.)
+        BarEdge::Bottom.distance((x, 0.), r)
     }
 
     /// The pointer can move far from the reveal edge during the hide delay.
     /// All children, including individual icons, use the parent island width.
     pub fn retarget(&mut self, x: f32) {
         self.origin = x;
-        self.distance = ((x - self.centre.0).abs() - self.half_width).max(0.);
-        self.shift = ((x - self.centre.0) * 0.24).clamp(-150., 150.);
+        let delta = x - self.edge.axes(self.centre.0, self.centre.1).0;
+        self.distance = (delta.abs() - self.half_width).max(0.);
+        self.shift = (delta * 0.24).clamp(-150., 150.);
     }
 
     pub fn delay(self, show: bool) -> f32 {
@@ -158,10 +214,11 @@ impl Wave {
         } else {
             0.72
         };
-        let dx = if show { self.shift } else { self.shift * 0.6 };
+        let along = if show { self.shift } else { self.shift * 0.6 };
+        let (dx, dy) = self.edge.offset(along, 76.);
         (
             dx * t,
-            self.side * 76. * t,
+            dy * t,
             (1. - (1. - size) * t).max(0.1),
             (1. - t).clamp(0., 1.),
         )
@@ -212,6 +269,21 @@ mod tests {
             assert!((height - (y0 + y * (1. - y0))).abs() < 1e-6);
             assert_eq!(alpha, opacity);
         }
+    }
+
+    #[test]
+    fn rail_wave_uses_vertical_distances_and_enters_from_the_active_edge() {
+        let r = crate::interaction::Rect::new(20., 90., 48., 300.);
+        let left = Wave::from_edge(BarEdge::Left, (18., 440.), r, (0., 600.));
+        let mut right = Wave::from_edge(BarEdge::Right, (1400., 440.), r, (0., 600.));
+        assert_eq!(left.distance, 50.);
+        assert_eq!(left.distance, right.distance);
+        assert_eq!(left.frame(true, 0.).0, -76.);
+        assert_eq!(right.frame(true, 0.).0, 76.);
+        assert_eq!(left.frame(true, 0.).1, right.frame(true, 0.).1);
+        right.retarget(70.);
+        assert_eq!(right.distance, 20.);
+        assert!(right.shift < 0.);
     }
 
     #[test]

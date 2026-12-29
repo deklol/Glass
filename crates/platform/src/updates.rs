@@ -89,7 +89,7 @@ fn response(request: Request, success: bool, bytes: &[u8]) -> Status {
             }
             "VERIFY" => "Verification failed. Check the package and publisher before retrying.",
             "HELPER" => "Use Glass Setup to update with administrator window closing enabled.",
-            "RECOVERY" => "Use Glass Setup with the previous signed kit for recovery.",
+            "RECOVERY" => "A verified backup is missing. Open Glass Setup to review the update.",
             "CHANGED" => "The release changed. Check for updates again.",
             "BUSY" => "Activity resumed. Check again when ready.",
             _ => return FAILED,

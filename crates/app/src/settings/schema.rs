@@ -64,11 +64,43 @@ pub(super) enum Control {
 }
 
 type Field = (&'static str, &'static str, Control);
+const TASKBAR_CLOCK: &[Field] = &[
+    (
+        "taskbarDate",
+        "Taskbar date format",
+        Choice(
+            &[
+                "Full",
+                "Short",
+                "DD/MM/YYYY",
+                "MM/DD/YYYY",
+                "YYYY-MM-DD",
+                "Hidden",
+            ],
+            0,
+        ),
+    ),
+    (
+        "taskbarTime",
+        "Taskbar time format",
+        Choice(
+            &[
+                "Follow general",
+                "12 h",
+                "24 h",
+                "12 h seconds",
+                "24 h seconds",
+            ],
+            0,
+        ),
+    ),
+];
+
 const NOW_PLAYING: &[Field] = &[
     (
         "mediaImage",
         "Now Playing image",
-        Choice(&["App icon", "Artwork"], 0),
+        Choice(&["Automatic", "App icon", "Artwork"], 0),
     ),
     (
         "mediaProgress",
@@ -77,6 +109,7 @@ const NOW_PLAYING: &[Field] = &[
     ),
     ("spotify", "Playback buttons in Now Playing", Toggle(true)),
     ("", "Audio glow", Heading),
+    ("glowColor", "Audio glow colour", Text("")),
     (
         "mediaPulse",
         "Light up Now Playing with audio",
@@ -117,6 +150,11 @@ const NOW_PLAYING: &[Field] = &[
 const FORMS: [&[Field]; PAGES.len()] = [
     &[
         ("", "Basics", Heading),
+        (
+            "settings:Accounts",
+            "Accounts and permissions",
+            Action("Set up"),
+        ),
         ("name", "Display name in Start and greetings", Text("")),
         ("scale", "Taskbar and menu size", Range(75, 130, 100)),
         ("clock", "Clock", Choice(&["12 h", "24 h"], 0)),
@@ -142,11 +180,7 @@ const FORMS: [&[Field]; PAGES.len()] = [
             "Pill and widget opacity",
             Action("Backgrounds"),
         ),
-        (
-            "theme",
-            "Theme",
-            Choice(&["Dark", "Light", "System", "Afterglow"], 0),
-        ),
+        ("theme", "Theme", Choice(super::themes::NAMES, 0)),
         ("afterglowLayout", "Compact Afterglow layout", Toggle(true)),
         (
             "palette",
@@ -171,7 +205,7 @@ const FORMS: [&[Field]; PAGES.len()] = [
             "Background",
             Choice(&["Live", "Wallpaper", "Solid"], 0),
         ),
-        ("tint", "Glass opacity", Range(30, 95, 58)),
+        ("tint", "Glass opacity", Range(20, 95, 58)),
         ("blur", "Backdrop blur", Range(0, 54, 28)),
         ("shadow", "Drop shadow strength", Range(0, 140, 65)),
         (
@@ -258,7 +292,11 @@ const FORMS: [&[Field]; PAGES.len()] = [
             "Start icon",
             Choice(crate::bar::start_icon::NAMES, 0),
         ),
-        ("position", "Screen edge", Choice(&["Top", "Bottom"], 1)),
+        (
+            "position",
+            "Screen edge",
+            Choice(&["Top", "Bottom", "Left", "Right"], 1),
+        ),
         (
             "align",
             "Alignment",
@@ -306,6 +344,7 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ("", "Apps", Heading),
         ("iconSize", "App icon size", Range(16, 44, 26)),
         ("slot", "Icon spacing", Range(26, 72, 42)),
+        ("mono", "Monochrome app icons until hovered", Toggle(false)),
         ("magnify", "Magnify icons", Toggle(true)),
         ("zoom", "Magnification", Range(105, 170, 140)),
         (
@@ -488,7 +527,7 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ),
         (
             "",
-            "Connect to browse playlists. Enable playback in a playlist to play music on your active Spotify Premium device. Disconnect clears the saved sign-in.",
+            "Connect to browse playlists. Allow playback status & controls in Now Playing to browse the current playlist and change playback on Spotify Premium. Disconnect clears the saved sign-in.",
             Note,
         ),
         ("", "Gmail", Heading),
@@ -607,15 +646,19 @@ const FORMS: [&[Field]; PAGES.len()] = [
     ],
 ];
 
+fn fields() -> impl Iterator<Item = &'static Field> {
+    FORMS
+        .iter()
+        .flat_map(|page| page.iter())
+        .chain(NOW_PLAYING)
+        .chain(TASKBAR_CLOCK)
+}
+
 pub(super) fn control(key: &str) -> Option<Control> {
     // Sort references once. Stable sorting preserves the first form's default
     // when multiple pages expose the same value.
     static INDEX: std::sync::LazyLock<Box<[&Field]>> = std::sync::LazyLock::new(|| {
-        let mut fields: Vec<_> = FORMS
-            .iter()
-            .flat_map(|page| page.iter())
-            .chain(NOW_PLAYING)
-            .collect();
+        let mut fields: Vec<_> = fields().collect();
         fields.sort_by_key(|field| field.0);
         fields.dedup_by_key(|field| field.0);
         fields.into_boxed_slice()
@@ -640,12 +683,8 @@ pub(super) fn control(key: &str) -> Option<Control> {
 
 #[test]
 fn indexed_defaults_match_the_first_declared_field() {
-    for &(key, ..) in FORMS.iter().flat_map(|page| page.iter()) {
-        let original = FORMS
-            .iter()
-            .flat_map(|page| page.iter())
-            .find(|f| f.0 == key)
-            .map(|f| f.2);
+    for &(key, ..) in fields() {
+        let original = fields().find(|f| f.0 == key).map(|f| f.2);
         assert_eq!(control(key), original, "{key}");
     }
     assert_eq!(control("unknown.setting"), None);
@@ -655,7 +694,12 @@ impl Row {
     pub fn button(&self) -> &'static str {
         match self.key.as_str() {
             "settings:Codex" => return "Open",
-            "accounts:library" if self.label == "Saved Spotify connection" => return "Playlists",
+            "accountBack" => return "Back",
+            "accountDone" => return "Done",
+            "discord:cancel" | "gmail:cancel" | "accounts:cancel" => return "Cancel",
+            key if key.starts_with("setupAccount:") => return "Set up",
+            key if key.starts_with("manageAccount:") => return "Manage",
+            "accounts:library" if self.label == "Spotify library" => return "Playlists",
             "system:startup" => return "Open Windows",
             "stageUpdate" => return "Download",
             "applyUpdate" => return "Restart Glass",
@@ -675,10 +719,7 @@ impl Row {
             "exitForSetup" => return "Exit Glass",
             _ => {}
         }
-        FORMS
-            .iter()
-            .flat_map(|page| page.iter())
-            .chain(NOW_PLAYING)
+        fields()
             .find_map(|&(key, label, field)| match field {
                 Action(button) if self.key == key && self.label == label => Some(button),
                 _ => None,
@@ -731,6 +772,10 @@ impl Settings {
         self.form_rows(NOW_PLAYING, false)
     }
 
+    pub(super) fn taskbar_clock_rows(&self) -> Vec<Row> {
+        self.form_rows(TASKBAR_CLOCK, false)
+    }
+
     fn form_rows(&self, fields: &[Field], has_tray: bool) -> Vec<Row> {
         let mut rows = Vec::with_capacity(fields.len());
         for &(key, mut label, field) in fields {
@@ -746,9 +791,7 @@ impl Settings {
                     continue;
                 }
                 "gmail:console" if self.default_client("gmailApp").is_some() => continue,
-                "accounts:library" if self.enabled("spotifyLink") => {
-                    label = "Saved Spotify connection"
-                }
+                "accounts:library" if self.enabled("spotifyLink") => label = "Spotify library",
                 "accounts:disconnect"
                     if !self.enabled("spotifyLink") && self.text("spotifyApp").is_empty() =>
                 {

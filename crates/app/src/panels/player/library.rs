@@ -175,6 +175,11 @@ impl Player {
         }
         let first = (offset / step) as usize;
         let last = (((offset + viewport.height) / step).ceil() as usize).min(count);
+        let playing = spotify
+            .playback()
+            .and_then(Result::ok)
+            .filter(|state| state.playlist.as_deref() == spotify.track_playlist())
+            .and_then(|state| state.track.as_deref());
         for index in first..last {
             let row = viewport.at(
                 0.,
@@ -186,6 +191,9 @@ impl Player {
             match self.results.rows[index] {
                 Item::Song(i) => {
                     if let Some(song) = spotify.tracks().get(i) {
+                        if playing == Some(song.id.as_str()) {
+                            v.rect(row, 10., v.accent, 0.14);
+                        }
                         song_row(v, row, song, available && spotify.can_play());
                     }
                 }
@@ -220,7 +228,7 @@ impl Player {
     }
 }
 
-fn tool(v: &mut View, r: Rect, glyph: char, action: &str, label: &str) {
+pub(super) fn tool(v: &mut View, r: Rect, glyph: char, action: &str, label: &str) {
     if v.collect_access {
         v.labels.insert(action.into(), label.into());
     }
@@ -275,7 +283,7 @@ fn login(v: &mut View, area: Rect, spotify: &Spotify) {
     message(v, area.at(0., 0., area.width, STATUS), hint);
     let button = area.at(0., 44., 110., 34.);
     if spotify.busy() {
-        v.button(button, "Cancel", "music:disconnect", false);
+        v.button(button, "Cancel", "music:cancel", false);
     } else if spotify.remembered() {
         v.button(button, "Retry", "music:refresh", true);
         v.button(
@@ -312,13 +320,13 @@ fn songs_header(v: &mut View, area: Rect, id: &str, name: &str) {
     );
     v.button(
         area.at(area.width - 130., 0., 130., 32.),
-        "Open in Spotify",
+        "Open playlist",
         format!("music:external:{id}"),
         false,
     );
 }
 
-fn message(v: &mut View, area: Rect, value: &str) {
+pub(super) fn message(v: &mut View, area: Rect, value: &str) {
     let lines = glass_ui::view::wrap(value, area.width - 4., 12.);
     let start = if lines.len() > 1 { 2. } else { 11. };
     for (index, line) in lines.into_iter().take(2).enumerate() {
@@ -362,20 +370,17 @@ fn notice(v: &mut View, area: Rect, spotify: &Spotify, songs: bool) {
 fn search(v: &mut View, area: Rect, query: &str, spotify: &Spotify, page: &Page, count: usize) {
     let w = area.width;
     let (hint, unit, more, error, reserved) = if let Page::Songs { id, .. } = page {
-        if !spotify.busy() || spotify.busy_loading() {
-            let target = area.at(w - 134., 0., 134., 34.);
-            if spotify.can_play() {
-                v.button(target, "Play playlist", format!("music:play:{id}"), true);
-            } else {
-                v.button(target, "Enable playback", "music:allow", true);
-            }
+        let target = area.at(w - 134., 0., 134., 34.);
+        let can_play = spotify.can_play() && (!spotify.busy() || spotify.busy_loading());
+        if can_play {
+            v.button(target, "Play playlist", format!("music:play:{id}"), true);
         }
         (
             "Search songs or artists",
             "song",
             spotify.has_more(),
             spotify.track_error(),
-            142.,
+            if can_play { 142. } else { 0. },
         )
     } else {
         if spotify.connected() && !spotify.busy() {

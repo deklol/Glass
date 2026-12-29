@@ -1,6 +1,7 @@
 //! Context menus follow the pointer, outside the zoomed panel coordinate space.
 use crate::desktop::{Desktop, Pins};
 use glass_platform::{
+    catalog::ProgramTarget,
     session::{self, Action},
     sources,
 };
@@ -55,6 +56,12 @@ fn bar() -> Vec<Row<'static>> {
 
 fn bar_options(rows: &mut Vec<Row<'_>>, key: &str, group: bool, supervised_desktop: bool) {
     let bar_menu = key == "bar" || key.starts_with("group:");
+    if key == "group:status" {
+        rows.insert(
+            0,
+            action("Date and time format", '\u{E823}', "configurePill:status"),
+        );
+    }
     if bar_menu && !supervised_desktop {
         rows.push(action("Pause preview", '\u{E769}', "suspend"));
     }
@@ -136,9 +143,13 @@ fn app<'a>(
     pins: &Pins,
     custom: bool,
     other_screen: bool,
+    program: Option<&str>,
 ) -> Vec<Row<'a>> {
     let (icon, open) = match (window, index) {
-        (Some(id), _) => (id, format!("activate:{id}")),
+        (Some(id), _) => (
+            index.map_or(id, |i| -(i as isize) - 1),
+            format!("activate:{id}"),
+        ),
         (_, Some(index)) => (-(index as isize) - 1, format!("launch:{index}")),
         _ => return unavailable(),
     };
@@ -149,6 +160,17 @@ fn app<'a>(
         && let Some(i) = index
     {
         rows.push(action("New window", '\u{E78B}', format!("newWindow:{i}")));
+    }
+    if let Some(target) = program {
+        rows.extend([
+            action(
+                "Run as administrator",
+                '\u{EA18}',
+                format!("runAdmin:{target}"),
+            ),
+            action("Properties", '\u{E946}', format!("properties:{target}")),
+            Row::Divider,
+        ]);
     }
     rows.extend([
         pin(
@@ -196,18 +218,45 @@ fn unique_window(mut matches: impl Iterator<Item = isize>) -> Option<isize> {
     matches.next().is_none().then_some(first)
 }
 
+pub(crate) fn window_key(command: &str, windows: &[sources::Window]) -> Option<String> {
+    let id = command.strip_prefix("activate:")?.parse::<isize>().ok()?;
+    let window = windows.iter().find(|w| w.id == id)?;
+    Some(format!("{command}:{}", window.preview_identity()))
+}
+
+// Recheck the owner on each redraw and dispatch. A reused HWND or a program
+// with the same display name must never inherit the original menu's actions.
+pub(crate) fn program_target<'a>(
+    key: &str,
+    windows: &'a [sources::Window],
+    app_count: usize,
+) -> Option<ProgramTarget<'a>> {
+    if let Some(arg) = key.strip_prefix("launch:") {
+        let index = arg.parse::<usize>().ok()?;
+        return (index < app_count).then_some(ProgramTarget::Catalog(index));
+    }
+    let (id, owner) = key.strip_prefix("activate:")?.split_once(':')?;
+    let id = id.parse::<isize>().ok()?;
+    let owner = owner.parse::<u64>().ok()?;
+    windows
+        .iter()
+        .find(|w| w.id == id && w.preview_identity() == owner)
+        .map(ProgramTarget::Window)
+}
+
 fn application<'a>(d: &'a Desktop, key: &str) -> Option<Vec<Row<'a>>> {
-    let (kind, arg) = key.split_once(':')?;
-    let (name, index, window) = match kind {
-        "activate" => {
-            let id = arg.parse::<isize>().ok()?;
-            let target = d.windows.iter().find(|w| w.id == id)?;
+    let tray_entry = key.strip_prefix("trayApp:");
+    let target = match tray_entry {
+        Some(index) => ProgramTarget::Catalog(index.parse().ok()?),
+        None => program_target(key, &d.windows, d.apps.len())?,
+    };
+    let (name, index, window) = match target {
+        ProgramTarget::Window(target) => {
             let index = d.apps.position(&target.app);
             let name = index.map_or(&target.app, |i| &d.apps[i]);
-            (name, index, Some(id))
+            (name, index, Some(target.id))
         }
-        "launch" | "trayApp" => {
-            let i = arg.parse::<usize>().ok()?;
+        ProgramTarget::Catalog(i) => {
             let name = d.apps.get(i)?;
             let window = unique_window(
                 d.windows
@@ -215,12 +264,11 @@ fn application<'a>(d: &'a Desktop, key: &str) -> Option<Vec<Row<'a>>> {
                     .filter(|w| w.app.eq_ignore_ascii_case(name))
                     .map(|w| w.id),
             );
-            if kind == "trayApp" {
+            if tray_entry.is_some() {
                 return Some(tray(i, window, d.pins.tray.contains(name)));
             }
             (name, Some(i), window)
         }
-        _ => return None,
     };
     Some(app(
         name,
@@ -231,6 +279,7 @@ fn application<'a>(d: &'a Desktop, key: &str) -> Option<Vec<Row<'a>>> {
             .keys()
             .any(|key| key.eq_ignore_ascii_case(name)),
         window.is_some() && sources::has_other_screen(),
+        target.is_program().then_some(key),
     ))
 }
 
@@ -318,7 +367,18 @@ pub(super) fn draw(d: &mut Desktop, v: &mut View) {
     );
 
     let content: f32 = rows.iter().map(Row::height).sum();
-    let r = place(v.width, v.height, *x, *y, d.top(), content);
+    let owner = d.bar.iter().find(|(_, r)| r.contains(*x, *y));
+    let above = if owner.is_some_and(|(id, _)| id == "apps") {
+        d.cfg.text("position") == "Top"
+    } else {
+        d.top()
+    };
+    let mut r = place(v.width, v.height, *x, *y, above, content);
+    if let Some((id, rail)) = owner
+        && crate::bar::themes::on_side(&d.cfg, id)
+    {
+        r = crate::bar::themes::beside((v.width, v.height), *rail, *y, r);
+    }
     let body = r.inset(6.);
     let limit = (content - body.height).max(0.);
     let scroll = d.menu_scroll.clamp(0., limit);
@@ -390,6 +450,10 @@ mod tests {
         ] {
             let mut rows = if key == "power" { power(true) } else { bar() };
             bar_options(&mut rows, key, group, true);
+            assert_eq!(
+                commands(&rows).contains(&"configurePill:status"),
+                key == "group:status"
+            );
             assert!(
                 matches!(rows.last(), Some(Row::Action("Exit Glass", _, cmd)) if cmd == "quit")
             );
@@ -447,10 +511,61 @@ mod tests {
     }
 
     #[test]
+    fn program_actions_keep_the_launcher_even_if_a_window_is_already_open() {
+        let pins = Pins::default();
+        let rows = app(
+            "Firefox",
+            Some(8),
+            Some(41),
+            &pins,
+            false,
+            false,
+            Some("launch:8"),
+        );
+        assert_eq!(
+            &commands(&rows)[..4],
+            &[
+                "activate:41",
+                "newWindow:8",
+                "runAdmin:launch:8",
+                "properties:launch:8"
+            ]
+        );
+        assert!(matches!(
+            program_target("launch:8", &[], 9),
+            Some(ProgramTarget::Catalog(8))
+        ));
+        for key in [
+            "launch:9",
+            "launch:8:0",
+            "trayApp:8",
+            "demoTray:8",
+            "Firefox",
+        ] {
+            assert!(program_target(key, &[], 9).is_none());
+        }
+    }
+
+    #[test]
+    fn window_menu_expires_on_close_or_owner_change() {
+        let windows = [sources::Window::fixture()];
+        let command = format!("activate:{}", windows[0].id);
+        let key = window_key(&command, &windows).unwrap();
+        assert!(matches!(
+            program_target(&key, &windows, 0),
+            Some(ProgramTarget::Window(window)) if window == &windows[0]
+        ));
+        assert!(program_target(&key, &[], 0).is_none());
+        assert!(program_target(&command, &windows, 0).is_none());
+        let stale = format!("{command}:{}", windows[0].preview_identity() ^ 1);
+        assert!(program_target(&stale, &windows, 0).is_none());
+    }
+
+    #[test]
     fn firefox_offers_new_window_beside_open_without_changing_its_target() {
         let pins = Pins::default();
         for (window, open) in [(Some(41), "activate:41"), (None, "launch:8")] {
-            let rows = app("Firefox", Some(8), window, &pins, false, false);
+            let rows = app("Firefox", Some(8), window, &pins, false, false, None);
             assert_eq!(&commands(&rows)[..2], &[open, "newWindow:8"]);
             assert!(matches!(rows[2], Row::Action("New window", ..)));
         }
@@ -459,7 +574,7 @@ mod tests {
             ("Firefox Private Browsing", Some(3)),
             ("Other", Some(8)),
         ] {
-            let rows = app(name, index, Some(41), &pins, false, false);
+            let rows = app(name, index, Some(41), &pins, false, false, None);
             assert!(
                 !commands(&rows)
                     .iter()
@@ -474,7 +589,7 @@ mod tests {
             start: vec!["App".into()],
             ..Default::default()
         };
-        let rows = app("App", Some(8), Some(41), &pins, true, true);
+        let rows = app("App", Some(8), Some(41), &pins, true, true, None);
         assert!(matches!(rows[2], Row::Action("Unpin from Start", ..)));
         assert!(matches!(rows[3], Row::Action("Pin to the bar", ..)));
         assert_eq!(
@@ -490,7 +605,7 @@ mod tests {
                 "hideApp:App",
             ]
         );
-        let rows = app("App", None, Some(3), &pins, false, false);
+        let rows = app("App", None, Some(3), &pins, false, false, None);
         assert_eq!(
             commands(&rows),
             [
@@ -509,13 +624,13 @@ mod tests {
         assert_eq!(unique_window([12].into_iter()), Some(12));
         assert_eq!(unique_window([12, 24].into_iter()), None);
         assert_eq!(unique_window(std::iter::empty()), None);
-        let rows = app("App", Some(0), None, &Pins::default(), false, true);
+        let rows = app("App", Some(0), None, &Pins::default(), false, true, None);
         assert_eq!(
             commands(&rows),
             ["launch:0", "pinStart:0", "pin:0", "icon:App", "hideApp:App"]
         );
         assert_eq!(
-            commands(&app("App", None, None, &Pins::default(), false, true)),
+            commands(&app("App", None, None, &Pins::default(), false, true, None)),
             ["inside"]
         );
     }

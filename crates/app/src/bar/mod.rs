@@ -1,8 +1,11 @@
+mod launcher;
 pub mod memory;
 mod metrics;
 mod player;
 pub(crate) mod start_icon;
+pub(crate) mod themes;
 
+use launcher::launcher;
 use metrics::Status;
 pub(crate) use player::AudioPulse;
 use player::Pill;
@@ -11,7 +14,7 @@ use crate::desktop::Desktop;
 use glass_platform::sources::{LocalTime, Track};
 use glass_ui::{
     motion::Wave,
-    view::{Effect, LauncherLens, Rect, View},
+    view::{Effect, Rect, View},
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -24,33 +27,48 @@ pub fn rate(value: u64) -> String {
 }
 
 pub fn clock(t: &LocalTime, format: &str) -> String {
-    if format == "24 h" {
-        format!("{:02}:{:02}", t.hour, t.minute)
-    } else {
-        format!(
-            "{}:{:02} {}",
-            (t.hour + 11) % 12 + 1,
-            t.minute,
-            if t.hour < 12 { "AM" } else { "PM" }
-        )
+    let hour = (t.hour + 11) % 12 + 1;
+    let period = if t.hour < 12 { "AM" } else { "PM" };
+    match format {
+        "24 h" => format!("{:02}:{:02}", t.hour, t.minute),
+        "24 h seconds" => format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second),
+        "12 h seconds" => format!("{hour}:{:02}:{:02} {period}", t.minute, t.second),
+        _ => format!("{hour}:{:02} {period}", t.minute),
     }
 }
 
-fn status_date(t: &LocalTime) -> [String; 2] {
+fn status_date(t: &LocalTime, format: &str) -> [String; 2] {
     use crate::widgets::calendar::{DAYS, Date};
+    if format == "Hidden" {
+        return Default::default();
+    }
     let Some(date) = Date::new(t.year, t.month, t.day) else {
         return ["—".into(), String::new()];
     };
-    let suffix = match date.day {
-        1 | 21 | 31 => "st",
-        2 | 22 => "nd",
-        3 | 23 => "rd",
-        _ => "th",
+    let Date { day, month, year } = date;
+    let label = match format {
+        "DD/MM/YYYY" => format!("{day:02}/{month:02}/{year:04}"),
+        "MM/DD/YYYY" => format!("{month:02}/{day:02}/{year:04}"),
+        "YYYY-MM-DD" => date.key(),
+        "Short" => format!(
+            "{} {day} {}",
+            &DAYS[date.weekday()][..3],
+            &date.month_name()[..3]
+        ),
+        _ => {
+            let suffix = match day {
+                1 | 21 | 31 => "st",
+                2 | 22 => "nd",
+                3 | 23 => "rd",
+                _ => "th",
+            };
+            return [
+                format!("{} {day}{suffix}", DAYS[date.weekday()]),
+                format!("{} {year}", date.month_name()),
+            ];
+        }
     };
-    [
-        format!("{} {}{suffix}", DAYS[date.weekday()], date.day),
-        format!("{} {}", date.month_name(), date.year),
-    ]
+    [label, String::new()]
 }
 
 pub(crate) fn screen_filter(cfg: &crate::settings::Settings) -> Option<bool> {
@@ -172,7 +190,14 @@ fn revision(value: impl Hash) -> u64 {
 }
 
 fn track_revision(t: &Track, controls: bool) -> u64 {
-    revision((&t.source, &t.title, &t.artist, t.playing, controls))
+    revision((
+        &t.source,
+        &t.title,
+        &t.artist,
+        t.playing,
+        controls,
+        t.artwork.is_some(),
+    ))
 }
 
 fn launcher_inset(cfg: &crate::settings::Settings) -> f32 {
@@ -194,7 +219,6 @@ fn geometry(
     let cfg = &d.cfg;
     let num = |key| cfg.number(key) as f32;
     let pad = num("padding");
-    let slot = num("slot").max(num("iconSize") + 5.);
     let mut parts = Vec::new();
     let tray = d.tray_count();
     for id in cfg.visible_order(tray > 0) {
@@ -205,7 +229,7 @@ fn geometry(
             continue;
         }
         let w = match id {
-            "apps" => slot * (launcher_count + 1) as f32 + 2. * launcher_inset(cfg),
+            "apps" => launcher::length(cfg, launcher_count),
             "memory" | "cpu" | "disk" | "network" => meters.width(d, id, pad),
             "hardware" => d.monitor.pill_width(pad),
             "chatgpt" => d.chatgpt.pill_width(num("size"), pad),
@@ -229,7 +253,13 @@ fn geometry(
         };
         parts.push((id.to_owned(), w, h));
     }
-    fit(parts, cfg, view, status.width(true), d.display)
+    if themes::split(cfg.text("theme")) {
+        themes::split_layout(&mut parts, cfg, view, d.display)
+    } else if themes::vertical(cfg) {
+        themes::side_layout(parts, cfg, view, d.display)
+    } else {
+        fit(parts, cfg, view, status.width(true), d.display)
+    }
 }
 
 fn screen_time(d: &Desktop) -> String {
@@ -407,7 +437,11 @@ fn taskbar_glass(cfg: &crate::settings::Settings, v: &mut View) {
 }
 
 pub fn draw(d: &mut Desktop, v: &mut View) {
-    if let Some(display) = d.display
+    let split = themes::split(d.cfg.text("theme"));
+    let vertical = themes::vertical(&d.cfg);
+    if !split
+        && !vertical
+        && let Some(display) = d.display
         && glass_platform::sources::Window::coverage(&d.windows, display.id)
             == glass_platform::sources::Coverage::WorkArea
     {
@@ -436,7 +470,14 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
     };
     let inset = d.cfg.number("padding") as f32;
     let status = if visible("status") {
-        Status::new(&d.time, d.cfg.text("clock"), inset, d.cfg.compact_layout())
+        Status::new(
+            &d.time,
+            d.cfg.taskbar_time(),
+            d.cfg.text("taskbarDate"),
+            inset,
+            d.cfg.compact_layout(),
+        )
+        .with_connection(d.stats.connection)
     } else {
         Status::default()
     };
@@ -467,6 +508,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
         v.layer("bar:recover", button);
         v.tool(button, '\u{e713}', "settings:Pills");
     }
+    let shared = themes::shelf(d, v);
     d.layout =
         (!d.panel.is_empty() && d.panel != "overflow").then(|| crate::panels::placement(d, v));
     let layout = if let Some((panel, Effect::Attached { anchor }, _)) = d.layout {
@@ -479,11 +521,19 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
     } else {
         None
     };
-    let origin = d.reveal_x.unwrap_or(v.width * 0.5);
+    let origin = d.reveal_origin.unwrap_or((v.width * 0.5, v.height * 0.5));
+    let launcher_edge = glass_ui::motion::BarEdge::new(d.cfg.text("position"));
+    let edge_for = |name: &str| {
+        if split && name != "apps" {
+            glass_ui::motion::BarEdge::Top
+        } else {
+            launcher_edge
+        }
+    };
     let range = d
         .bar
         .iter()
-        .map(|(_, r)| Wave::distance(origin, *r))
+        .map(|(name, r)| edge_for(name).distance(origin, *r))
         .fold((f32::INFINITY, 0f32), |(min, max), d| {
             (min.min(d), max.max(d))
         });
@@ -496,13 +546,28 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
             continue;
         };
         let cfg = &d.cfg;
-        let scale = r.height
-            / (if name == "pill" && !cfg.enabled("equal") {
-                cfg.number("pillHeight")
-                    .max(if d.toast.is_some() { 62 } else { 0 })
-            } else {
-                cfg.number("size")
-            }) as f32;
+        if name == "menubar" {
+            v.layer("menu-strip", r);
+            if !shared {
+                v.glass(r, 0., cfg.opacity("bar") as f32 / 100., 0.);
+            }
+            themes::menu(d, v, r);
+            continue;
+        }
+        let side = vertical && (!split || name == "apps");
+        let scale = if side {
+            r.width / cfg.number("size") as f32
+        } else if split && name != "apps" {
+            r.height / 38.
+        } else {
+            r.height
+                / (if name == "pill" && !cfg.enabled("equal") {
+                    cfg.number("pillHeight")
+                        .max(if d.toast.is_some() { 62 } else { 0 })
+                } else {
+                    cfg.number("size")
+                }) as f32
+        };
         let action = match name.as_str() {
             "apps" => "start".to_owned(),
             "pill" if matches!(d.toast, Some(("Gmail", ..))) => "openGmail".into(),
@@ -518,7 +583,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
             _ if cfg.custom_pill(name).is_some() => format!("customPill:{name}"),
             _ => format!("widget:{name}"),
         };
-        let hover = v.over(r) && name != "apps";
+        let hover = v.over(r) && name != "apps" && !shared;
         let pressed = d.pressed.as_ref().is_some_and(|p| {
             r.contains(p.start.0, p.start.1)
                 && !p.dragged
@@ -531,7 +596,11 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
         v.effect(Effect::Pill {
             hover,
             pressed: pressed && name != "apps",
-            top: d.top(),
+            top: if name == "apps" {
+                cfg.text("position") == "Top"
+            } else {
+                d.top()
+            },
         });
         let saved_blur = v.blur;
         if cfg.text("background") == "Wallpaper" {
@@ -550,7 +619,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
         }
         let radius = cfg.number("radius") as f32 * scale;
         let opacity = cfg.opacity(name) as f32 / 100.;
-        v.glass(r, radius, opacity, d.shadow());
+        themes::surface(d, v, name, r, radius, shared);
         if name == "pill"
             && v.motion
             && !v.calm
@@ -568,7 +637,8 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
         v.blur = saved_blur;
         v.hit(r, action);
         match name.as_str() {
-            "apps" => launcher(d, v, r, scale, &apps, sample_count),
+            "apps" => d.app_scroll = launcher(d, v, r, scale, &apps, sample_count),
+            _ if side => themes::side_module(d, v, r, name, &mut meters),
             "ai" | "github" | "weather" => crate::insights::pill(d, v, r, name, scale),
             "memory" | "disk" | "cpu" | "network" => {
                 v.page(r, scale, |v, r| meters.draw(d, v, r, name));
@@ -620,7 +690,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
             _ => {}
         }
         (v.base, v.ink, v.dim) = (base, ink, dim);
-        let wave = Wave::new(origin, r, range, d.top());
+        let wave = Wave::from_edge(edge_for(name), origin, r, range);
         for layer in &mut v.layers[start..] {
             layer.wave = Some(wave);
         }
@@ -636,154 +706,6 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
             v.layers.last_mut().unwrap().revision = revision(shot.started).max(1);
             d.home.draw_picture(v, shot.from, &shot.image);
             v.effect(Effect::Flight { to });
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Tile<'a> {
-    Start,
-    Sample(&'a str, &'a str, char, u32, bool),
-    App(isize, &'a str),
-}
-
-fn launcher(
-    d: &Desktop,
-    v: &mut View,
-    r: Rect,
-    scale: f32,
-    apps: &[(isize, &str)],
-    sample_count: usize,
-) {
-    let cfg = &d.cfg;
-    let slot = (cfg.number("slot").max(cfg.number("iconSize") + 5)) as f32 * scale;
-    let size = cfg.number("iconSize") as f32 * scale;
-    let padding = launcher_inset(cfg) * scale;
-    let count = (((r.width - padding * 2.) / slot + 0.01).floor() as usize).saturating_sub(1);
-    if cfg.enabled("magnify") {
-        v.launcher_lenses[LauncherLens::BAR] = LauncherLens::new(v, r, scale, cfg.number("zoom"));
-    }
-    let first_layer = v.layers.len();
-    let skip = d
-        .app_scroll
-        .min((apps.len() + sample_count).saturating_sub(count));
-    let mid = r.y + r.height * 0.5;
-    let overflow = v.width < 540. && skip + count < apps.len() + sample_count;
-    let examples = d
-        .samples
-        .icons()
-        .map(|(id, name, glyph, color, active)| Tile::Sample(id, name, glyph, color, active));
-    let items = examples.chain(apps.iter().map(|&(id, name)| Tile::App(id, name)));
-    for (i, tile) in std::iter::once(Tile::Start)
-        .chain(items.skip(skip).take(count + usize::from(overflow)))
-        .enumerate()
-    {
-        let x = r.x + padding + slot * (i as f32 + 0.5);
-        let hit = Rect::new(x - slot * 0.5, r.y, slot, r.height);
-        let start = matches!(tile, Tile::Start);
-        let zoom = if start && v.over(hit) && !v.suppress_lens {
-            1.16
-        } else {
-            1.
-        };
-        let (key, action, marker) = match tile {
-            Tile::Start => ("0".to_owned(), "start".to_owned(), None),
-            Tile::Sample(id, name, _, _, active) => {
-                let action = format!("sample:toggle:{id}");
-                if v.collect_access {
-                    v.labels.insert(action.clone(), format!("{name} preview"));
-                }
-                (format!("example-{id}"), action, Some(active))
-            }
-            Tile::App(id, _) if id < 0 => (id.to_string(), format!("launch:{}", -id - 1), None),
-            Tile::App(id, _) => {
-                let visible = d.windows.iter().find(|w| w.id == id).is_some_and(|w| {
-                    Scope::for_bar(cfg, d.display).includes(w.secondary, w.display)
-                });
-                let active = d.windows.iter().any(|w| w.foreground && w.id == id);
-                (
-                    id.to_string(),
-                    format!("activate:{id}"),
-                    visible.then_some(active),
-                )
-            }
-        };
-        let edge = if start {
-            size * 0.85
-        } else {
-            size.min(r.height - 6. * scale)
-        };
-        let icon = Rect::new(x - edge / 2., mid - edge / 2., edge, edge);
-        if let Some(active) = marker {
-            let indicator = if active && cfg.afterglow() {
-                20.
-            } else if active {
-                15.
-            } else {
-                4.
-            } * scale;
-            let marker = Rect::new(
-                x - indicator * 0.5,
-                r.y + r.height - 6. * scale,
-                indicator,
-                3. * scale,
-            );
-            v.layer(format!("marker:{key}"), marker);
-            v.rect(
-                marker,
-                1.5 * scale,
-                if active {
-                    v.effects.indicator.unwrap_or_else(|| v.accent_text())
-                } else {
-                    v.dim
-                },
-                1.,
-            );
-        }
-        v.layer(format!("launcher:{key}"), icon);
-        v.effect(Effect::Launcher {
-            button_height: r.height,
-            hop: d
-                .hop
-                .filter(|(target, _, _)| match tile {
-                    Tile::App(id, _) => *target == id,
-                    Tile::Sample(id, ..) => super::desktop::samples::hop_id(id) == Some(*target),
-                    Tile::Start => false,
-                })
-                .map(|(_, seq, kind)| (seq, kind)),
-            open: start && d.panel == "start",
-            zoom,
-            pressed: v.pressed == Some(hit),
-        });
-        if let Tile::Sample(id, _, glyph, color, _) = tile {
-            v.icon(icon, glyph, size * 0.84, color);
-            if let Some(layer) = v
-                .layers
-                .iter_mut()
-                .find(|l| l.key.strip_prefix("sample:") == Some(id))
-            {
-                layer.effect = Effect::SampleWindow {
-                    from: (icon.x, icon.y),
-                };
-            }
-        } else if let Tile::App(id, name) = tile {
-            // Keep the live HWND for click, drag and activity. Use the same
-            // high-resolution launcher art when a window has no class icon.
-            let image = if id > 0 {
-                d.apps.position(name).map_or(id, |i| -(i as isize) - 1)
-            } else {
-                id
-            };
-            v.app_icon(icon, image, name)
-        } else {
-            start_icon::draw(v, icon, cfg.text("startIcon"));
-        }
-        v.hit(hit.intersection(r), action);
-    }
-    if overflow {
-        let end = r.x + r.width;
-        for layer in &mut v.layers[first_layer..] {
-            layer.fade_right = Some((end - 20. * scale, end));
         }
     }
 }
@@ -1050,7 +972,19 @@ mod tests {
             day: 9,
             ..LocalTime::default()
         };
-        assert_eq!(status_date(&time), ["Wednesday 9th", "December 2026"]);
+        assert_eq!(
+            status_date(&time, "Full"),
+            ["Wednesday 9th", "December 2026"]
+        );
+        for (format, label) in [
+            ("Short", "Wed 9 Dec"),
+            ("DD/MM/YYYY", "09/12/2026"),
+            ("MM/DD/YYYY", "12/09/2026"),
+            ("YYYY-MM-DD", "2026-12-09"),
+            ("Hidden", ""),
+        ] {
+            assert_eq!(status_date(&time, format), [label, ""]);
+        }
         for (day, label) in [
             (1, "1st"),
             (2, "2nd"),
@@ -1064,26 +998,36 @@ mod tests {
             (31, "31st"),
         ] {
             time.day = day;
-            assert!(status_date(&time)[0].ends_with(label));
+            assert!(status_date(&time, "Full")[0].ends_with(label));
         }
     }
 
     #[test]
     fn midnight_noon_and_transfer_rates() {
         let mut time = LocalTime::default();
-        assert_eq!(status_date(&time), ["—", ""]);
+        assert_eq!(status_date(&time, "Full"), ["—", ""]);
+        assert_eq!(status_date(&time, "Hidden"), ["", ""]);
+        let leap_day = LocalTime {
+            year: 2024,
+            month: 2,
+            day: 29,
+            ..time
+        };
         assert_eq!(
-            status_date(&LocalTime {
-                year: 2024,
-                month: 2,
-                day: 29,
-                ..time
-            }),
+            status_date(&leap_day, "Full"),
             ["Thursday 29th", "February 2024"]
         );
+        assert_eq!(status_date(&leap_day, "Short"), ["Thu 29 Feb", ""]);
+        assert_eq!(status_date(&leap_day, "YYYY-MM-DD"), ["2024-02-29", ""]);
         assert_eq!(clock(&time, "12 h"), "12:00 AM");
+        assert_eq!(clock(&time, "24 h"), "00:00");
+        assert_eq!(clock(&time, "12 h seconds"), "12:00:00 AM");
+        assert_eq!(clock(&time, "24 h seconds"), "00:00:00");
         time.hour = 12;
+        time.second = 7;
         assert_eq!(clock(&time, "12 h"), "12:00 PM");
+        assert_eq!(clock(&time, "12 h seconds"), "12:00:07 PM");
+        assert_eq!(clock(&time, "24 h seconds"), "12:00:07");
         assert_eq!(rate(1048576), "1.0 MB/s");
     }
 }

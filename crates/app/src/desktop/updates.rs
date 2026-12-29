@@ -27,7 +27,8 @@ impl Desktop {
     pub(super) fn poll_update(&mut self, now: Instant) -> bool {
         if self.updates.poll() {
             match self.updates.status() {
-                Status::SetupOpened => self.quit = true,
+                // Setup owns the exit request after the user confirms uninstall.
+                Status::SetupOpened => self.banner("Review your options in Glass Setup."),
                 Status::SetupUnavailable => {
                     self.banner("Setup could not open. Glass is still running.");
                     if self.panel == "settings" {
@@ -70,6 +71,7 @@ impl Desktop {
                 && !self.track.as_ref().is_some_and(|t| t.playing)
                 && !self.discord.snapshot().in_voice
                 && !self.close_requests.pending()
+                && !self.program_requests.pending()
                 && !self.widgets.news_busy()
                 && !self.player.spotify.busy()
                 && !self.gmail.busy()

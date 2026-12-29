@@ -911,8 +911,14 @@ mod tests {
                 retiring: None,
                 closing_app: false,
             };
-            for (side, calm, ms) in [(1., false, 208), (-1., false, 208), (1., true, 60)] {
-                let duration = launcher::sink(c, &entry.layer, side, 2., calm)?;
+            for (edge, calm, ms) in [
+                (BarEdge::Bottom, false, 208),
+                (BarEdge::Top, false, 208),
+                (BarEdge::Left, false, 208),
+                (BarEdge::Right, false, 208),
+                (BarEdge::Bottom, true, 60),
+            ] {
+                let duration = launcher::sink(c, &entry.layer, edge, 2., calm)?;
                 assert_eq!(duration, Duration::from_millis(ms));
             }
             let old = &view.layers[0];

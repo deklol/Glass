@@ -68,19 +68,22 @@ impl Settings {
             .find(|p| p.pills.contains(&id))
             .is_none_or(|p| self.enabled(p.key))
     }
+
+    fn finish_discord_consent(&mut self, connected: bool) -> bool {
+        if !connected || self.enabled("discordLink") {
+            return false;
+        }
+        self.pin_client("discordApp");
+        self.toggle("discordLink");
+        true
+    }
 }
 
 impl Desktop {
     pub fn sync_plugins(&mut self) -> bool {
         let mut changed = self.cfg.enabled(SPOTIFY.key) && self.poll_spotify();
         let running = self.overlay && self.writable && !cfg!(test);
-        let voice = running
-            && self.cfg.pill_active("discord")
-            && self.cfg.enabled("discordLink")
-            && !self.suppressed("discord");
-        changed |= self
-            .discord
-            .sync(voice, self.panel == "discord", self.cfg.text("discordApp"));
+        changed |= self.sync_discord(running);
 
         let wanted = running
             && self.cfg.enabled(GMAIL.key)
@@ -111,6 +114,31 @@ impl Desktop {
             self.gmail.pause();
             self.clear_gmail_alerts();
             changed = true;
+        }
+        changed
+    }
+
+    fn sync_discord(&mut self, running: bool) -> bool {
+        let pending = self.discord.pending();
+        let active = running
+            && self.cfg.enabled(DISCORD.key)
+            && (pending
+                || self.cfg.enabled("discordLink")
+                    && self.cfg.pill_active("discord")
+                    && !self.suppressed("discord"));
+        let id = if pending {
+            self.cfg.sign_in_client("discordApp")
+        } else {
+            self.cfg.text("discordApp")
+        };
+        let changed = self.discord.sync(active, self.panel == "discord", id);
+        if pending && !self.discord.pending() {
+            self.settings_search = Default::default();
+            let result = self.discord.snapshot();
+            self.changed |= self.cfg.finish_discord_consent(result.connected);
+            if !result.connected && !result.status.is_empty() {
+                self.banner(result.status);
+            }
         }
         changed
     }
@@ -249,4 +277,18 @@ impl Desktop {
             .find(|(key, _)| *key == pair)
             .map(|(_, value)| value)
     }
+}
+
+#[test]
+fn only_successful_first_consent_changes_discord_reconnection() {
+    let mut cfg = Settings::default();
+    assert!(!cfg.finish_discord_consent(false));
+    assert!(cfg.text("discordApp").is_empty() && !cfg.enabled("discordLink"));
+    let app = "123456789012345678";
+    cfg.set_text("discordApp", app);
+    assert!(cfg.finish_discord_consent(true));
+    assert!(!cfg.finish_discord_consent(false));
+    assert!(!cfg.finish_discord_consent(true));
+    assert_eq!(cfg.text("discordApp"), app);
+    assert!(cfg.enabled("discordLink") && cfg.pill_active("discord"));
 }

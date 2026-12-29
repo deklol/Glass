@@ -48,6 +48,8 @@ struct Channel {
     icon: Option<isize>,
     can_close: bool,
     volume: Volume,
+    // Pin the PID through the shared icon lookup. Never retain this handle in Target.
+    _icon_owner: Option<Owned<HANDLE>>,
 }
 
 fn started(process: HANDLE) -> Option<u64> {
@@ -68,22 +70,57 @@ fn label(path: &str) -> Option<String> {
     Some(chars.next()?.to_uppercase().chain(chars).take(48).collect())
 }
 
-fn window_icon(pid: u32) -> Option<isize> {
+struct WindowIcons {
+    by_pid: BTreeMap<u32, Option<isize>>,
+    remaining: usize,
+}
+
+impl WindowIcons {
+    fn visit(&mut self, pid: u32, icon: isize, eligible: impl FnOnce() -> bool) -> bool {
+        if let Some(slot) = self.by_pid.get_mut(&pid)
+            && slot.is_none()
+            && eligible()
+        {
+            *slot = Some(icon);
+            self.remaining -= 1;
+        }
+        self.remaining != 0
+    }
+}
+
+// Resolve only missing artwork, once per refresh. Handles never enter the control map.
+fn fill_icons(channels: &mut [Channel], enumerate: impl FnOnce(&mut WindowIcons)) {
+    let by_pid: BTreeMap<_, _> = channels
+        .iter()
+        .filter(|channel| channel.icon.is_none())
+        .map(|channel| (channel.pid, None))
+        .collect();
+    if by_pid.is_empty() {
+        return;
+    }
+    let mut icons = WindowIcons {
+        remaining: by_pid.len(),
+        by_pid,
+    };
+    enumerate(&mut icons);
+    for channel in channels.iter_mut().filter(|channel| channel.icon.is_none()) {
+        channel.icon = icons.by_pid[&channel.pid];
+    }
+}
+
+fn enumerate_icons(icons: &mut WindowIcons) {
     unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
         let mut owner = 0;
-        // SAFETY: EnumWindows calls synchronously with our stack pair. No handle is retained for actions.
-        let (pid, found) = unsafe { &mut *(data.0 as *mut (u32, Option<isize>)) };
+        // SAFETY: EnumWindows borrows the caller's map exclusively and synchronously.
+        let icons = unsafe { &mut *(data.0 as *mut WindowIcons) };
         // SAFETY: Borrow this enumerated window. The PID output lives through the call.
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
-        if owner == *pid && crate::sources::window_owner(hwnd).is_some() {
-            *found = Some(hwnd.0 as isize);
-        }
-        BOOL::from(found.is_none())
+        BOOL::from(icons.visit(owner, hwnd.0 as isize, || {
+            crate::sources::window_owner(hwnd).is_some()
+        }))
     }
-    let mut state = (pid, None::<isize>);
-    // SAFETY: The state outlives enumeration. Stopping on the first match returns FALSE.
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM(std::ptr::from_mut(&mut state) as isize)) };
-    state.1
+    // SAFETY: The map outlives this call. Return FALSE once all requested PIDs are found.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(std::ptr::from_mut(icons) as isize)) };
 }
 
 fn app_path(pid: u32, path: &str, windows: &str) -> bool {
@@ -121,14 +158,16 @@ fn eligible(pid: u32, process: HANDLE, path: &str) -> bool {
 fn inspect(session: Session) -> Option<Channel> {
     let process = session.process()?;
     let path = image(*process)?;
+    let icon = crate::catalog::program_icon(&path);
     Some(Channel {
         instance: session.instance()?,
         pid: session.pid,
         started: started(*process)?,
         name: label(&path)?,
-        icon: crate::catalog::program_icon(&path).or_else(|| window_icon(session.pid)),
+        icon,
         can_close: eligible(session.pid, *process, &path),
         volume: Volume::read(&session.control.cast().ok()?)?,
+        _icon_owner: icon.is_none().then_some(process),
     })
 }
 
@@ -141,7 +180,8 @@ impl Mixer {
 
     pub fn rows(&mut self) -> Option<Vec<MixerRow>> {
         let rows = endpoint().and_then(|(id, device)| {
-            let channels = sessions(&device)?.flatten().filter_map(inspect);
+            let mut channels: Vec<_> = sessions(&device)?.flatten().filter_map(inspect).collect();
+            fill_icons(&mut channels, enumerate_icons);
             self.refresh(id, channels)
         });
         if rows.is_none() {
@@ -169,6 +209,7 @@ impl Mixer {
             icon,
             can_close,
             volume,
+            ..
         } in channels
         {
             let id = match old.remove(&instance) {
@@ -266,12 +307,41 @@ mod tests {
             started,
             name: "music".into(),
             icon: None,
+            _icon_owner: None,
             can_close: false,
             volume: Volume {
                 percent: 50,
                 muted: false,
             },
         }
+    }
+
+    #[test]
+    fn missing_artwork_shares_a_single_pass_and_the_first_eligible_window() {
+        let mut channels = [
+            channel("one", 1),
+            channel("two", 1),
+            channel("other", 2),
+            channel("installed", 1),
+        ];
+        channels[2].pid = 42;
+        channels[3].icon = Some(-7);
+        fill_icons(&mut channels, |icons| {
+            assert_eq!(icons.remaining, 2);
+            assert!(icons.visit(11, 71, || panic!("unrequested process")));
+            assert!(icons.visit(9, 72, || false));
+            assert!(icons.visit(9, 73, || true));
+            assert!(icons.visit(9, 74, || panic!("already found")));
+            assert!(!icons.visit(42, 75, || true));
+        });
+        assert_eq!(channels[0].icon, Some(73));
+        assert_eq!(channels[1].icon, Some(73));
+        assert_eq!(channels[2].icon, Some(75));
+        assert_eq!(channels[3].icon, Some(-7));
+        fill_icons(&mut channels, |_| panic!("all icons available"));
+        channels[0].icon = None;
+        fill_icons(&mut channels, |_| {});
+        assert_eq!(channels[0].icon, None);
     }
 
     #[test]

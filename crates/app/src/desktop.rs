@@ -382,11 +382,15 @@ pub struct Desktop {
     pub feeds: crate::plugins::Feeds,
     pub codex_running: bool,
     pub(crate) settings_search: crate::panels::preferences::Search,
+    pub(crate) start_search: panels::start::Search,
+    pub(crate) switch_filter: panels::switcher::Filter,
     pub(crate) sign_in: glass_platform::startup::Startup,
     pub(crate) updates: glass_platform::updates::Updates,
     next_update: Instant,
     pub(crate) review_removal: bool,
     pub(crate) selected_pill: Option<&'static str>,
+    pub(crate) selected_account: Option<panels::preferences::Account>,
+    pub(crate) welcome_open: bool,
     pub(crate) selected_display: Option<String>,
     pub(crate) light_mode: bool,
     pub(crate) remove_via_setup: bool,
@@ -405,6 +409,7 @@ pub struct Desktop {
     pub(crate) tray_motion: Option<f32>,
     pub(crate) tray_buttons: glass_platform::guardian::tray::TrayButtons,
     pub(crate) close_requests: sources::CloseRequests,
+    pub(crate) program_requests: catalog::ProgramRequests,
     pub apps: AppNames,
     pub stats: Stats,
     pub sampled_at: Option<Instant>,
@@ -470,7 +475,7 @@ pub struct Desktop {
     pub last_seen: Instant,
     pub replay_at: Option<Instant>,
     pub hop: Option<(isize, u64, glass_ui::motion::Hop)>,
-    pub reveal_x: Option<f32>,
+    pub reveal_origin: Option<(f32, f32)>,
     pub game: bool,
     pub fullscreen: bool,
     pub overlay: bool,
@@ -536,7 +541,7 @@ impl Desktop {
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
         let now = Instant::now();
-        Self {
+        let mut desktop = Self {
             observer: Observer::new(&cfg, &pins.bar, &widgets),
             example_mix: panels::mixer::ExampleMix::restore(cfg.extra("home")),
             chatgpt: Default::default(),
@@ -546,11 +551,15 @@ impl Desktop {
             feeds: Vec::new(),
             codex_running: false,
             settings_search: Default::default(),
+            start_search: Default::default(),
+            switch_filter: Default::default(),
             sign_in: Default::default(),
             updates: Default::default(),
             next_update: now + Duration::from_secs(120),
             review_removal: false,
             selected_pill: None,
+            selected_account: None,
+            welcome_open: false,
             selected_display: None,
             light_mode: false,
             remove_via_setup: false,
@@ -587,6 +596,7 @@ impl Desktop {
             tray_motion: None,
             tray_buttons: Default::default(),
             close_requests: Default::default(),
+            program_requests: Default::default(),
             apps: Default::default(),
             stats: Stats::default(),
             sampled_at: None,
@@ -641,7 +651,7 @@ impl Desktop {
             last_seen: now,
             replay_at: None,
             hop: None,
-            reveal_x: None,
+            reveal_origin: None,
             game: false,
             toast: None,
             alerts: Default::default(),
@@ -661,7 +671,14 @@ impl Desktop {
             writer: Writer::default(),
             writable,
             reduced_motion: false,
+        };
+        if writable && glass_platform::guardian::installed_desktop() && desktop.cfg.first_open() {
+            desktop.open_accounts(None);
+            desktop.welcome_open = true;
+            // The first normal save records that setup was offered, even if skipped.
+            desktop.changed = true;
         }
+        desktop
     }
 
     pub fn banner(&mut self, text: impl Into<String>) {
@@ -808,6 +825,7 @@ impl Desktop {
     }
 
     pub(crate) fn set_apps(&mut self, names: Vec<String>) {
+        self.start_search = Default::default();
         self.apps = names.into();
         self.widgets.set_apps(self.apps.clone());
         self.devices.set_icon_catalog(&self.apps);
@@ -851,6 +869,10 @@ impl Desktop {
             self.banner(reason);
             redraw = true;
         }
+        if let Some(Err(reason)) = self.program_requests.poll() {
+            self.banner(reason);
+            redraw = true;
+        }
         if let Some(result) = self.close_requests.poll() {
             if !result.is_empty() {
                 self.banner(result);
@@ -873,9 +895,9 @@ impl Desktop {
         if self.replay_at.is_some_and(|when| now >= when) {
             self.replay_at = None;
             self.last_seen = now;
-            self.reveal_x = (0.0..self.size.0)
-                .contains(&self.pointer.0)
-                .then_some(self.pointer.0);
+            self.reveal_origin = Rect::new(0., 0., self.size.0, self.size.1)
+                .contains(self.pointer.0, self.pointer.1)
+                .then_some(self.pointer);
             redraw = true;
         }
         if self.home.tick() {
@@ -931,17 +953,7 @@ impl Desktop {
         {
             self.find_closed_launchers(&windows);
             if self.panel == "switch" {
-                let previous = std::mem::replace(&mut self.windows, windows);
-                let selected = self.selected;
-                self.selected = panels::matching(&previous, &self.query)
-                    .nth(selected)
-                    .and_then(|w| panels::filtered(self).position(|other| w.same_target(other)))
-                    .unwrap_or_else(|| {
-                        selected.min(panels::switcher::count(self).saturating_sub(1))
-                    });
-                if selected != self.selected {
-                    self.scroll = panels::switcher::scroll_to_selected(self);
-                }
+                panels::switcher::replace_windows(self, windows);
             } else {
                 // Keep the group attached to the launcher when its active window closes.
                 if let Some(id) = self.tooltip.filter(|id| *id > 0)
@@ -951,6 +963,7 @@ impl Desktop {
                         .min_by_key(|w| !w.foreground)
                         .map(|w| w.id);
                 }
+                self.switch_filter = Default::default();
                 self.windows = windows;
             }
             redraw = true;
@@ -1145,6 +1158,7 @@ impl Application for Desktop {
             || self.sign_in.status() == glass_platform::startup::Status::Pending
             || self.hidden_icons.pending()
             || self.close_requests.pending()
+            || self.program_requests.pending()
             || self.clip_history.as_ref().is_some_and(|h| h.busy())
             || self.alerts.loading_icon()
             || self.panel == "quick:Mixer" && !self.devices.preview
@@ -1180,6 +1194,10 @@ impl Application for Desktop {
         self.size = (v.width, v.height);
         self.prepare_view(v);
         self.tray_motion = (v.motion && !v.calm).then_some(v.speed);
+        if self.panel == "start" {
+            // The bar places the panel before Start draws its rows.
+            panels::start::prepare_search(self);
+        }
         self.draw_surface(v);
     }
 }
@@ -1442,7 +1460,7 @@ impl Desktop {
         }
     }
     pub fn top(&self) -> bool {
-        self.cfg.text("position") == "Top"
+        self.cfg.text("position") == "Top" || bar::themes::split(self.cfg.text("theme"))
     }
 
     pub fn suppressed(&self, id: &str) -> bool {
@@ -1482,6 +1500,127 @@ mod observation_tests {
         d.changed = true;
         d.persist().unwrap();
         assert!(d.changed && d.cfg.extra("home").is_none());
+    }
+
+    #[test]
+    #[ignore = "offscreen desktop with Windows text metrics and synthetic windows"]
+    fn trial_all_theme_edges_keep_controls_and_previews_on_screen() {
+        for theme in [
+            "Dark",
+            "Light",
+            "System",
+            "Afterglow",
+            "Linux",
+            "Mac",
+            "Minimalist",
+            "Drive",
+            "Clean",
+            "Modern",
+        ] {
+            for edge in ["Left", "Right", "Top", "Bottom"] {
+                let mut d = Desktop::new();
+                d.overlay = true;
+                d.cfg = Settings::default();
+                d.cfg.set_text("theme", theme);
+                d.cfg.set_text("position", edge);
+                assert_eq!(d.cfg.text("theme"), theme);
+                assert_eq!(d.cfg.text("position"), edge);
+                let (custom, _) = d
+                    .cfg
+                    .import_pill(crate::extensions::TEMPLATE.as_bytes())
+                    .unwrap();
+                d.windows = (1..=3)
+                    .map(|id| {
+                        let mut w = Window::fixture();
+                        w.id = id;
+                        w.app = "Firefox".into();
+                        w.foreground = id == 1;
+                        w.display = None;
+                        w
+                    })
+                    .collect();
+                d.pins.bar = vec!["Firefox".into()];
+                d.pins.hidden.clear();
+                for (width, height) in [
+                    (2560., 1440.),
+                    (1920., 1080.),
+                    (1366., 768.),
+                    (1080., 1920.),
+                ] {
+                    let scenario = format!("{theme} {edge} {width}x{height}");
+                    let draw = |d: &mut Desktop| {
+                        let mut view = View::new(width, height, (-1., -1.), true);
+                        d.draw(&mut view);
+                        view
+                    };
+                    let in_screen = |r: Rect| {
+                        assert!(
+                            r.width > 0.
+                                && r.height > 0.
+                                && r.x >= -0.5
+                                && r.y >= -0.5
+                                && r.x + r.width <= width + 0.5
+                                && r.y + r.height <= height + 0.5,
+                            "{scenario} {r:?}"
+                        );
+                    };
+                    d.tooltip = None;
+                    d.open("");
+                    let view = draw(&mut d);
+                    for (i, (name, r)) in d.bar.iter().enumerate() {
+                        in_screen(*r);
+                        for (other, s) in &d.bar[..i] {
+                            let overlap = r.intersection(*s);
+                            assert!(
+                                overlap.width <= 1. || overlap.height <= 1.,
+                                "{scenario} {name} {r:?} overlaps {other} {s:?}"
+                            );
+                        }
+                    }
+                    for id in ["apps", "status", "pill", "discord"] {
+                        assert!(d.panel_rect(id).is_some(), "{scenario} {id}");
+                    }
+                    if width >= 1920. || bar::themes::vertical(&d.cfg) {
+                        let plugin = view
+                            .layers
+                            .iter()
+                            .find(|l| l.key == format!("bar:{custom}"))
+                            .unwrap_or_else(|| panic!("{scenario} missing template"));
+                        assert!(
+                            !plugin.items.is_empty() || !plugin.titles.is_empty(),
+                            "{scenario}"
+                        );
+                    }
+                    let rail = d.panel_rect("apps").unwrap();
+                    for key in ["start", "hiddenIcons", "quick", "clockHome", "activate:1"] {
+                        let hit = d
+                            .actions
+                            .iter()
+                            .rev()
+                            .find(|h| h.action == key)
+                            .unwrap_or_else(|| panic!("{scenario} {key}"));
+                        in_screen(hit.rect);
+                    }
+                    d.tooltip = Some(1);
+                    let preview = draw(&mut d);
+                    assert_eq!(preview.previews.len(), 3, "{scenario}");
+                    let tip = d.tip_bounds.unwrap();
+                    in_screen(tip);
+                    if bar::themes::vertical(&d.cfg) {
+                        assert!(
+                            tip.x + tip.width <= rail.x || tip.x >= rail.x + rail.width,
+                            "{scenario} {tip:?} {rail:?}"
+                        );
+                    }
+                    d.tooltip = None;
+                    for panel in ["start", "player", "quick", "discord"] {
+                        d.panel = panel.to_string();
+                        let (bounds, _, _) = crate::panels::placement(&d, &view);
+                        in_screen(bounds);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

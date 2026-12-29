@@ -297,6 +297,58 @@ impl Pill {
     }
 }
 
+pub(super) fn side(d: &Desktop, v: &mut View, r: Rect) {
+    let face = r.at(14., 8., 36., 36.);
+    let title = r.at(4., 48., 56., 18.);
+    let controls = r.at(2., 70., 60., 26.);
+    if let Some((heading, msg, _)) = &d.toast {
+        v.center(face, *heading, 10., v.ink, true);
+        v.media_title(title, msg, 11.);
+    } else if let Some(shot) = &d.shot {
+        d.home.draw_picture(v, face, &shot.image);
+        v.center(title, "Captured", 10., v.ink, false);
+    } else if let Some((volume, _)) = d.meter {
+        v.icon(face, speaker_glyph(d), 20., v.ink);
+        v.center(title, format!("{volume}%"), 12., v.ink, true);
+    } else if let Some((time, _, paused)) = d.home.timer() {
+        v.icon(
+            face,
+            if paused { '\u{e768}' } else { '\u{e769}' },
+            18.,
+            v.ink,
+        );
+        v.button_hit(face, "home:pause", 12.);
+        v.center(title, time, 12., v.ink, true);
+    } else if let Some(track) = visible_track(d) {
+        if v.over(face) {
+            v.icon(face, speaker_glyph(d), 17., v.ink);
+        } else {
+            player::media_image(v, face, track, &d.cfg);
+        }
+        v.button_hit(face, "speaker", 8.);
+        let (name, artist) = player::metadata(track);
+        if artist.is_empty() {
+            v.media_title(title, name, 11.);
+        } else {
+            v.media_title(title.at(0., -3., title.width, 13.), name, 11.);
+            v.scrolling_text(
+                title.at(0., 10., title.width, 12.),
+                artist,
+                10.,
+                v.dim,
+                false,
+            );
+        }
+        if !track.volume_only() && d.cfg.enabled("spotify") {
+            transport(d, v, controls.at(-3., 0., 60., 26.), track);
+        }
+    } else {
+        v.icon(face, '\u{e8d6}', 20., v.dim);
+        v.center(title, "Media", 11., v.ink, true);
+        v.page(controls, 60. / 78., idle_transport);
+    }
+}
+
 fn idle_transport(v: &mut View, row: Rect) {
     // No publisher means no actionable commands. Leave the parent pill's
     // normal Home action intact, including clicks between these controls.
@@ -394,7 +446,8 @@ fn speaker_glyph(d: &Desktop) -> char {
 }
 
 fn transport(d: &Desktop, v: &mut View, r: Rect, track: &Track) {
-    let compact = d.cfg.compact_layout() && !track.volume_only();
+    let compact =
+        (d.cfg.compact_layout() || super::themes::on_side(&d.cfg, "pill")) && !track.volume_only();
     let speaker = ("speaker", speaker_glyph(d), 15., true);
     let offsets = if compact {
         [60., 40., 20., 0.]

@@ -1,7 +1,8 @@
 //! Desktop mode shares one settings store, media session and set of samplers.
 use super::{Desktop, View, bar};
-use crate::panels::switcher;
-use glass_platform::{Display, GlowSource, Host, Overlay};
+use crate::panels::{preferences::Account, switcher};
+use crate::settings::PAGES;
+use glass_platform::{Display, GlowSource, Host, Overlay, SetupPage};
 use std::mem;
 
 impl Desktop {
@@ -72,6 +73,46 @@ fn only_a_playing_app_can_replace_the_default_glow_source() {
 }
 
 impl Host for Desktop {
+    fn can_open_setup(&self) -> bool {
+        self.overlay
+            && !self.quit
+            && !self.suspended
+            && !self.game
+            && !self.review_removal
+            && !self.pin_volume
+            && !self.widgets.active()
+            && self.menu.is_none()
+            && self.pressed.is_none()
+            && self.edit.is_empty()
+            && (self.panel.is_empty()
+                || self.panel == "settings"
+                    && PAGES.get(self.page) == Some(&"Accounts")
+                    && self.query.is_empty())
+    }
+
+    fn open_setup(&mut self, page: SetupPage) {
+        if !self.can_open_setup() {
+            return;
+        }
+        let account = match page {
+            SetupPage::Accounts => None,
+            SetupPage::Spotify => Some(Account::Spotify),
+            SetupPage::Discord => Some(Account::Discord),
+            SetupPage::Gmail => Some(Account::Gmail),
+            SetupPage::SkipWelcome => {
+                if self.welcome_open && self.panel == "settings" && self.selected_account.is_none()
+                {
+                    self.open("");
+                }
+                return;
+            }
+        };
+        self.open_accounts(account);
+        if account.is_some() {
+            self.pending_focus = Some("accountBack".into());
+        }
+    }
+
     fn voice_changed(&mut self) -> bool {
         self.discord.poll()
     }
@@ -122,9 +163,9 @@ impl Host for Desktop {
         self.banner(reason);
     }
 
-    fn reveal_edge(&self) -> Option<bool> {
+    fn reveal_edge(&self) -> Option<glass_ui::view::RevealEdges> {
         (self.hidden && !self.game_active && self.panel.is_empty() && !self.widgets.active())
-            .then(|| self.top())
+            .then(|| glass_ui::view::RevealEdges::new(self.cfg.text("position"), self.top()))
     }
 
     fn set_monitors(&mut self, monitors: Vec<glass_platform::Monitor>) {
@@ -240,6 +281,7 @@ impl Host for Desktop {
         let display = self.display.replace(screen);
         let panel = mem::take(&mut self.panel);
         let bar = mem::take(&mut self.bar);
+        let app_scroll = self.app_scroll;
         let layout = self.layout.take();
         let menu = self.menu.take();
         let focus_base = mem::take(&mut self.focus_base);
@@ -264,6 +306,7 @@ impl Host for Desktop {
         self.pressed = press;
         self.layout = layout;
         self.bar = bar;
+        self.app_scroll = app_scroll;
         self.panel = panel;
         self.display = display;
     }

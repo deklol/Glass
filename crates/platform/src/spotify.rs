@@ -1,9 +1,12 @@
 //! Browser-approved playlist access with a separate optional playback grant.
 mod http;
 mod oauth;
+mod playback;
 mod renewal;
 mod tracks;
 
+pub(crate) use playback::PlaybackChange;
+pub use playback::{Playback, Repeat};
 pub use tracks::Song;
 
 use serde_json::Value;
@@ -21,6 +24,7 @@ pub const REDIRECT_URI: &str = "http://127.0.0.1:43817/callback";
 const PAGE_SIZE: usize = 50;
 const LIBRARY_PAGES: usize = 10;
 const PLAYBACK_SCOPE: &str = "user-modify-playback-state";
+const STATE_SCOPE: &str = "user-read-playback-state";
 const EXPIRED: &str = "Spotify session expired. Connect again.";
 const INVALID: &str = "Unexpected Spotify response.";
 type Outcome<T> = Result<T, &'static str>;
@@ -43,6 +47,7 @@ struct Session {
     token: Arc<str>,
     expires: Instant,
     playback: bool,
+    state: bool,
 }
 
 impl Session {
@@ -52,6 +57,7 @@ impl Session {
             token: token.into(),
             expires,
             playback: has_scope(json, PLAYBACK_SCOPE),
+            state: has_scope(json, STATE_SCOPE),
         })
     }
 
@@ -159,6 +165,8 @@ enum Operation {
     MorePlaylists,
     Songs,
     Play,
+    State,
+    Control,
 }
 
 enum Reply {
@@ -166,6 +174,8 @@ enum Reply {
     MorePlaylists(Library),
     Songs(tracks::Page),
     Played,
+    State(Playback),
+    Changed(PlaybackChange),
 }
 
 struct Job {
@@ -186,6 +196,7 @@ pub struct Spotify {
     session: Option<Session>,
     library: Library,
     selection: tracks::Selection,
+    playback: Option<Outcome<Playback>>,
     job: Option<Job>,
     message: &'static str,
     client: String,
@@ -222,6 +233,7 @@ impl Spotify {
             if playback
                 && ![
                     PLAYBACK_SCOPE,
+                    STATE_SCOPE,
                     "playlist-read-private",
                     "playlist-read-collaborative",
                 ]
@@ -239,7 +251,7 @@ impl Spotify {
             return Err(error);
         }
         self.message = if playback {
-            "Approve playback control in your browser."
+            "Approve playback status and controls in your browser."
         } else {
             "Approve playlist access in your browser."
         };
@@ -291,9 +303,12 @@ impl Spotify {
     }
 
     pub fn busy_loading(&self) -> bool {
-        self.job
-            .as_ref()
-            .is_some_and(|job| matches!(job.operation, Operation::MorePlaylists | Operation::Songs))
+        self.job.as_ref().is_some_and(|job| {
+            matches!(
+                job.operation,
+                Operation::MorePlaylists | Operation::Songs | Operation::State
+            )
+        })
     }
 
     // A user click takes priority over speculative pagination. Only read-only
@@ -389,12 +404,44 @@ impl Spotify {
         self.library = Library::default();
         self.selection = tracks::Selection::default();
         self.client.clear();
+        self.playback = None;
         self.message = "Disconnected.";
     }
 
     pub fn disconnect(&mut self) -> Outcome<()> {
         self.cancel();
         renewal::forget().inspect_err(|&reason| self.message = reason)
+    }
+
+    pub fn authorizing(&self) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| job.operation == Operation::Consent)
+    }
+
+    /// A pending renewal or playback upgrade still belongs to the previous sign-in.
+    pub fn cancel_sign_in(&mut self) -> Outcome<()> {
+        let Some(job) = &self.job else {
+            return Ok(());
+        };
+        match job.operation {
+            Operation::Consent if self.session.is_none() && !self.remembered => {
+                // A first consent can finish saving while its playlist request is pending.
+                self.disconnect()?;
+                self.message = "Sign-in cancelled.";
+            }
+            Operation::Consent | Operation::Session => {
+                job.cancel();
+                self.retry = None;
+                self.message = if self.connected() {
+                    "Request cancelled. Spotify is still connected."
+                } else {
+                    "Reconnection cancelled. Retry when ready."
+                };
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     pub fn remembered(&self) -> bool {
@@ -441,6 +488,7 @@ impl Spotify {
                 }
                 // Browser consent may select a different account. Never reuse private rows.
                 let requested = self.selection.playlist.take();
+                self.playback = None;
                 self.selection = tracks::Selection::default();
                 self.library = Library::default();
                 self.retry = None;
@@ -460,13 +508,32 @@ impl Spotify {
                 self.library.extend(batch);
                 self.status()
             }
-            Ok(Reply::Played) => "Playback requested on your active Spotify device.",
+            Ok(Reply::Played) => {
+                self.playback = None;
+                "Playback requested on your active Spotify device."
+            }
+            Ok(Reply::State(state)) => {
+                self.playback = Some(Ok(state));
+                self.message
+            }
+            Ok(Reply::Changed(change)) => {
+                if let Some(Ok(state)) = &mut self.playback {
+                    state.apply(change);
+                }
+                "Playback mode updated."
+            }
             Err(error) => {
                 match operation {
                     Operation::Session => return self.failed(error),
                     Operation::Songs => self.selection.error = Some(error),
                     Operation::MorePlaylists => self.library.error = Some(error),
-                    Operation::Play | Operation::Consent => {}
+                    Operation::State => {
+                        self.playback = Some(Err(error));
+                        if error != crate::service_web::SPOTIFY_SIGN_IN {
+                            return self.message;
+                        }
+                    }
+                    Operation::Play | Operation::Control | Operation::Consent => {}
                 }
                 if error == crate::service_web::SPOTIFY_SIGN_IN && operation != Operation::Consent {
                     return self.failed(error);
@@ -481,6 +548,7 @@ impl Spotify {
         self.library = Library::default();
         self.selection = tracks::Selection::default();
         self.session = None;
+        self.playback = None;
         if self.remembered && matches!(error, NETWORK | TIMEOUT | SPOTIFY_LIMIT) {
             let delay = if error == SPOTIFY_LIMIT { 300 } else { 60 };
             self.retry = Some(Instant::now() + Duration::from_secs(delay));
@@ -687,6 +755,7 @@ mod tests {
                 token: "expired".into(),
                 expires: Instant::now(),
                 playback: false,
+                state: false,
             }),
             library: Library {
                 playlists: vec![Playlist {
@@ -696,6 +765,7 @@ mod tests {
                 ..Library::default()
             },
             selection: tracks::Selection::default(),
+            playback: None,
             job: None,
             message: "",
             client: String::new(),
@@ -727,6 +797,36 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_an_upgrade_or_renewal_keeps_the_previous_grant_and_ignores_late_results() {
+        for operation in [Operation::Consent, Operation::Session] {
+            let mut spotify = client();
+            let upgrade = operation == Operation::Consent;
+            let mut replacement = spotify.active_session().unwrap();
+            replacement.playback = true;
+            if !upgrade {
+                spotify.session = None;
+            }
+            spotify
+                .account(operation, false, move |_, _| Ok((replacement, true)))
+                .unwrap();
+            assert_eq!(spotify.authorizing(), upgrade);
+            spotify.cancel_sign_in().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !spotify.poll() {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            assert!(spotify.remembered() && !spotify.can_play());
+            assert_eq!(spotify.connected(), upgrade);
+            assert_eq!(spotify.track_playlist(), Some("0123456789abcdefghijAB"));
+            assert!(spotify.retry.is_none() && !spotify.busy());
+            assert!(!spotify.poll());
+            spotify.cancel_sign_in().unwrap();
+            assert!(spotify.remembered());
+        }
+    }
+
+    #[test]
     fn access_renewal_preserves_library_and_a_cancelled_worker_cannot_reconnect() {
         let mut spotify = Spotify::default();
         spotify.library.playlists.push(Playlist {
@@ -737,6 +837,7 @@ mod tests {
             token: "synthetic".into(),
             expires: Instant::now() + Duration::from_secs(60),
             playback: false,
+            state: false,
         };
         spotify.accept(Update {
             session: session(),

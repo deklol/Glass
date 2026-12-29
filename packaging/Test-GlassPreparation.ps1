@@ -12,7 +12,9 @@ $required = @('Get-GlassManualIdentity','Assert-GlassStartup','Assert-GlassPath'
     'Get-GlassHookText','Assert-GlassHook','Get-GlassCodex','Remove-GlassCodex','Assert-GlassPair','Assert-GlassReboot',
     'Read-GlassTrial','Get-GlassSettings','Assert-GlassPhotos','Copy-GlassVerified',
     'Assert-GlassHelper','Assert-GlassUpgrade','Test-GlassCheckpointRequired','Restore-GlassUpdate','Initialize-GlassDesktop',
+    'Assert-GlassCheckpointOptions','Invoke-GlassCheckpoint','Get-GlassCheckpointFailure','Test-GlassTransaction',
     'Test-GlassCloseSupport','Assert-GlassCloseTask','Set-GlassClosePermission','Enable-GlassCloseAfterInstall','Invoke-GlassClosePlan',
+    'Invoke-GlassRemovalExit','Get-GlassSignInPlan','Initialize-GlassSignIn','Open-GlassAfterSetup',
     'Restore-GlassSettings','Restore-GlassPhotos','New-GlassLogo','Save-GlassSnapshot','Read-GlassSnapshot')
 foreach ($scriptName in 'Manage-Glass.ps1','Build-Glass.ps1','New-GlassRestorePoint.ps1','Test-GlassDeployment.ps1') {
     $errors = $null
@@ -50,6 +52,79 @@ Assert-Refused { Assert-GlassStartup ([xml]$manifest) $legacy }
 Assert-GlassStartup ([xml]($manifest -replace '(?s)<Extensions>.*?</Extensions>', '')) $legacy
 
 Initialize-GlassDesktop
+Initialize-GlassSignIn
+# Compile both bridges above, but never activate a package or contact a desktop.
+& {
+    $record = [pscustomobject]@{Version='0.1.35.0'; StartupTask='GlassDesktop'}
+    $earlier = [pscustomobject]@{Version='0.1.33.0'; StartupTask='GlassDesktop'}
+    $previous = [pscustomobject]@{Version='0.1.25.0'}
+    $on = @{Action='Install'; EnableSignIn=$true}
+    $off = @{Action='Install'; DisableSignIn=$true}
+    if ((Get-GlassSignInPlan @{Action='Install'} $null $record) -or
+        (Get-GlassSignInPlan @{Action='Install'; InAppUpdate=$true; WhenIdle=$true} $previous $record) -or
+        (Get-GlassSignInPlan $on $null $earlier) -notlike '*request*' -or
+        (Get-GlassSignInPlan $on $previous $record) -notlike '*request*' -or
+        (Get-GlassSignInPlan ($off + @{Restart=$true}) $previous $record) -notlike '*turn off*') {
+        throw 'Unexpected sign-in plan for installation or upgrade.'
+    }
+    Assert-Refused { Get-GlassSignInPlan $off $null $record }
+    Assert-Refused { Get-GlassSignInPlan ($on + @{DisableSignIn=$true}) $previous $record }
+    foreach ($options in $on,$off) {
+        Assert-Refused { Get-GlassSignInPlan $options $previous $earlier }
+        Assert-Refused { Get-GlassSignInPlan $options $previous $legacy }
+        Assert-Refused { Get-GlassSignInPlan ($options + @{InAppUpdate=$true}) $previous $record }
+        Assert-Refused { Get-GlassSignInPlan ($options + @{WhenIdle=$true}) $previous $record }
+        $invalid = $options.Clone()
+        $invalid.Action = 'Remove'
+        Assert-Refused { Get-GlassSignInPlan $invalid $previous $record }
+    }
+
+    $registered = [pscustomobject]@{Version=$record.Version}
+    $uiProcess = [pscustomobject]@{ProcessId=42}
+    $events = [Collections.Generic.List[string]]::new()
+    $mock = @{Active=$false; Ready=$true; Reply=$true; Reject=$false}
+    function Initialize-GlassDesktop {}
+    function Get-GlassRegistration { $registered }
+    function Assert-GlassRegistration($Package,$Release) {
+        if ($Package -ne $registered -or $Release.Data -ne $record -or $mock.Reject) { throw 'Wrong registration.' }
+        $events.Add('verify')
+    }
+    function Get-GlassPair($Package) { if ($mock.Active) { $uiProcess } }
+    function Start-GlassDesktop($Package) { $events.Add('start'); $mock.Active = $true }
+    function Get-GlassReadyDesktop($Package) {
+        if (!$mock.Active -or !$mock.Ready) { throw 'Not ready.' }
+        $events.Add('ready')
+        $uiProcess
+    }
+    function Send-GlassSetupPage($Package,$Child,[int]$Page) {
+        if ($Package -ne $registered -or $Child -ne $uiProcess) { throw 'Wrong target.' }
+        $events.Add("page$Page")
+        if (!$mock.Reply) { throw 'Route not confirmed.' }
+    }
+    Open-GlassAfterSetup $record 0
+    if (($events -join ',') -ne 'verify,start,ready') { throw 'Plain launch opened a setup page.' }
+    foreach ($target in 1..5) {
+        $events.Clear()
+        Open-GlassAfterSetup $record $target
+        if (($events -join ',') -ne "verify,ready,page$target") { throw 'Failed to reuse the active desktop.' }
+    }
+    $events.Clear()
+    $mock.Active = $false
+    $mock.Reject = $true
+    Assert-Refused { Open-GlassAfterSetup $record 2 }
+    $mock.Reject = $false
+    Assert-Refused { Open-GlassAfterSetup $record 6 }
+    if ($events.Count) { throw 'Unverified launch or invalid setup page.' }
+    Open-GlassAfterSetup $record 3
+    if (($events -join ',') -ne 'verify,start,ready,page3') { throw 'Closed desktop missed the account request.' }
+    $events.Clear()
+    $mock.Ready = $false
+    Assert-Refused { Open-GlassAfterSetup $record 1 }
+    $mock.Ready = $true
+    $mock.Reply = $false
+    Assert-Refused { Open-GlassAfterSetup $record 1 }
+    if (($events -join ',') -ne 'verify,verify,ready,page1') { throw 'Unsafe setup retry or missing acknowledgement.' }
+}
 # Only synthetic objects reach these checks. Never load Task Scheduler or run a helper.
 & {
     $kit = [pscustomobject]@{Data=[pscustomobject]@{Version='0.1.27.0'; CloseHelper='A'*64; Signer='B'*40}}
@@ -139,7 +214,7 @@ Initialize-GlassDesktop
     $options = @{Action='EnableClose'; ReleaseHash='A'*64; WhatIf=$true}
     Assert-Refused { Invoke-GlassClosePlan $null $kit $options $control }
     Assert-Refused { Invoke-GlassClosePlan $package $kit @{Action='Remove'} $control }
-    foreach ($key in 'EnableAdminClose','Restart','RemoveCodex','PreviousRelease','TrialSettings','Snapshot') {
+    foreach ($key in 'EnableAdminClose','EnableSignIn','DisableSignIn','Restart','CloseForRemoval','RemoveCodex','PreviousRelease','TrialSettings','Snapshot') {
         $mixed = $options.Clone()
         $mixed[$key] = $true
         Assert-Refused { Invoke-GlassClosePlan $package $kit $mixed $control }
@@ -172,8 +247,126 @@ Assert-Refused { Assert-GlassUpgrade $oldKit $newKit }
 $newKit.Data.Signer = $oldKit.Data.Signer
 if ((Test-GlassCheckpointRequired Install $true $oldKit) -or
     -not (Test-GlassCheckpointRequired Install $true $null) -or
+    (Test-GlassCheckpointRequired Install $true $null $true) -or
     -not (Test-GlassCheckpointRequired Rollback $true $newKit) -or
     (Test-GlassCheckpointRequired Remove $false $oldKit)) { throw 'Checkpoint policy mismatch.' }
+
+Assert-GlassCheckpointOptions Install $null 0 $true
+Assert-GlassCheckpointOptions Install $null 7 $false
+Assert-Refused { Assert-GlassCheckpointOptions Install $null 7 $true }
+Assert-Refused { Assert-GlassCheckpointOptions Install $oldKit 0 $true }
+foreach ($operation in 'Rollback','Inspect','Verify','Remove','EnableClose','DisableClose') {
+    Assert-Refused { Assert-GlassCheckpointOptions $operation $null 0 $true }
+    Assert-Refused { Assert-GlassCheckpointOptions $operation $null 7 $false }
+}
+
+# Import no process launcher. Simulate the signed helper's results, including refusal of UAC.
+& {
+    $current = [pscustomobject]@{Data=@{Signer='fixture'; RestorePoint='hash'}}
+    $id = [guid]::NewGuid()
+    $fixture = @{Exit=0x47000007; Trusted=$true; Cancel=$false}
+    function Join-Path($Root,$Name) {
+        if ($Name -cne 'New-GlassRestorePoint.ps1') { throw 'Unexpected helper.' }
+        'fixture'
+    }
+    function Open-GlassInput { if (!$fixture.Trusted) { throw 'Untrusted input.' } }
+    function Start-GlassCheckpoint {
+        if ($fixture.Cancel) { throw [ComponentModel.Win32Exception]::new(1223) }
+        $fixture.Exit
+    }
+    function Assert-CheckpointFailure([string]$Expected, [long]$Manual=0, [string]$Mode='Create') {
+        try { Invoke-GlassCheckpoint $id $Mode -ManualId $Manual }
+        catch {
+            $reason = $_.Exception.GetBaseException().Data['GlassCheckpoint']
+            if ([string]$reason -cne $Expected) { throw "Expected '$Expected', got '$reason' for $_" }
+            return
+        }
+        throw 'A failed helper must never authorize registration.'
+    }
+    $Action = 'Install'
+    $installed = $null
+    if ((Invoke-GlassCheckpoint $id Create) -ne 7) { throw 'Missing restore point sequence.' }
+    $fixture.Exit = 0x46000001
+    Assert-CheckpointFailure 'Unavailable'
+    Assert-CheckpointFailure 'Manual' 7
+    Assert-CheckpointFailure '' 0 Verify
+    $installed = $oldKit
+    Assert-CheckpointFailure ''
+    $installed = $null
+    $Action = 'Rollback'
+    Assert-CheckpointFailure ''
+    $Action = 'Install'
+    $fixture.Exit = Get-GlassCheckpointFailure ([ComponentModel.Win32Exception]::new(1058))
+    Assert-CheckpointFailure 'Disabled'
+    $fixture.Exit = Get-GlassCheckpointFailure ([Management.Automation.ActionPreferenceStopException]::new('SystemRestorePointCreationFrequency'))
+    Assert-CheckpointFailure 'Throttled'
+    foreach ($unexpected in 0,1,10,1223,0x47000000,0x48000000) {
+        $fixture.Exit = $unexpected
+        Assert-CheckpointFailure ''
+    }
+    $fixture.Cancel = $true
+    Assert-CheckpointFailure 'Cancelled'
+    $fixture.Trusted = $false
+    Assert-CheckpointFailure ''
+}
+
+# No process, window or package APIs are imported for the removal fixture.
+& {
+    $package = [pscustomobject]@{PackageFullName='Glass.Desktop_Test'; InstallLocation='C:\Fixture\Glass'}
+    $child = [pscustomobject]@{ProcessId=42; ParentProcessId=41; CreationDate=[datetime]'2026-01-01'}
+    $retireClose = $true
+    $RemoveCodex = $false
+    $events = [Collections.Generic.List[string]]::new()
+    $control = [pscustomobject]@{Commit=$false; Ready=$true; Changed=$false; Failed=$false; Reviews=0}
+    $control | Add-Member ScriptMethod ShouldProcess {
+        param($name,$plan)
+        if ($name -ne 'Glass.Desktop_Test' -or $plan -notlike 'Exit Glass*back up*uninstall*administrator close*') {
+            throw 'The review did not disclose the removal steps.'
+        }
+        $this.Reviews++
+        $this.Commit
+    }
+    function Get-GlassReadyDesktop($Package) {
+        if (!$control.Ready) { throw 'Fixture desktop is not covered.' }
+        $child
+    }
+    function Lock-GlassDeployment { $events.Add('lock') }
+    function Get-GlassRegistration {
+        $path = if ($control.Changed) { 'C:\Other' } else { $package.InstallLocation }
+        [pscustomobject]@{PackageFullName=$package.PackageFullName; InstallLocation=$path}
+    }
+    function Assert-GlassRegistration($Package,$Release) { $events.Add('verify') }
+    function Stop-GlassDesktop($Package,$Expected) {
+        if ($Expected -ne $child) { throw 'The approved process identity was lost.' }
+        $events.Add('exit')
+        if ($control.Failed) { throw 'Fixture exit failed.' }
+    }
+    foreach ($Action in 'Install','Inspect','Verify','Rollback','EnableClose','DisableClose') {
+        Assert-Refused { Invoke-GlassRemovalExit $package $oldKit $control }
+    }
+    $Action = 'Remove'
+    Assert-Refused { Invoke-GlassRemovalExit $null $oldKit $control }
+    $control.Ready = $false
+    Assert-Refused { Invoke-GlassRemovalExit $package $oldKit $control }
+    $control.Ready = $true
+    if ((Invoke-GlassRemovalExit $package $oldKit $control) -or $events.Count -or $control.Reviews -ne 1) {
+        throw 'Removal preflight or cancellation attempted to change the desktop.'
+    }
+    $control.Commit = $true
+    $control.Changed = $true
+    Assert-Refused { Invoke-GlassRemovalExit $package $oldKit $control }
+    if (($events -join ',') -ne 'lock,verify') { throw 'Changed registration reached the exit request.' }
+    $control.Changed = $false
+    $control.Failed = $true
+    $events.Clear()
+    Assert-Refused { Invoke-GlassRemovalExit $package $oldKit $control }
+    if (($events -join ',') -ne 'lock,verify,exit') { throw 'Failed exit did not stop removal.' }
+    $control.Failed = $false
+    $events.Clear()
+    if (!(Invoke-GlassRemovalExit $package $oldKit $control) -or ($events -join ',') -ne 'lock,verify,exit') {
+        throw 'Removal must lock and revalidate the installation before requesting a normal exit.'
+    }
+}
 
 # Shadow each deployment operation inside a private scope. Never touch AppX.
 & {
@@ -263,11 +456,10 @@ try {
     if ($state.Hash -ne $hash -or $state.Pending['news-photos.cache'] -ne $digest) { throw 'Import mismatch.' }
     # Round-trip a synthetic import through the private snapshot and hash checks.
     $recovery = Join-Path $local 'Recovery'
-    $transaction = [guid]::NewGuid()
-    $destination = Join-Path $recovery $transaction.ToString('N')
     $user = [Security.Principal.WindowsIdentity]::GetCurrent()
     $Action = 'Install'
     $ManualPointRecord = 7
+    $SkipRestorePoint = $false
     $install = $true
     $requiresPoint = Test-GlassCheckpointRequired $Action $install $null
     $ReleaseHash = '2'*64
@@ -298,18 +490,45 @@ try {
         Remove-GlassCodex $homeFolder $helperHash
         if ((Test-Path -LiteralPath $hooks) -or (Test-Path -LiteralPath $helper) -or
             [IO.File]::ReadAllText($extra) -cne 'preserve') { throw 'Codex removal scope mismatch.' }
-        $InAppUpdate = $true
-        Save-GlassSnapshot $null $state
-        $receipt = (Get-FileHash -LiteralPath (Join-Path $destination 'Snapshot.json')).Hash
-        if ((Get-Content -LiteralPath (Join-Path $destination 'Snapshot.sha256') -Raw).Trim() -cne $receipt) {
-            throw 'In-app recovery receipt mismatch.'
+        foreach ($InAppUpdate in $true,$false) {
+            $transaction = [guid]::NewGuid()
+            $destination = Join-Path $recovery $transaction.ToString('N')
+            Save-GlassSnapshot $null $state
+            $receipt = (Get-FileHash -LiteralPath (Join-Path $destination 'Snapshot.json')).Hash
+            $sidecar = Join-Path $destination 'Snapshot.sha256'
+            if ((Get-Content -LiteralPath $sidecar -Raw).Trim() -cne $receipt) {
+                throw 'Setup recovery receipt mismatch.'
+            }
+            # The trusted receipt must still verify if the convenience copy is damaged.
+            [IO.File]::WriteAllText($sidecar, ('0'*64))
+            $verified = Read-GlassSnapshot $transaction $receipt
+            if ($verified.Record.Before -or -not $verified.Record.RequiresPoint -or $verified.Record.ManualPointRecord -ne 7 -or
+                $verified.Record.Settings -ne $hash -or $verified.Record.Pending.'news-photos.cache' -ne $digest) {
+                throw 'Backup mismatch.'
+            }
+            Assert-Refused { Read-GlassSnapshot $transaction ('0'*64) }
         }
-        $verified = Read-GlassSnapshot $transaction $receipt
-        if ($verified.Record.Before -or -not $verified.Record.RequiresPoint -or $verified.Record.ManualPointRecord -ne 7 -or
-            $verified.Record.Settings -ne $hash -or $verified.Record.Pending.'news-photos.cache' -ne $digest) {
-            throw 'Backup mismatch.'
+        & {
+            $ManualPointRecord = 0
+            $SkipRestorePoint = $true
+            $requiresPoint = Test-GlassCheckpointRequired Install $true $null $SkipRestorePoint
+            $transaction = [guid]::NewGuid()
+            $destination = Join-Path $recovery $transaction.ToString('N')
+            Save-GlassSnapshot $null $state
+            $receipt = (Get-FileHash -LiteralPath (Join-Path $destination 'Snapshot.json')).Hash
+            $verified = Read-GlassSnapshot $transaction $receipt
+            if (!$verified.Record.SkipRestorePoint -or $verified.Record.RequiresPoint -or
+                $verified.Record.Settings -ne $hash -or $verified.Record.Pending.'news-photos.cache' -ne $digest) {
+                throw 'Skipping a checkpoint must retain a verified snapshot.'
+            }
+            function Get-ItemPropertyValue { $shellBefore }
+            $shellKey = 'fixture'
+            $installed = $current = $null
+            $VerifyPoint = $false
+            if ((Test-GlassTransaction $verified $null).RestorePoint -ne 'Skipped') { throw 'Missing checkpoint choice.' }
+            $VerifyPoint = $true
+            Assert-Refused { Test-GlassTransaction $verified $null }
         }
-        Assert-Refused { Read-GlassSnapshot $transaction ('0'*64) }
     } finally { $user.Dispose() }
     Assert-Refused { Restore-GlassSettings $package $file ('1'*64) }
     Assert-Refused { Restore-GlassPhotos $package $source ('1'*64) }
@@ -334,7 +553,7 @@ try {
     if ((Get-GlassSettings $package).Pending.Count -ne 2) { throw 'Partial file not preserved.' }
     [IO.File]::WriteAllText((Join-Path $folder 'personal.txt'), 'unrelated')
     Assert-Refused { Get-GlassSettings $package }
-    Write-Host 'Passed startup, reboot, Codex removal, diagnostics, trial import, photo cache and conflict checks.'
+    Write-Host 'Passed restore point policy and error handling, startup, reboot, Codex removal, diagnostics, trial import, photo cache and conflict checks.'
 
     if ($ValidatePackage) {
         $pack = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Windows Kits\10\bin\10.0.26100.0\x64\makeappx.exe'

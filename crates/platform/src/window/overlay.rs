@@ -1,7 +1,7 @@
 //! Ordinary overlays use the work area. The supervised desktop trial includes
 //! the taskbar strip. Outside the shaped windows, input belongs to the desktop or apps.
 use super::*;
-use glass_ui::view::{LauncherLens, Layer, Rect};
+use glass_ui::view::{LauncherLens, Layer, Rect, RevealEdges};
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, CreateRoundRectRgn, GetMonitorInfoW, HMONITOR, MONITORINFO,
     RGN_ERROR, RGN_OR, SetWindowRgn,
@@ -27,6 +27,8 @@ pub enum GlowSource {
 }
 
 pub trait Host: Application {
+    fn can_open_setup(&self) -> bool;
+    fn open_setup(&mut self, page: SetupPage);
     fn voice_changed(&mut self) -> bool {
         false
     }
@@ -37,7 +39,7 @@ pub trait Host: Application {
     fn overlay(&self) -> Option<Overlay>;
     fn windowed(&mut self, reason: &str);
     fn warn(&mut self, reason: &str);
-    fn reveal_edge(&self) -> Option<bool>;
+    fn reveal_edge(&self) -> Option<RevealEdges>;
     fn set_monitors(&mut self, _monitors: Vec<Monitor>) {}
     fn bind_display(&mut self, display: Option<Display>);
     fn reset_backdrop(&mut self);
@@ -213,7 +215,7 @@ fn shape(
     layer: &Layer,
     screen: Rect,
     scale: f32,
-    peak: f32,
+    lens: Option<LauncherLens>,
     opening: Option<f32>,
 ) -> Option<Shape> {
     let key = layer.key.as_str();
@@ -227,23 +229,37 @@ fn shape(
         return None;
     }
     let mut r = layer.bounds;
+    let editing = key.starts_with("widget:edit:");
     let pad = match key {
-        "taskbar-glass" => 0.,
+        "taskbar-glass" | "menu-strip" | "theme-rule" | "theme-shelf" => 0.,
         "widget:tools" | "widget:tip" => -16.,
-        _ if key.starts_with("widget:") => -42.,
+        _ if editing => {
+            use glass_ui::view::{Effect, WIDGET_PADDING, WIDGET_TILT};
+            // Corner controls extend 8 px. Reserve 2 px for antialiasing and
+            // the full sweep so the HWND region stays static during the tilt.
+            let sweep = if matches!(layer.effect, Effect::Jiggle { .. }) {
+                0.5 * r.width.max(r.height) * WIDGET_TILT.to_radians().sin()
+            } else {
+                0.
+            };
+            10. + sweep - WIDGET_PADDING
+        }
+        _ if key.starts_with("widget:") => 6. - glass_ui::view::WIDGET_PADDING,
         _ if key.starts_with("drag:") => 4. + r.width.max(r.height) * 0.09,
         _ if key.starts_with("dock:") || key.starts_with("launcher:") => {
             use glass_ui::view::Effect;
             match layer.effect {
                 Effect::Launcher { hop: Some(_), .. } => r.height * 0.6,
                 Effect::Launcher { zoom, .. } if zoom > 1. => r.height * 0.4 + 6.,
-                Effect::Launcher { .. } if peak > 1. && key != "launcher:0" => {
+                Effect::Launcher { .. } if key != "launcher:0" => {
                     // Reserve only the icon's possible scaled pixels while the
                     // compositor moves the lens without rebuilding the mask.
-                    let dy = crate::composition::launcher_top(r, screen.height, peak);
+                    let lens = lens.filter(|l| l.pointer.is_some() && l.peak > 1.)?;
+                    let peak = lens.peak;
+                    let (x, y) = lens.layout.pivot(r, screen.width, screen.height, peak);
                     r = Rect::new(
-                        r.x - r.width * (peak - 1.) * 0.5,
-                        r.y - dy,
+                        r.x - x * (peak - 1.),
+                        r.y - y * (peak - 1.),
                         r.width * peak,
                         r.height * peak,
                     );
@@ -273,7 +289,11 @@ fn shape(
     }
     let mut top = (r.y * scale).floor() as i32;
     let mut bottom = ((r.y + r.height) * scale).ceil() as i32;
-    let mut diameter = (2. * layer.radius * scale).round().max(0.) as i32;
+    let mut diameter = if editing {
+        0
+    } else {
+        (2. * layer.radius * scale).round().max(0.) as i32
+    };
     if let Some(pivot_y) = opening {
         let mut crest = PREVIEW_HEADROOM;
         if !(0.0..=1.0).contains(&pivot_y) {
@@ -304,7 +324,7 @@ fn shape(
 pub(super) struct Region {
     applied: Option<Vec<Shape>>,
     next: Vec<Shape>,
-    bar: BarMotion,
+    bars: [BarMotion; 2],
 }
 
 // A new native window region otherwise cuts off a shrinking pill at its final
@@ -325,13 +345,23 @@ fn span(a: RECT, b: RECT) -> RECT {
 }
 
 impl BarMotion {
+    // A sweep is safe only on one shared axis. In particular, a vertical
+    // launcher and a horizontal menu must never form a desktop-sized region.
+    fn same_strip(a: RECT, b: RECT) -> bool {
+        (a.top == b.top && a.bottom == b.bottom && a.left < b.right && b.left < a.right)
+            || (a.left == b.left && a.right == b.right && a.top < b.bottom && b.top < a.bottom)
+    }
+
     fn update(&mut self, bar: Option<RECT>, now: Instant, duration: Duration) -> Option<Shape> {
         let previous = std::mem::replace(&mut self.last, bar);
         self.moving.take_if(|(_, until)| *until <= now);
         match (previous, bar) {
-            (Some(old), Some(new)) if old.top < new.bottom && new.top < old.bottom => {
+            (Some(old), Some(new)) if Self::same_strip(old, new) => {
                 if old != new {
-                    let from = self.moving.map_or(old, |(r, _)| span(old, r));
+                    let from = self
+                        .moving
+                        .filter(|(r, _)| Self::same_strip(*r, new))
+                        .map_or(old, |(r, _)| span(old, r));
                     self.moving = Some((span(from, new), now + duration));
                 }
             }
@@ -346,7 +376,10 @@ impl BarMotion {
 
 impl Region {
     pub fn motion_deadline(&self) -> Option<Instant> {
-        self.bar.moving.map(|(_, at)| at)
+        self.bars
+            .iter()
+            .filter_map(|bar| bar.moving.map(|(_, at)| at))
+            .min()
     }
 
     pub fn sync(
@@ -355,25 +388,23 @@ impl Region {
         view: &View,
         scene: &Scene,
         scale: f32,
-        edge: Option<bool>,
+        edge: Option<RevealEdges>,
     ) -> Result<()> {
         let area = Rect::new(0., 0., view.width, view.height);
         self.next.clear();
         // The renderer also owns outgoing layers until their animation ends.
-        let peaks = view
-            .launcher_lenses
-            .map(|input| input.filter(|l| l.pointer.is_some()).map_or(1., |l| l.peak));
-        let mut bar = None;
-        for (layer, opening) in scene.visible_models() {
+        let mut strips = [None; 2];
+        for (layer, opening, current) in scene.visible_models() {
             if let Some(piece) = shape(
                 layer,
                 area,
                 scale,
-                peaks[LauncherLens::strip(layer)],
+                view.launcher_lenses[LauncherLens::strip(layer)],
                 opening,
             ) {
-                if view.motion && layer.key.starts_with("bar:") {
-                    bar = Some(bar.map_or(piece.bounds, |old| span(old, piece.bounds)));
+                if current && view.motion && layer.key.starts_with("bar:") {
+                    let strip = &mut strips[usize::from(layer.key == "bar:apps")];
+                    *strip = Some(strip.map_or(piece.bounds, |old| span(old, piece.bounds)));
                 }
                 self.next.push(piece);
             }
@@ -381,24 +412,23 @@ impl Region {
         let duration = glass_ui::motion::PANEL
             .duration()
             .div_f32(view.speed.max(0.1));
-        if let Some(moving) = self.bar.update(bar, Instant::now(), duration) {
-            self.next.push(moving);
+        let now = Instant::now();
+        for (motion, strip) in self.bars.iter_mut().zip(strips) {
+            if let Some(moving) = motion.update(strip, now, duration) {
+                self.next.push(moving);
+            }
         }
-        if let Some(top) = edge.filter(|_| !view.fullscreen_client) {
-            let y = if top {
-                0
-            } else {
-                (view.height * scale).round() as i32 - 2
-            };
-            self.next.push(Shape {
+        if let Some(edges) = edge.filter(|_| !view.fullscreen_client) {
+            let size = ((view.width * scale).round(), (view.height * scale).round());
+            self.next.extend(edges.strips(size, 2.).map(|r| Shape {
                 bounds: RECT {
-                    left: 0,
-                    top: y,
-                    right: (view.width * scale).round() as i32,
-                    bottom: y + 2,
+                    left: r.x as i32,
+                    top: r.y as i32,
+                    right: (r.x + r.width) as i32,
+                    bottom: (r.y + r.height) as i32,
                 },
                 diameter: 0,
-            });
+            }));
         }
         if self.applied.as_ref() == Some(&self.next) {
             return Ok(());
@@ -485,7 +515,7 @@ mod tests {
         let masks: Vec<_> = v
             .layers
             .iter()
-            .filter_map(|l| shape(l, area, 1.5, 1., None))
+            .filter_map(|l| shape(l, area, 1.5, None, None))
             .collect();
         assert_eq!(masks.len(), 1);
         assert_eq!(masks[0].bounds.left, 0);
@@ -509,7 +539,7 @@ mod tests {
                 });
                 v.glass(r, 22., 0.7, 0.);
                 let movement = if hover && top { 3. } else { 0. };
-                let bottom = shape(v.layers.last().unwrap(), screen, 1., 1., None)
+                let bottom = shape(v.layers.last().unwrap(), screen, 1., None, None)
                     .unwrap()
                     .bounds
                     .bottom;
@@ -527,7 +557,7 @@ mod tests {
         view.layer("panel:start", bounds);
         for scale in [1., 1.25, 1.5, 2.] {
             let mask = |pivot| {
-                shape(&view.layers[0], screen, scale, 1., pivot)
+                shape(&view.layers[0], screen, scale, None, pivot)
                     .unwrap()
                     .bounds
             };
@@ -552,7 +582,7 @@ mod tests {
             }
         }
         view.layer("panel:settings", screen.inset(6.));
-        let clipped = shape(&view.layers[1], screen, 1.25, 1., Some(0.5))
+        let clipped = shape(&view.layers[1], screen, 1.25, None, Some(0.5))
             .unwrap()
             .bounds;
         assert_eq!((clipped.top, clipped.bottom), (0, 1250));
@@ -568,7 +598,7 @@ mod tests {
         let layer = &mut view.layers[0];
         layer.radius = 18.;
         for scale in [1., 1.25, 1.5, 2.] {
-            let mask = |pivot| shape(layer, screen, scale, 1., pivot).unwrap();
+            let mask = |pivot| shape(layer, screen, scale, None, pivot).unwrap();
             let resting = mask(None);
             for pivot in [-0.75, -0.125, 1.125, 1.75] {
                 let moving = mask(Some(pivot));
@@ -600,12 +630,48 @@ mod tests {
     }
 
     #[test]
+    fn editing_includes_the_rotated_corner_controls_without_rounding_them_away() {
+        use glass_ui::view::{Effect, WIDGET_PADDING, WIDGET_TILT};
+        let area = Rect::new(0., 0., 1920., 1080.);
+        let mut v = View::new(area.width, area.height, (0., 0.), true);
+        for (width, height) in [(1200., 72.), (300., 800.)] {
+            let rect = Rect::new(100., 100., width, height);
+            v.layer("widget:edit:quick", rect.inset(-WIDGET_PADDING));
+            let layer = v.layers.last_mut().unwrap();
+            layer.radius = 36.;
+            for tilt in [-WIDGET_TILT, 0., WIDGET_TILT] {
+                layer.effect = if tilt == 0. {
+                    Effect::Fixed
+                } else {
+                    Effect::Jiggle { reverse: tilt < 0. }
+                };
+                let (sin, cos) = tilt.to_radians().sin_cos();
+                for scale in [1., 1.25, 2.] {
+                    let region = shape(layer, area, scale, None, None).unwrap();
+                    assert_eq!(region.diameter, 0);
+                    let b = region.bounds;
+                    for dx in [-1., 1.] {
+                        for dy in [-1., 1.] {
+                            let x = (width * 0.5 + 8.) * dx;
+                            let y = (height * 0.5 + 8.) * dy;
+                            let px = (rect.x + width * 0.5 + x * cos - y * sin) * scale;
+                            let py = (rect.y + height * 0.5 + y * cos + x * sin) * scale;
+                            assert!(px >= b.left as f32 && px < b.right as f32);
+                            assert!(py >= b.top as f32 && py < b.bottom as f32);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn widget_padding_is_not_a_large_invisible_input_target() {
         let mut v = View::new(800., 600., (0., 0.), true);
         let rect = Rect::new(100., 150., 420., 80.);
         v.layer("widget:quick", rect.inset(-48.));
         let area = Rect::new(0., 0., 800., 600.);
-        let bounds = shape(&v.layers[0], area, 1., 1., None).unwrap().bounds;
+        let bounds = shape(&v.layers[0], area, 1., None, None).unwrap().bounds;
         assert_eq!((bounds.left, bounds.right), (94, 526));
         assert_eq!((bounds.top, bounds.bottom), (144, 236));
     }
@@ -615,6 +681,49 @@ mod tests {
         let keys = ReturnShortcut::default();
         for id in [RETURN, RETURN + 1, RETURN + 2, 17] {
             assert!(!keys.matches(id as usize));
+        }
+    }
+
+    #[test]
+    fn moving_a_rail_cannot_cover_a_monitor_or_join_a_split_menu() {
+        let left = RECT {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 1080,
+        };
+        let right = RECT {
+            left: 1856,
+            right: 1920,
+            ..left
+        };
+        let top = RECT {
+            bottom: 36,
+            right: 1920,
+            ..left
+        };
+        let now = Instant::now();
+        let duration = Duration::from_millis(180);
+        let mut region = Region::default();
+        for (i, strip) in [top, left].into_iter().enumerate() {
+            assert!(region.bars[i].update(Some(strip), now, duration).is_none());
+        }
+        let shorter = RECT {
+            top: 120,
+            bottom: 920,
+            ..left
+        };
+        assert_eq!(
+            region.bars[1]
+                .update(Some(shorter), now, duration)
+                .unwrap()
+                .bounds,
+            left
+        );
+        assert_eq!(region.motion_deadline(), Some(now + duration));
+        for next in [right, left, top, right] {
+            assert!(region.bars[1].update(Some(next), now, duration).is_none());
+            assert!(region.motion_deadline().is_none());
         }
     }
 

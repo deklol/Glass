@@ -4,7 +4,7 @@ pub(crate) mod gmail;
 mod guide;
 pub(crate) mod history;
 pub mod home;
-mod menu;
+pub(crate) mod menu;
 mod metrics;
 pub(super) mod mixer;
 mod overflow;
@@ -14,7 +14,6 @@ pub(crate) mod quick;
 pub mod start;
 pub(crate) mod switcher;
 mod walls;
-pub use switcher::{filtered, matching};
 
 use crate::desktop::Desktop;
 use glass_ui::view::{Effect, Rect, View};
@@ -131,25 +130,59 @@ pub(crate) fn placement(d: &Desktop, v: &View) -> (Rect, Effect, f32) {
     };
     let owner = d.panel_source.or(owner);
     let anchor = owner.and_then(|k| d.panel_rect(k).or_else(|| d.panel_rect("apps")));
-    let floating = d.cfg.enabled("floating")
+    let split = crate::bar::themes::split(d.cfg.text("theme"));
+    let side = owner.is_some_and(|id| crate::bar::themes::on_side(&d.cfg, id));
+    let floating = split
+        || side
+        || d.cfg.enabled("floating")
         || d.panel.starts_with("widget:")
         || matches!(d.panel.as_str(), "discord" | "gmail");
     let margin = match anchor {
         None => 90.,
+        Some(_) if side => 36.,
         Some(a) if floating => 36. + a.height,
         Some(_) => 20.,
     };
     let page = page_size(d, width, margin);
     let zoom = page.zoom;
     let (width, height) = page.frame(v, height);
-    let (x, y, effect) = if let Some(a) = anchor {
+    let (x, y, effect) = if let Some(a) = anchor
+        && side
+    {
+        let center = if owner == Some("apps") && d.cfg.text("theme") == "Linux" {
+            a.y + a.height - height * 0.5
+        } else if owner == Some("apps") {
+            a.y + height * 0.5
+        } else {
+            a.y + a.height * 0.5
+        };
+        let popup = crate::bar::themes::beside(
+            (v.width, v.height),
+            a,
+            center,
+            Rect::new(0., 0., width, height),
+        );
+        (
+            popup.x,
+            popup.y,
+            Effect::Popup {
+                quick: d.panel == "start",
+                pivot: 0.5,
+            },
+        )
+    } else if let Some(a) = anchor {
+        let above = if owner == Some("apps") {
+            d.cfg.text("position") == "Top"
+        } else {
+            d.top()
+        };
         let x = if owner == Some("status") && !floating {
             a.x + a.width - width
         } else {
             a.x + (a.width - width) / 2.
         };
         let shift = if floating { a.height + 14. } else { 0. };
-        let y = if d.top() {
+        let y = if above {
             a.y + shift
         } else {
             a.y + a.height - height - shift
@@ -157,7 +190,7 @@ pub(crate) fn placement(d: &Desktop, v: &View) -> (Rect, Effect, f32) {
         let effect = if floating {
             Effect::Popup {
                 quick: d.panel == "start",
-                pivot: if d.top() { 0. } else { 1. },
+                pivot: if above { 0. } else { 1. },
             }
         } else {
             Effect::Attached { anchor: a }
@@ -205,7 +238,14 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
             };
             v.glass(
                 r,
-                24.,
+                match d.cfg.text("theme") {
+                    "Mac" => 23.,
+                    "Linux" => 16.,
+                    "Drive" | "Clean" => 20.,
+                    "Minimalist" => 6.,
+                    "Modern" => 12.,
+                    _ => 24.,
+                },
                 if d.cfg.afterglow() && d.cfg.number("tint") == 89 {
                     0.93
                 } else {
@@ -321,6 +361,17 @@ fn player_volume(d: &Desktop, speaker: Rect, v: &mut View) {
         51.,
         201.,
     );
+    let side = crate::bar::themes::on_side(&d.cfg, "pill");
+    let r = if side {
+        crate::bar::themes::beside(
+            (v.width, v.height),
+            pill,
+            speaker.y + speaker.height * 0.5,
+            r,
+        )
+    } else {
+        r
+    };
     v.layer("volume-popup", r);
     v.effect(Effect::Companion {
         pivot: if d.top() { 0. } else { 1. },
@@ -328,10 +379,17 @@ fn player_volume(d: &Desktop, speaker: Rect, v: &mut View) {
     v.glass(r, 22., 0.96, d.shadow());
     // The bar and slider must share a continuous pointer path.
     let bridge = if d.top() { r.y - 10. } else { r.y };
-    v.hit(
-        Rect::new(r.x, bridge, r.width, r.height + 10.),
-        "volumeInside",
-    );
+    let hit = if side {
+        Rect::new(
+            if r.x > pill.x { r.x - 11. } else { r.x },
+            r.y,
+            r.width + 11.,
+            r.height,
+        )
+    } else {
+        Rect::new(r.x, bridge, r.width, r.height + 10.)
+    };
+    v.hit(hit, "volumeInside");
     let Some(volume) = d.player_volume() else {
         v.center(r.at(0., 77., r.width, 20.), "No app", 11., v.dim, false);
         v.center(r.at(0., 99., r.width, 20.), "audio", 11., v.dim, false);

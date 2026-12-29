@@ -77,10 +77,9 @@ impl Settings {
         }
         self.set_feed_key(id, None);
         self.order.retain(|name| name != id);
-        self.pill_opacity.remove(id);
+        self.remove_pill_appearance(id);
         self.clear_placement(id);
         self.values.remove(&format!("display.{id}"));
-        self.values.remove(&format!("pillColor.{id}"));
         true
     }
 
@@ -181,6 +180,9 @@ impl Settings {
             row("allPills", "All pills", Kind::Action),
             row("", name, Kind::Heading),
         ];
+        if id == "status" {
+            rows.extend(self.taskbar_clock_rows());
+        }
         if !matches!(id, "apps" | "pill" | "status" | "tray") {
             rows.push(row(
                 format!("island:{id}"),

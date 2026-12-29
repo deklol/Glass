@@ -3,6 +3,7 @@ use crate::{
     settings::{PAGES, WALLPAPERS},
 };
 use glass_ui::view::{Rect, View};
+use std::borrow::Cow;
 
 const ROW: f32 = 50.;
 const FOOT: f32 = 6. + 1. + 10. + 36.;
@@ -47,7 +48,7 @@ fn calculate(query: &str) -> Option<String> {
     })
 }
 
-fn timer(query: &str, default_minutes: i32) -> Option<(String, String)> {
+fn timer(query: &str, default_minutes: i32) -> Option<Row> {
     let duration = query.strip_prefix("timer ")?;
     if duration.len() > 3 || !duration.bytes().all(|c| c.is_ascii_digit()) {
         return None;
@@ -56,7 +57,10 @@ fn timer(query: &str, default_minutes: i32) -> Option<(String, String)> {
         0 => default_minutes.clamp(1, 999),
         n => n,
     };
-    Some((format!("{query} min"), format!("home:timer:{minutes}")))
+    Some(Row::action(
+        format!("{query} min"),
+        format!("home:timer:{minutes}"),
+    ))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -91,31 +95,72 @@ pub(super) fn matches_query(text: &str, lower: &str) -> bool {
     text.to_lowercase().contains(lower)
 }
 
+struct Action {
+    title: String,
+    command: String,
+}
+
+// A broad match can have thousands of programs but only a few other actions.
+enum Row {
+    Program(usize),
+    Action(Box<Action>),
+}
+
+impl Row {
+    fn action(title: String, command: String) -> Self {
+        Self::Action(Box::new(Action { title, command }))
+    }
+
+    fn title<'a>(&'a self, apps: &'a [String]) -> &'a str {
+        match self {
+            Self::Program(index) => &apps[*index],
+            Self::Action(action) => &action.title,
+        }
+    }
+
+    fn command(&self) -> Cow<'_, str> {
+        match self {
+            Self::Program(index) => format!("launch:{index}").into(),
+            Self::Action(action) => action.command.as_str().into(),
+        }
+    }
+}
+
 fn search<'a>(
     q: &'a str,
     apps: &'a [String],
     files: Files,
     default_minutes: i32,
-) -> impl Iterator<Item = (String, String)> + 'a {
+) -> impl Iterator<Item = Row> + 'a {
     let answer = calculate(q).map(|answer| {
         let action = format!("answer:{answer}");
-        (answer, action)
+        Row::action(answer, action)
     });
     let programs = apps
         .iter()
         .enumerate()
-        .filter(move |(_, name)| matches_query(name, q))
-        .map(|(i, name)| (name.clone(), format!("launch:{i}")));
+        .filter(move |(_, name)| {
+            matches_query(name, q)
+                || matches!(q, "cmd" | "cmd.exe") && name.eq_ignore_ascii_case("Command Prompt")
+                || q == "powershell.exe" && name.eq_ignore_ascii_case("Windows PowerShell")
+        })
+        .map(|(i, _)| Row::Program(i));
     let pictures = WALLPAPERS
         .iter()
         .filter(move |_| files == Files::Preview)
         .map(|name| (format!("{name}.jpg"), name))
         .filter(move |(file, _)| matches_query(file, q))
-        .map(|(file, name)| (file, format!("picture:{name}")));
+        .map(|(file, name)| Row::action(file, format!("picture:{name}")));
+    const PREFIX: &str = "settings ";
+    let mut label = PREFIX.to_owned();
     let pages = PAGES
         .into_iter()
-        .filter(move |page| format!("settings {page}").to_lowercase().contains(q))
-        .map(|page| (page.into(), format!("settings:{page}")));
+        .filter(move |page| {
+            label.truncate(PREFIX.len());
+            label.push_str(page);
+            matches_query(&label, q)
+        })
+        .map(|page| Row::action(page.into(), format!("settings:{page}")));
     answer
         .into_iter()
         .chain(timer(q, default_minutes))
@@ -124,18 +169,47 @@ fn search<'a>(
         .chain(pages)
         .chain(
             (files == Files::Explorer && !q.trim().is_empty())
-                .then(|| ("Search files in Explorer".into(), "searchFiles".into())),
+                .then(|| Row::action("Search files in Explorer".into(), "searchFiles".into())),
         )
 }
 
-pub fn results(d: &Desktop) -> Vec<(String, String)> {
-    search(
-        &d.query.trim().to_lowercase(),
-        &d.apps,
-        Files::for_start(d),
-        d.cfg.number("focus"),
-    )
-    .collect()
+#[derive(Default)]
+pub(crate) struct Search {
+    query: String,
+    options: Option<(Files, i32)>,
+    rows: Vec<Row>,
+}
+
+impl Search {
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(crate) fn command(&self, selected: usize) -> Option<String> {
+        self.rows
+            .get(selected)
+            .map(|row| row.command().into_owned())
+    }
+}
+
+// Desktop::set_apps discards the indices even if the replacement has the same length.
+pub(crate) fn prepare_search(d: &mut Desktop) {
+    let query = d.query.trim();
+    if query.is_empty() {
+        d.start_search = Search::default();
+        return;
+    }
+    let options = (Files::for_start(d), d.cfg.number("focus"));
+    let cache = &mut d.start_search;
+    if cache.query == query && cache.options == Some(options) {
+        return;
+    }
+    query.clone_into(&mut cache.query);
+    cache.options = Some(options);
+    cache.rows.clear();
+    cache
+        .rows
+        .extend(search(&query.to_lowercase(), &d.apps, options.0, options.1));
 }
 
 fn indices(apps: &crate::desktop::AppNames, names: &[String], limit: usize) -> Vec<usize> {
@@ -220,17 +294,7 @@ pub fn size(d: &Desktop, screen: f32) -> (f32, f32) {
     let query = d.query.trim();
     let height = if query.is_empty() {
         List::new(d).layout(screen, |_, _, _, _, _| {}).min(535.)
-    } else if Files::for_start(d) == Files::Explorer {
-        RESULTS
-    } else if search(
-        &query.to_lowercase(),
-        &d.apps,
-        Files::for_start(d),
-        d.cfg.number("focus"),
-    )
-    .next()
-    .is_none()
-    {
+    } else if d.start_search.rows.is_empty() {
         78.
     } else {
         RESULTS
@@ -487,18 +551,18 @@ fn scrollbar(v: &mut View, area: Rect, scroll: f32, max: f32) {
 }
 
 fn search_list(d: &mut Desktop, v: &mut View, body: Rect) {
-    let items = results(d);
+    let items = &d.start_search.rows;
     d.selected = d.selected.min(items.len().saturating_sub(1));
     d.max_scroll = (items.len() as f32 * ROW - body.height).max(0.);
     d.scroll = d.scroll.clamp(0., d.max_scroll);
-    let Some((title, cmd)) = items.get(d.selected) else {
+    let Some(selected) = items.get(d.selected) else {
         v.center(body, "No matching apps or settings", 13., v.dim, false);
         return;
     };
     let w = (body.width - 14.) * 1.3 / 2.3;
     let list = body.at(0., 0., w, body.height);
     v.clip(Some(list));
-    for (i, (name, action)) in items
+    for (i, item) in items
         .iter()
         .enumerate()
         .skip((d.scroll / ROW).floor() as usize)
@@ -507,8 +571,10 @@ fn search_list(d: &mut Desktop, v: &mut View, body: Rect) {
         if row.y >= list.y + list.height {
             break;
         }
-        let r = v.button_face(row, action, i == d.selected);
-        result_icon(v, r.at(10., (r.height - 27.) / 2., 27., 27.), name, action);
+        let name = item.title(&d.apps);
+        let action = item.command();
+        let r = v.button_face(row, &action, i == d.selected);
+        result_icon(v, r.at(10., (r.height - 27.) / 2., 27., 27.), name, &action);
         v.text(
             r.at(48., 0., r.width - 58., r.height),
             name,
@@ -521,7 +587,7 @@ fn search_list(d: &mut Desktop, v: &mut View, body: Rect) {
     scrollbar(v, list, d.scroll, d.max_scroll);
     let card = body.at(w + 14., 0., body.width - w - 14., body.height);
     v.clip(Some(card));
-    detail(d, v, card, title, cmd);
+    detail(d, v, card, selected.title(&d.apps), &selected.command());
     v.clip(None);
 }
 
@@ -611,6 +677,9 @@ pub fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
 mod tests {
     use super::*;
 
+    #[cfg(target_arch = "x86_64")]
+    const _: () = assert!(size_of::<Row>() <= 2 * size_of::<usize>());
+
     #[test]
     fn app_matching_keeps_unicode_and_empty_query_semantics() {
         for title in ["Firefox", "Änderung", "地図", "İstanbul"] {
@@ -633,12 +702,32 @@ mod tests {
     }
 
     #[test]
+    fn terminal_aliases_select_an_existing_entry_without_parsing_commands() {
+        let apps = [
+            "Other".into(),
+            "Command Prompt".into(),
+            "Windows PowerShell".into(),
+        ];
+        for (term, index) in [("cmd", 1), ("cmd.exe", 1), ("powershell.exe", 2)] {
+            assert_eq!(
+                search(term, &apps, Files::Off, 25)
+                    .next()
+                    .unwrap()
+                    .command(),
+                format!("launch:{index}")
+            );
+        }
+        assert!(search("cmd /c", &apps, Files::Off, 25).next().is_none());
+        assert!(search("cmd", &apps[..1], Files::Off, 25).next().is_none());
+    }
+
+    #[test]
     fn timer_precedes_matching_apps_and_respects_default() {
         let apps = ["Timer 003".into()];
         let mut found = search("timer 003", &apps, Files::Off, 25);
-        assert_eq!(found.next().unwrap().1, "home:timer:3");
-        assert_eq!(found.next().unwrap().1, "launch:0");
-        assert_eq!(timer("timer 0", 30).unwrap().1, "home:timer:30");
+        assert_eq!(found.next().unwrap().command(), "home:timer:3");
+        assert_eq!(found.next().unwrap().command(), "launch:0");
+        assert_eq!(timer("timer 0", 30).unwrap().command(), "home:timer:30");
         for query in ["timer +2", "timer ", "timer  1", "timer 1234"] {
             assert!(timer(query, 25).is_none());
         }
@@ -648,7 +737,10 @@ mod tests {
     fn filtering_preserves_catalog_indices_and_respects_picture_privacy() {
         let apps = ["Calendar".into(), "Local App".into()];
         assert_eq!(
-            search("local", &apps, Files::Off, 25).next().unwrap().1,
+            search("local", &apps, Files::Off, 25)
+                .next()
+                .unwrap()
+                .command(),
             "launch:1"
         );
         assert_eq!(
@@ -662,10 +754,86 @@ mod tests {
         );
         assert_eq!(search("local", &apps[..1], Files::Off, 25).count(), 0);
         let desktop: Vec<_> = search(".jpg", &apps, Files::Explorer, 25).collect();
+        assert_eq!(desktop.len(), 1);
+        assert_eq!(desktop[0].title(&apps), "Search files in Explorer");
+        assert_eq!(desktop[0].command(), "searchFiles");
+    }
+
+    #[test]
+    fn search_tracks_catalogue_replacement_and_disposes_of_closed_queries() {
+        let mut d = Desktop::new();
+        d.open("start");
+        d.overlay = false;
+        d.set_apps(vec!["Other".into(), "Editor".into()]);
+        d.query = "  EDIT  ".into();
+        prepare_search(&mut d);
+        assert!(matches!(&d.start_search.rows[..], [Row::Program(1)]));
+        assert_eq!(d.start_search.rows[0].title(&d.apps), "Editor");
+        d.set_apps(vec!["Edit photos".into(), "Other".into()]);
+        prepare_search(&mut d);
+        assert!(matches!(&d.start_search.rows[..], [Row::Program(0)]));
+        assert_eq!(d.start_search.rows[0].title(&d.apps), "Edit photos");
+        d.set_apps(Vec::new());
+        prepare_search(&mut d);
+        assert_eq!(size(&d, 1200.), (800., CHROME + 78.));
+        d.query = "2+3".into();
+        prepare_search(&mut d);
+        assert_eq!(size(&d, 1200.), (800., CHROME + RESULTS));
+        assert_eq!(d.start_search.command(0).as_deref(), Some("answer:5"));
+        d.open("");
+        assert!(d.start_search.rows.is_empty() && d.start_search.query.is_empty());
+    }
+
+    #[test]
+    fn unchanged_query_respects_file_permissions_and_timer_settings() {
+        let mut d = Desktop::new();
+        d.open("start");
+        d.overlay = false;
+        d.query = ".jpg".into();
+        prepare_search(&mut d);
+        assert_eq!(d.start_search.len(), WALLPAPERS.len());
+        d.overlay = true;
+        prepare_search(&mut d);
+        assert_eq!(d.start_search.command(0).as_deref(), Some("searchFiles"));
+        d.cfg.toggle("files");
+        prepare_search(&mut d);
+        assert!(d.start_search.rows.is_empty());
+        d.query = "timer 0".into();
+        for minutes in [25, 45] {
+            d.cfg.set_number("focus", minutes);
+            prepare_search(&mut d);
+            assert_eq!(
+                d.start_search.command(0),
+                Some(format!("home:timer:{minutes}"))
+            );
+        }
+    }
+
+    #[test]
+    fn navigation_refreshes_before_the_next_draw_and_clamps_to_remaining_results() {
+        use glass_ui::view::{Event, Key};
+
+        let mut d = Desktop::new();
+        d.open("start");
+        d.overlay = false;
+        d.size = (1920., 1080.);
+        d.set_apps((0..12).map(|i| format!("Tool {i}")).collect());
+        d.query = "tool".into();
+        for _ in 0..14 {
+            d.input(Event::Key(Key::Down, false, false));
+        }
+        assert_eq!(d.selected, 11);
+        assert_eq!(d.scroll, 12. * ROW - RESULTS);
         assert_eq!(
-            desktop,
-            [("Search files in Explorer".into(), "searchFiles".into())]
+            d.start_search.command(d.selected).as_deref(),
+            Some("launch:11")
         );
+        d.set_apps(vec!["Tool 0".into()]);
+        d.input(Event::Key(Key::Up, false, false));
+        assert_eq!((d.selected, d.scroll), (0, 0.));
+        d.query = "5-3".into();
+        d.input(Event::Key(Key::Enter, false, false));
+        assert_eq!(d.notice.as_ref().unwrap().0, "Result · 2");
     }
 
     #[test]

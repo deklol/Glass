@@ -101,6 +101,19 @@ impl Monitor {
     }
 
     pub fn pill(&self, v: &mut View, r: Rect, inset: f32) {
+        if r.width < 80. {
+            v.center(r.at(0., 7., r.width, 15.), "GPU", 11., v.dim, false);
+            for (i, index) in [2, 3].into_iter().enumerate() {
+                v.center(
+                    r.at(0., 22. + i as f32 * 16., r.width, 16.),
+                    self.value(index),
+                    11.,
+                    v.ink,
+                    true,
+                );
+            }
+            return;
+        }
         v.icon(r.at(inset, 0., 16., r.height), '\u{e950}', 16., v.accent);
         v.center(
             r.at(inset + 23., 0., r.width - 2. * inset - 23., r.height),

@@ -30,7 +30,7 @@ pub mod wallpaper;
 mod window;
 
 use std::{mem::size_of, process::ExitCode};
-pub use window::{Display, GlowSource, Host, Monitor, Overlay};
+pub use window::{Display, GlowSource, Host, Monitor, Overlay, SetupPage};
 use windows::UI::ViewManagement::{UIColorType, UISettings};
 
 use windows::{

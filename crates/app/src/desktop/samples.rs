@@ -402,7 +402,15 @@ impl Samples {
         };
         let (name, _, glyph, color) = details(id);
         let music = id == "player";
-        let r = tip_bounds(v.width, anchor, name, true, music);
+        let mut r = tip_bounds(v.width, anchor, name, true, music);
+        if crate::bar::themes::vertical(cfg) {
+            r = crate::bar::themes::beside(
+                (v.width, v.height),
+                anchor,
+                anchor.y + anchor.height * 0.5,
+                r,
+            );
+        }
         v.layer(format!("tip:{key}"), r);
         v.preview_motion(r, anchor);
         let opacity =

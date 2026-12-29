@@ -242,6 +242,32 @@ fn state_label(s: &Snapshot) -> &'static str {
     }
 }
 
+pub fn side_pill(d: &Desktop, v: &mut View, r: Rect) {
+    let s = d.discord.snapshot();
+    logo(d.apps.position("Discord"), v, r.at(22., 8., 20., 20.));
+    v.media_title(r.at(5., 30., 54., 15.), channel(s), 11.);
+    let (label, ink) = if s.in_voice {
+        let size = if s.members.len() > 5 { 11.5 } else { 14. };
+        let width = pile_width(s.members.len(), size);
+        let speaker = avatars(
+            v,
+            r.at((r.width - width) * 0.5, 65., width, size),
+            &s.members,
+        );
+        voice_label(s.members.len(), speaker, d.discord.label(), v)
+    } else {
+        (state_label(s).to_owned(), v.dim)
+    };
+    let travel = caption(v, r.at(5., 45., 54., 15.), &label, 10.5, ink, true);
+    d.discord.allow_label_scroll(travel);
+    if v.collect_access {
+        v.labels.insert(
+            "openDiscord".into(),
+            format!("Discord · {} · {label}", channel(s)),
+        );
+    }
+}
+
 pub fn pill(d: &Desktop, v: &mut View, r: Rect, inset: f32) {
     let voice = d.discord.snapshot();
     if d.cfg.compact_layout() && voice.in_voice && !voice.members.is_empty() {

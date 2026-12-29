@@ -742,6 +742,16 @@ fn rounded(x: f32, y: f32, width: f32, height: f32, radius: f32) -> D2D1_ROUNDED
     }
 }
 
+// W3C luminance weights, with the optional light-theme inversion folded into one pass.
+fn monochrome_matrix(invert: bool) -> [f32; 20] {
+    let bias = f32::from(invert);
+    let sign = 1. - 2. * bias;
+    let (r, g, b) = (0.2126 * sign, 0.7152 * sign, 0.0722 * sign);
+    [
+        r, r, r, 0., g, g, g, 0., b, b, b, 0., 0., 0., 0., 1., bias, bias, bias, 0.,
+    ]
+}
+
 // The CSS sepia coefficients are transposed for Direct2D's row-vector layout.
 fn wallpaper_matrix(gain: f32, sepia: f32) -> [f32; 20] {
     let keep = gain * (1. - sepia);
@@ -947,9 +957,7 @@ impl IconScaler {
         if (edge * edge * 4) as usize > budget {
             return None;
         }
-        let (pixels, size) = catalog_art(index, |handle| {
-            icon_source(&self.factory, handle, edge).ok()
-        })?;
+        let (pixels, size) = catalog_source(&self.factory, index, edge)?;
         let count = (size.width * size.height * 4) as usize;
         if count > budget {
             return None;
@@ -971,13 +979,24 @@ fn icon_source(
     unsafe {
         let source = factory.CreateBitmapFromHICON(handle);
         let _ = DestroyIcon(handle);
-        let source = source?;
+        scale_icon(factory, &source?, edge)
+    }
+}
+
+fn scale_icon(
+    factory: &IWICImagingFactory,
+    source: &IWICBitmap,
+    edge: u32,
+) -> Result<(IWICBitmapSource, D2D_SIZE_U)> {
+    // SAFETY: The source is a WIC-owned copy in this apartment. Both axes
+    // are bounded before allocating a converter or a scaler.
+    unsafe {
         let (mut w, mut h) = (0, 0);
         source.GetSize(&mut w, &mut h)?;
         if w == 0 || h == 0 || w.max(h) > 512 {
             return Err(E_INVALIDARG.into());
         }
-        let mut pixels: IWICBitmapSource = premultiplied(factory, &source)?.into();
+        let mut pixels: IWICBitmapSource = premultiplied(factory, source)?.into();
         if (w, h) == (256, 256) && !full_icon(&pixels)? {
             return Err(E_INVALIDARG.into());
         }
@@ -1016,8 +1035,22 @@ fn icon_bitmap(
     Ok((bitmap, (size.width * size.height * 4) as usize))
 }
 
-// Use the same fallback for a padded jumbo icon on the worker and on demand.
-fn catalog_art<T>(index: usize, decode: impl Fn(HICON) -> Option<T>) -> Option<T> {
+// Startup and on-demand uploads must agree on the source, size and alpha.
+fn catalog_source(
+    factory: &IWICImagingFactory,
+    index: usize,
+    edge: u32,
+) -> Option<(IWICBitmapSource, D2D_SIZE_U)> {
+    if let Some(image) = crate::catalog::package_image(index, edge)
+        // SAFETY: WIC copies the owned shell bitmap before it is released.
+        && let Ok(source) = unsafe {
+            factory.CreateBitmapFromHBITMAP(*image, Default::default(), WICBitmapUsePremultipliedAlpha)
+        }
+        && let Ok(decoded) = scale_icon(factory, &source, edge)
+    {
+        return Some(decoded);
+    }
+    let decode = |handle| icon_source(factory, handle, edge).ok();
     crate::catalog::large_icon(index)
         .and_then(&decode)
         .or_else(|| crate::catalog::icon(index).and_then(decode))
@@ -1029,9 +1062,10 @@ fn catalog_bitmap(
     index: usize,
     edge: u32,
 ) -> Option<(ID2D1Bitmap1, usize)> {
-    catalog_art(index, |handle| {
-        icon_bitmap(factory, context, handle, edge).ok()
-    })
+    let (pixels, size) = catalog_source(factory, index, edge)?;
+    // SAFETY: The decoded source belongs to this apartment and is copied now.
+    let bitmap = unsafe { context.CreateBitmapFromWicBitmap(&pixels, None) }.ok()?;
+    Some((bitmap, (size.width * size.height * 4) as usize))
 }
 
 impl Canvas<'_> {
@@ -1282,6 +1316,15 @@ impl Canvas<'_> {
     }
 
     pub fn draw_glass(&self, items: &[Draw], style: Option<Afterglow>) -> Result<()> {
+        self.draw_layer(items, style, false)
+    }
+
+    pub fn draw_layer(
+        &self,
+        items: &[Draw],
+        style: Option<Afterglow>,
+        monochrome: bool,
+    ) -> Result<()> {
         // Inline widget backings can be inset inside the layer. Use their
         // original fill bounds for both gradients and leave child paint alone.
         let body = match (style, items) {
@@ -1320,7 +1363,7 @@ impl Canvas<'_> {
                     Some((kind, r, radius)) if index < 2 => {
                         self.afterglow_item(r, radius, kind, &item.paint)
                     }
-                    _ => self.item(rect, &item.paint),
+                    _ => self.item(rect, &item.paint, monochrome),
                 };
                 if clip.is_some() {
                     self.context.PopAxisAlignedClip()
@@ -1355,13 +1398,13 @@ impl Canvas<'_> {
                     self.context
                         .DrawRoundedRectangle(&face, &brush, width, None);
                 }
-                _ => return self.item(r, paint),
+                _ => return self.item(r, paint, false),
             }
         }
         Ok(())
     }
 
-    fn item(&self, r: Rect, paint: &Paint) -> Result<()> {
+    fn item(&self, r: Rect, paint: &Paint, monochrome: bool) -> Result<()> {
         let shape = |radius: f32| {
             rounded(
                 r.x,
@@ -1580,7 +1623,9 @@ impl Canvas<'_> {
                     let r = icon_rect(r, self.scale);
                     let edge = (r.width.max(r.height) * self.scale).round().clamp(1., 256.) as u32;
                     if let Some(bitmap) = self.icon(*id, edge) {
-                        if *invert {
+                        if monochrome {
+                            self.filtered_bitmap(r, &bitmap, monochrome_matrix(*invert))?;
+                        } else if *invert {
                             self.filtered_bitmap(
                                 r,
                                 &bitmap,
@@ -1614,7 +1659,11 @@ impl Canvas<'_> {
                 }
                 Paint::Image(bytes) => {
                     if let Ok(bitmap) = self.decode(bytes, r, 0.5) {
-                        self.bitmap(r, &bitmap)
+                        if monochrome {
+                            self.filtered_bitmap(r, &bitmap, monochrome_matrix(false))?;
+                        } else {
+                            self.bitmap(r, &bitmap)
+                        }
                     }
                 }
                 Paint::Photo {
@@ -1820,6 +1869,46 @@ mod tests {
             height: 1,
         };
         assert!(Pbgra::new(overflow, &[0; 4]).is_err());
+    }
+
+    #[test]
+    fn monochrome_preserves_alpha_and_inverts_luminance_only_when_requested() {
+        for invert in [false, true] {
+            let m = monochrome_matrix(invert);
+            for row in m.chunks_exact(4) {
+                assert_eq!(row[0], row[1]);
+                assert_eq!(row[1], row[2]);
+            }
+            assert_eq!([m[3], m[7], m[11], m[15], m[19]], [0., 0., 0., 1., 0.]);
+            let white = m[0] + m[4] + m[8] + m[16];
+            assert!((white - f32::from(!invert)).abs() < 0.0001);
+        }
+    }
+
+    #[test]
+    #[ignore = "reads registered Windows Calculator artwork through AppsFolder without activation"]
+    fn installed_calculator_decodes_in_the_launcher_and_thumbnail_pipeline() {
+        use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize};
+        let id = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+        crate::catalog::discover(&serde_json::Value::Null);
+        let (_, icon) = crate::catalog::window_app("", Some(id)).expect("registered Calculator");
+        let index = icon.unsigned_abs() - 1;
+        // SAFETY: This test owns the apartment and drops WIC objects before uninitialising.
+        unsafe {
+            RoInitialize(RO_INIT_SINGLETHREADED).unwrap();
+            let scaler = IconScaler::new().unwrap();
+            for edge in [17, 26, 52, 104] {
+                let (source, size) = catalog_source(&scaler.factory, index, edge).unwrap();
+                assert!(size.width <= edge && size.height <= edge);
+                let mut bytes = vec![0; (size.width * size.height * 4) as usize];
+                source
+                    .CopyPixels(std::ptr::null(), size.width * 4, &mut bytes)
+                    .unwrap();
+                assert!(bytes.chunks_exact(4).any(|p| p[3] > 128));
+            }
+            drop(scaler);
+            RoUninitialize();
+        }
     }
 
     #[test]

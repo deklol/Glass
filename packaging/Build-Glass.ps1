@@ -6,7 +6,10 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExecutableHash,
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$CloseHelperHash,
     [string]$TimestampServer,
-    [switch]$StageSelfSigned
+    [switch]$StageSelfSigned,
+    [ValidateNotNullOrEmpty()][string]$PreviousRelease,
+    [ValidatePattern('\A[a-fA-F0-9]{64}\z')][string]$PreviousHash,
+    [switch]$Standalone
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -81,22 +84,114 @@ function Set-GlassSignature([string]$Path) {
 }
 
 function New-GlassSetup([string]$Source, [string]$OutputFile, [string]$Version,
-                        [string]$Signer, [string]$ReleaseHash, [string]$ScriptHash) {
+                        [string]$Signer, [string]$ReleaseHash, [string]$ScriptHash, [string]$Icon) {
     if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$' -or $Signer -notmatch '^[0-9a-f]{40}$' -or
         $ReleaseHash -notmatch '^[0-9a-f]{64}$' -or $ScriptHash -notmatch '^[0-9a-f]{64}$' -or
         (Test-Path -LiteralPath $OutputFile)) { throw 'Invalid setup build inputs.' }
     $code = [IO.File]::ReadAllText($Source).Replace('@VERSION@', $Version).Replace('@SIGNER@', $Signer).
         Replace('@RELEASE@', $ReleaseHash.ToUpperInvariant()).Replace('@SCRIPT@', $ScriptHash.ToUpperInvariant())
+    New-GlassLauncher $code $OutputFile -Icon $Icon
+}
+
+function New-GlassLauncher([string]$Code, [string]$OutputFile, [string[]]$Resources = @(), [string]$Icon) {
+    if (Test-Path -LiteralPath $OutputFile) { throw "Refusing to overwrite $OutputFile." }
     $options = [CodeDom.Compiler.CompilerParameters]::new()
     $options.GenerateExecutable = $true
     $options.OutputAssembly = $OutputFile
     $options.CompilerOptions = '/target:winexe /platform:x64 /optimize+'
+    if ($Icon) { $options.CompilerOptions += ' /win32icon:"' + $Icon + '"' }
     $options.ReferencedAssemblies.AddRange([string[]]@('System.dll','System.Windows.Forms.dll'))
+    if ($Resources.Count) { $options.EmbeddedResources.AddRange($Resources) }
     $compiler = [Microsoft.CSharp.CSharpCodeProvider]::new()
     try {
-        $result = $compiler.CompileAssemblyFromSource($options, $code)
+        $result = $compiler.CompileAssemblyFromSource($options, $Code)
         if ($result.Errors.HasErrors) { throw "Glass Setup build failed. $($result.Errors[0])" }
     } finally { $compiler.Dispose() }
+}
+
+function New-GlassStandalone([string]$Kit, [string]$OutputFile, [version]$Version, [string]$Icon,
+                             [string]$Thumbprint, [string]$SetupHash, [string]$ReleaseHash) {
+    if ($Version.Revision -ne 0 -or $Thumbprint -notmatch '\A[0-9a-f]{40}\z') { throw 'Invalid standalone setup identity.' }
+    $source = Join-Path $PSScriptRoot 'GlassStandalone.cs'
+    $code = [IO.File]::ReadAllText($source).Replace('@VERSION@', $Version.ToString()).Replace('@SIGNER@', $Thumbprint)
+    $held = [Collections.Generic.List[IO.FileStream]]::new()
+    try {
+        # Keep these exact bytes locked through kit verification and compilation.
+        foreach ($name in 'GlassSetup.exe','Release.json','Setup-Glass.ps1','Manage-Glass.ps1',
+                 'New-GlassRestorePoint.ps1','Test-GlassDeployment.ps1','Glass.msix','accounts.html') {
+            $path = Join-Path $Kit $name
+            if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw "Linked setup file $name." }
+            $held.Add([IO.File]::OpenRead($path))
+        }
+        & (Join-Path $PSScriptRoot 'Test-GlassSetup.ps1') -Kit $Kit -SetupHash $SetupHash -ReleaseHash $ReleaseHash -Thumbprint $Thumbprint
+        foreach ($file in $held) {
+            $name = [IO.Path]::GetFileName($file.Name)
+            $code = $code.Replace("@$name@", (Get-FileHash -InputStream $file -Algorithm SHA256).Hash)
+        }
+        New-GlassLauncher $code $OutputFile $held.Name -Icon $Icon
+    } finally { foreach ($file in $held) { $file.Dispose() } }
+}
+
+function Copy-GlassRecovery([string]$Folder, [string]$Hash, [string]$Destination, $Identity, [string]$Signer) {
+    # Load only the reviewed local validators, never code from the previous kit.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $checks = 'Assert-GlassPath','Open-GlassInput','Read-GlassRelease','Assert-GlassStartup','Assert-GlassHelper','Assert-GlassUpgrade'
+    $errors = $null
+    $source = Join-Path $PSScriptRoot 'Manage-Glass.ps1'
+    $ast = [Management.Automation.Language.Parser]::ParseFile($source,[ref]$null,[ref]$errors)
+    if ($errors.Count) { throw $errors[0] }
+    foreach ($name in $checks) {
+        $definitions = @($ast.EndBlock.Statements | Where-Object {
+            $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $name
+        })
+        if ($definitions.Count -ne 1) { throw "Expected one local validator for $name." }
+        . ([scriptblock]::Create($definitions[0].Extent.Text))
+    }
+
+    $streams = [Collections.Generic.List[IDisposable]]::new()
+    try {
+        Assert-GlassPath $Folder
+        $previous = Read-GlassRelease $Folder $Hash
+        Assert-GlassUpgrade $previous @{ Data = @{
+            Publisher = $Identity.GetAttribute('Publisher')
+            Signer = $Signer
+            Version = $Identity.GetAttribute('Version')
+        } }
+        if ($previous.Data.Version -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+\.0\z' -or
+            $previous.Data.Name -cne $Identity.GetAttribute('Name') -or
+            $previous.Data.Architecture -cne $Identity.GetAttribute('ProcessorArchitecture')) {
+            throw 'Use the same x64 Glass identity with a recovery version ending in .0.'
+        }
+        # The original record is shipped verbatim. Refuse extra fields or local paths.
+        $digests = 'SourceExecutable','SourceCloseHelper','CloseHelper','Executable','Package','Controller',
+                   'RestorePoint','Rehearsal','Setup','RecoveryHash'
+        foreach ($field in $previous.Data.PSObject.Properties) {
+            if ($field.Value -isnot [string]) { throw 'Unexpected recovery record value.' }
+            if ($field.Name -cin 'Name','Version','Publisher','Signer','Architecture','StartupTask') { continue }
+            if ($field.Name -ceq 'RecoveryVersion' -and $field.Value -match '\A[0-9]+\.[0-9]+\.[0-9]+\.0\z') { continue }
+            if ($field.Name -cnotin $digests -or $field.Value -notmatch '\A[a-f0-9]{64}\z') {
+                throw 'Unexpected recovery record field or digest.'
+            }
+        }
+
+        Assert-GlassPath $Destination
+        [void](New-Item -ItemType Directory -Path $Destination -ErrorAction Stop)
+        # Copy just the locked primary streams. Leave any other files and alternate streams behind.
+        foreach ($inputFile in $streams) {
+            $name = [IO.Path]::GetFileName($inputFile.Name)
+            if ($name -cnotin 'Release.json','Glass.msix') { throw 'Unexpected recovery input.' }
+            $path = Join-Path $Destination $name
+            Assert-GlassPath $path
+            $writer = [IO.File]::Open($path, 'CreateNew', 'Write', 'None')
+            try {
+                $inputFile.Position = 0
+                $inputFile.CopyTo($writer)
+            } finally { $writer.Dispose() }
+        }
+        $staged = Read-GlassRelease $Destination $Hash
+        if ([IO.Directory]::GetFileSystemEntries($Destination).Length -ne 2) { throw 'Unexpected recovery files.' }
+        $staged.Data.Version
+    } finally { foreach ($stream in $streams) { $stream.Dispose() } }
 }
 
 function New-GlassLogo([string]$Path, [int]$Size) {
@@ -120,6 +215,12 @@ function New-GlassLogo([string]$Path, [int]$Size) {
 }
 
 if (-not [Environment]::Is64BitProcess) { throw 'Use 64-bit Windows PowerShell.' }
+if ($PSBoundParameters.ContainsKey('PreviousRelease') -or $PSBoundParameters.ContainsKey('PreviousHash')) {
+    if ($Standalone) { throw 'Standalone setup requires the standard eight-file kit without bundled recovery.' }
+    if (!$StageSelfSigned -or [string]::IsNullOrWhiteSpace($PreviousRelease) -or !$PreviousHash) {
+        throw 'Supply both -PreviousRelease and -PreviousHash only for a private -StageSelfSigned upgrade.'
+    }
+}
 Assert-GlassTimestampServer $TimestampServer $StageSelfSigned
 $root = Split-Path -Parent $PSScriptRoot
 $binary = Join-Path $root 'target\release\glass.exe'
@@ -171,9 +272,12 @@ foreach ($folder in $root, $target, (Join-Path $target 'release')) {
     }
 }
 $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($target))
-if ($drive.DriveType -ne 'Fixed' -or $drive.AvailableFreeSpace -lt 256MB -or
+$buildSpace = 256MB
+if ($PreviousRelease) { $buildSpace += 64MB + 16KB }
+if ($Standalone) { $buildSpace += 72MB }
+if ($drive.DriveType -ne 'Fixed' -or $drive.AvailableFreeSpace -lt $buildSpace -or
     [IO.DriveInfo]::new([IO.Path]::GetPathRoot([IO.Path]::GetTempPath())).AvailableFreeSpace -lt 256MB) {
-    throw 'A fixed build drive and 256 MiB free on both build and temporary volumes are required.'
+    throw "Allow $([Math]::Ceiling($buildSpace / 1MB)) MiB on the fixed build volume and 256 MiB on the temporary volume."
 }
 $prefix = if ($StageSelfSigned) { 'Pending-Glass' } else { 'Glass' }
 $output = Join-Path $target ("$prefix-$($identity.Version)-" + [guid]::NewGuid().ToString('N'))
@@ -183,6 +287,9 @@ $exe = Join-Path $stage 'glass.exe'
 $helper = Join-Path $stage 'glass-close.exe'
 $msix = Join-Path $output 'Glass.msix'
 [void][IO.Directory]::CreateDirectory($assets)
+if ($PreviousRelease) {
+    $previousVersion = Copy-GlassRecovery $PreviousRelease $PreviousHash (Join-Path $output 'Recovery') $identity $cert.Thumbprint
+}
 function Copy-GlassBinary($Source, $Target, $Hash) {
     [IO.File]::Copy($Source, $Target)
     if ((Get-FileHash -LiteralPath $Target -Algorithm SHA256).Hash -ne $Hash) {
@@ -228,6 +335,17 @@ Add-Type -AssemblyName System.Drawing
 New-GlassLogo (Join-Path $assets 'Small.png') 44
 New-GlassLogo (Join-Path $assets 'Store.png') 50
 New-GlassLogo (Join-Path $assets 'Tile.png') 150
+# Both launchers use the same high-resolution artwork as the installed app.
+# An ICO directory can reference the PNG directly, with its payload at byte 22.
+$icon = Join-Path $output 'GlassSetup.ico'
+$tile = [IO.File]::ReadAllBytes((Join-Path $assets 'Tile.png'))
+$ico = [IO.BinaryWriter]::new([IO.File]::Open($icon, 'CreateNew', 'Write', 'None'))
+try {
+    $ico.Write([byte[]](0,0,1,0,1,0,150,150,0,0,1,0,32,0))
+    $ico.Write([int]$tile.Length)
+    $ico.Write([int]22)
+    $ico.Write($tile)
+} finally { $ico.Dispose() }
 $manifest.Save((Join-Path $stage 'AppxManifest.xml'))
 
 Set-GlassSignature $exe
@@ -256,7 +374,7 @@ if ($StageSelfSigned) {
 }
 $record = Join-Path $output 'Release.json'
 $setupHash = (Get-FileHash -LiteralPath (Join-Path $output 'Setup-Glass.ps1')).Hash
-[ordered]@{
+$metadata = [ordered]@{
     Name = $identity.GetAttribute('Name')
     Version = $identity.Version
     Publisher = $cert.Subject
@@ -272,9 +390,29 @@ $setupHash = (Get-FileHash -LiteralPath (Join-Path $output 'Setup-Glass.ps1')).H
     RestorePoint = (Get-FileHash -LiteralPath (Join-Path $output 'New-GlassRestorePoint.ps1')).Hash
     Rehearsal = (Get-FileHash -LiteralPath (Join-Path $output 'Test-GlassDeployment.ps1')).Hash
     Setup = $setupHash
-} | ConvertTo-Json | Out-File -LiteralPath $record -Encoding UTF8 -NoClobber
+}
+if ($PreviousRelease) {
+    $metadata['RecoveryVersion'] = $previousVersion
+    $metadata['RecoveryHash'] = $PreviousHash.ToUpperInvariant()
+}
+$metadata | ConvertTo-Json | Out-File -LiteralPath $record -Encoding UTF8 -NoClobber
 $setup = Join-Path $output 'GlassSetup.exe'
-New-GlassSetup (Join-Path $PSScriptRoot 'GlassSetup.cs') $setup $identity.Version $cert.Thumbprint (Get-FileHash -LiteralPath $record).Hash $setupHash
+$releaseHash = (Get-FileHash -LiteralPath $record).Hash
+New-GlassSetup (Join-Path $PSScriptRoot 'GlassSetup.cs') $setup $identity.Version $cert.Thumbprint $releaseHash $setupHash -Icon $icon
 Set-GlassSignature $setup
+if ($Standalone) {
+    $version = [version]$identity.Version
+    $single = Join-Path $output "Glass-Setup-$($version.ToString(3)).exe"
+    $checks = @{
+        Kit = $output
+        Thumbprint = $cert.Thumbprint
+        SetupHash = (Get-FileHash -LiteralPath $setup).Hash
+        ReleaseHash = $releaseHash
+    }
+    New-GlassStandalone @checks -OutputFile $single -Version $version -Icon $icon
+    Set-GlassSignature $single
+    & (Join-Path $PSScriptRoot 'Test-GlassStandalone.ps1') @checks -Standalone $single
+    Get-FileHash -LiteralPath $single -Algorithm SHA256 | Format-List Path, Hash
+}
 Get-FileHash -LiteralPath $setup -Algorithm SHA256 | Format-List Path, Hash
 Get-FileHash -LiteralPath $record -Algorithm SHA256 | Format-List Path, Hash

@@ -13,6 +13,12 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
 
+function Open-GlassExportFile([string]$Folder, [string]$Name) {
+    $source = Join-Path $Folder $Name
+    if ([IO.File]::GetAttributes($source) -band [IO.FileAttributes]::ReparsePoint) { throw "Linked file $Name." }
+    [IO.File]::OpenRead($source)
+}
+
 function Write-GlassArchive([IO.Stream]$Stream, $Files) {
     $zip = [IO.Compression.ZipArchive]::new($Stream, 'Create', $true)
     try {
@@ -61,14 +67,15 @@ try {
     for ($dir = $folder; $dir; $dir = $dir.Parent) {
         if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Choose a folder without links.' }
     }
-    $record = Join-Path $Kit 'Release.json'
-    if ([IO.File]::GetAttributes($record) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked release record.' }
-    $files['Release.json'] = [IO.File]::OpenRead($record)
-    if ((Get-FileHash -InputStream $files['Release.json']).Hash -ne $ReleaseHash) { throw 'Release record changed.' }
-    $release = Get-Content -LiteralPath $record -Encoding UTF8 -Raw | ConvertFrom-Json
+    $files['Release.json'] = Open-GlassExportFile $Kit 'Release.json'
+    $record = $files['Release.json']
+    if ($record.Length -gt 16KB -or (Get-FileHash -InputStream $record).Hash -ne $ReleaseHash) { throw 'Release record changed.' }
+    $release = Get-Content -LiteralPath $record.Name -Encoding UTF8 -Raw | ConvertFrom-Json
     $version = [version]$release.Version
     if ($version.Revision -ne 0) { throw 'Expected a three-part release version with a zero MSIX revision.' }
-    $target = Join-Path $folder.FullName "Glass-$($version.ToString(3))-Windows-x64.zip"
+    $upgrade = $release.PSObject.Properties['RecoveryVersion'] -or $release.PSObject.Properties['RecoveryHash']
+    $suffix = if ($upgrade) { '-Upgrade' } else { '' }
+    $target = Join-Path $folder.FullName "Glass-$($version.ToString(3))-Windows-x64$suffix.zip"
     if (Test-Path -LiteralPath $target) { throw "Refusing to overwrite $target." }
     $expected = [ordered]@{
         'accounts.html' = (Get-FileHash -InputStream $files['accounts.html']).Hash
@@ -80,15 +87,37 @@ try {
         'Test-GlassDeployment.ps1' = $release.Rehearsal
         'Glass.msix' = $release.Package
     }
-    $needed = 1MB
     foreach ($name in $expected.Keys) {
-        if (!$files.Contains($name)) {
-            $source = Join-Path $Kit $name
-            if ([IO.File]::GetAttributes($source) -band [IO.FileAttributes]::ReparsePoint) { throw "Linked file $name." }
-            $files[$name] = [IO.File]::OpenRead($source)
-        }
-        $needed += $files[$name].Length
+        if (!$files.Contains($name)) { $files[$name] = Open-GlassExportFile $Kit $name }
     }
+    if ($upgrade) {
+        # Test-GlassSetup checked both package signatures and their upgrade relationship.
+        # Recheck the signed hash chain under locks, using only these two fixed entry names.
+        $recovery = Join-Path $Kit 'Recovery'
+        if ($release.Publisher -cne 'CN=Glass Local Signing' -or
+            !$release.PSObject.Properties['RecoveryVersion'] -or !$release.PSObject.Properties['RecoveryHash'] -or
+            ($release.RecoveryHash -notmatch '\A[a-f0-9]{64}\z') -or
+            ([IO.File]::GetAttributes($recovery) -band [IO.FileAttributes]::ReparsePoint) -or
+            [IO.Directory]::GetFileSystemEntries($recovery).Length -ne 2) {
+            throw 'Expected a private upgrade with exactly two recovery files.'
+        }
+        $files['Recovery/Release.json'] = Open-GlassExportFile $recovery 'Release.json'
+        $files['Recovery/Glass.msix'] = Open-GlassExportFile $recovery 'Glass.msix'
+        $index = $files['Recovery/Release.json']
+        $package = $files['Recovery/Glass.msix']
+        if ($index.Length -gt 16KB -or (Get-FileHash -InputStream $index).Hash -ne $release.RecoveryHash) {
+            throw 'Recovery record changed.'
+        }
+        $previous = Get-Content -LiteralPath $index.Name -Encoding UTF8 -Raw | ConvertFrom-Json
+        if ($previous.Version -cne $release.RecoveryVersion -or $package.Length -gt 64MB -or
+            (Get-FileHash -InputStream $package).Hash -ne $previous.Package) {
+            throw 'Recovery package changed.'
+        }
+        $expected['Recovery/Release.json'] = $release.RecoveryHash
+        $expected['Recovery/Glass.msix'] = $previous.Package
+    }
+    $needed = 1MB
+    foreach ($inputFile in $files.Values) { $needed += $inputFile.Length }
     if ($drive.AvailableFreeSpace -lt $needed) { throw 'Insufficient ZIP space.' }
     $partial = Join-Path $folder.FullName ("Glass-" + [guid]::NewGuid().ToString('N') + '.partial')
     $stream = [IO.File]::Open($partial, 'CreateNew', 'ReadWrite', 'None')

@@ -22,16 +22,21 @@ pub(crate) use tasks::{
 };
 
 use std::{cell::OnceCell, ptr, slice, sync::Arc, time::Instant};
+use windows::Networking::Connectivity::NetworkInformation;
 use windows::Win32::{
     Foundation::{FILETIME, NO_ERROR},
     NetworkManagement::{
         IpHelper::{
-            FreeMibTable, GetIfTable2, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_ROW2,
-            MIB_IF_TABLE2,
+            FreeMibTable, GetIfTable2, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211,
+            IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_ROW2, MIB_IF_TABLE2,
         },
         Ndis::{IfOperStatusUp, MediaConnectStateDisconnected},
     },
-    System::{SystemInformation::GetLocalTime, Threading::GetSystemTimes},
+    System::{
+        SystemInformation::GetLocalTime,
+        Threading::GetSystemTimes,
+        WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+    },
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -96,6 +101,58 @@ pub struct Stats {
     pub drives: Arc<[Drive]>,
     /// Received and sent bytes per second.
     pub network: Option<(u64, u64)>,
+    pub connection: Connection,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Connection {
+    #[default]
+    Unavailable,
+    Wired,
+    /// Windows signal bars (0..=5), or no strength reading for this adapter.
+    Wifi(Option<u8>),
+}
+
+impl Connection {
+    fn resolve(wired: bool, wifi: bool, profile: impl FnOnce() -> Option<Self>) -> Self {
+        if !wifi {
+            return if wired {
+                Self::Wired
+            } else {
+                Self::Unavailable
+            };
+        }
+        match profile() {
+            Some(Self::Wifi(bars)) => Self::Wifi(bars.filter(|&n| n <= 5)),
+            Some(Self::Wired) if wired => Self::Wired,
+            _ if !wired => Self::Wifi(None),
+            _ => Self::Unavailable,
+        }
+    }
+
+    fn profile() -> Option<Self> {
+        // SAFETY: This is the observation worker. Release all profile objects before
+        // balancing our successful WinRT initialization on the same thread.
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.ok()?;
+        let connection = Self::active_adapter();
+        // SAFETY: Matches the successful call above.
+        unsafe { RoUninitialize() };
+        connection
+    }
+
+    fn active_adapter() -> Option<Self> {
+        let profile = NetworkInformation::GetInternetConnectionProfile().ok()?;
+        if profile.IsWlanConnectionProfile().ok()? {
+            // Only query aggregate strength. Never request network names or location.
+            let bars = profile
+                .GetSignalBars()
+                .ok()
+                .and_then(|bars| bars.Value().ok());
+            return Some(Self::Wifi(bars));
+        }
+        let kind = profile.NetworkAdapter().ok()?.IanaInterfaceType().ok()?;
+        (kind == IF_TYPE_ETHERNET_CSMACD).then_some(Self::Wired)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -118,8 +175,11 @@ impl Sources {
     /// A disabled counter loses its baseline so re-enabling never averages the hidden interval.
     pub fn sample(&mut self, demand: MeterDemand) -> Stats {
         let cpu = demand.cpu.then(Cpu::read).flatten();
-        let network = demand.network.then(Network::read).flatten();
-        let mut stats = Stats::default();
+        let (network, connection) = demand.network.then(Network::read).flatten().unzip();
+        let mut stats = Stats {
+            connection: connection.unwrap_or_default(),
+            ..Stats::default()
+        };
         if demand.cpu {
             stats.cpu = cpu.zip(self.cpu).and_then(|(new, old)| new.usage(old));
             stats.cpu_name = self.cpu_name.get_or_init(meters::processor).clone();
@@ -182,8 +242,9 @@ struct Network {
 }
 
 impl Network {
-    fn read() -> Option<Self> {
+    fn read() -> Option<(Self, Connection)> {
         let mut table: *mut MIB_IF_TABLE2 = ptr::null_mut();
+        let (mut wired, mut wifi) = (false, false);
         // SAFETY: GetIfTable2 owns one variable-length allocation on success.
         // Copy only counters, then release it before returning any sample.
         let mut links: Vec<_> = unsafe {
@@ -204,16 +265,27 @@ impl Network {
             let prefer_hardware = active.clone().any(hardware);
             let links = active
                 .filter(|row| !prefer_hardware || hardware(row))
-                .map(|row| (row.InterfaceGuid.to_u128(), row.InOctets, row.OutOctets))
+                .map(|row| {
+                    wired |= row.Type == IF_TYPE_ETHERNET_CSMACD;
+                    wifi |= row.Type == IF_TYPE_IEEE80211;
+                    (row.InterfaceGuid.to_u128(), row.InOctets, row.OutOctets)
+                })
                 .collect();
             FreeMibTable(table.cast());
             links
         };
         links.sort_unstable_by_key(|link| link.0);
-        (!links.is_empty()).then(|| Self {
+        if links.is_empty() {
+            return None;
+        }
+        let sample = Self {
             at: Instant::now(),
             links,
-        })
+        };
+        Some((
+            sample,
+            Connection::resolve(wired, wifi, Connection::profile),
+        ))
     }
 
     fn rate(&self, old: &Self) -> Option<(u64, u64)> {
@@ -237,6 +309,29 @@ impl Network {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_active_wifi_needs_profile_data_and_unavailable_bars_are_not_full_strength() {
+        use Connection::{Unavailable, Wifi, Wired};
+        assert_eq!(
+            Connection::resolve(false, false, || unreachable!()),
+            Unavailable
+        );
+        assert_eq!(Connection::resolve(true, false, || unreachable!()), Wired);
+        assert_eq!(Connection::resolve(true, true, || Some(Wired)), Wired);
+        assert_eq!(Connection::resolve(true, true, || None), Unavailable);
+        assert_eq!(Connection::resolve(false, true, || None), Wifi(None));
+        for bars in 0..=5 {
+            assert_eq!(
+                Connection::resolve(true, true, || Some(Wifi(Some(bars)))),
+                Wifi(Some(bars))
+            );
+        }
+        assert_eq!(
+            Connection::resolve(false, true, || Some(Wifi(Some(255)))),
+            Wifi(None)
+        );
+    }
 
     #[test]
     fn disabled_meters_drop_rate_baselines_and_skip_processor_discovery() {

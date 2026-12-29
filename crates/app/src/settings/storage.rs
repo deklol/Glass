@@ -219,6 +219,7 @@ pub(super) fn valid_extra(key: &str, value: &Value) -> bool {
         }
         "desktops" => {
             value.is_object()
+                && value.get("snapToGrid").is_none_or(Value::is_boolean)
                 && value.get("agenda").is_none_or(|days| {
                     days.as_object()
                         .is_some_and(|dates| dates.values().all(string_list))
@@ -237,7 +238,7 @@ pub(super) fn valid_extra(key: &str, value: &Value) -> bool {
     }
 }
 
-fn valid_setting(key: &str, value: &Value) -> bool {
+pub(super) fn valid_setting(key: &str, value: &Value) -> bool {
     match control(key) {
         Some(Control::Range(min, max, _)) => value.as_i64().is_some_and(|v| {
             (i64::from(min)..=i64::from(max)).contains(&v) && (key != "pillWidth" || v % 5 == 0)
@@ -252,6 +253,7 @@ impl Settings {
         if self.rejected.is_some()
             || !self.valid_custom_pills()
             || !self.valid_profiles()
+            || !self.valid_appearances()
             || self.order.len() > ISLANDS.len() + self.custom.len()
             || self
                 .order
@@ -477,6 +479,107 @@ mod tests {
         })
         .unwrap();
         Settings::decode(&bytes)
+    }
+
+    #[test]
+    fn only_fresh_preferences_offer_setup_automatically() {
+        let cfg = Settings::default();
+        assert!(cfg.first_open());
+        assert!(!decode_preferences(cfg).unwrap().first_open());
+    }
+
+    #[test]
+    fn switching_and_saving_themes_preserves_local_edits_and_shared_preferences() {
+        let mut cfg = Settings::default();
+        cfg.set_text("palette", "Lagoon");
+        cfg.set_text("surfaceColor", "#123456");
+        cfg.set_text("pillColor.cpu", "#DD3300");
+        cfg.set_number("opacity:cpu", 31);
+        cfg.set_number("size", 48);
+        cfg.set_text("position", "Top");
+        cfg.set_text("taskbarDate", "Short");
+        cfg.set_text("mediaImage", "Artwork");
+        cfg.set_text("display.discord", "None");
+        let mut cfg = decode_preferences(cfg).unwrap();
+        cfg.set_text("theme", "Linux");
+        assert_eq!(cfg.text("position"), "Left");
+        assert_eq!(cfg.text("startIcon"), "Linux");
+        assert_eq!(cfg.text("palette"), "Custom");
+        assert_eq!(cfg.pill_colour("cpu"), None);
+        assert_eq!(cfg.opacity("cpu"), 88);
+        assert_eq!(cfg.text("surfaceColor"), "");
+        cfg.set_text("position", "Right");
+        cfg.set_number("size", 60);
+        cfg.set_text("theme", "Mac");
+        assert_eq!(cfg.text("position"), "Bottom");
+        assert_eq!(cfg.text("startIcon"), "Glass");
+        assert_eq!(cfg.number("size"), 72);
+        let mut cfg = decode_preferences(cfg.snapshot()).unwrap();
+        cfg.set_text("theme", "Dark");
+        assert_eq!(cfg.text("palette"), "Lagoon");
+        assert_eq!(cfg.text("surfaceColor"), "#123456");
+        assert_eq!(cfg.pill_colour("cpu"), Some(0xdd3300));
+        assert_eq!(cfg.opacity("cpu"), 31);
+        assert_eq!(cfg.number("size"), 48);
+        assert_eq!(cfg.text("position"), "Top");
+        cfg.set_text("theme", "Linux");
+        assert_eq!(cfg.text("position"), "Right");
+        assert_eq!(cfg.number("size"), 60);
+        assert_eq!(cfg.text("taskbarDate"), "Short");
+        assert_eq!(cfg.text("mediaImage"), "Artwork");
+        assert_eq!(cfg.text("display.discord"), "None");
+    }
+
+    #[test]
+    fn hidden_theme_profiles_cannot_change_accounts_or_keep_removed_pills() {
+        let mut cfg = Settings::default();
+        let (id, _) = cfg
+            .import_pill(crate::extensions::TEMPLATE.as_bytes())
+            .unwrap();
+        cfg.set_number(&format!("opacity:{id}"), 21);
+        cfg.set_text(&format!("pillColor.{id}"), "#001122");
+        cfg.set_text("theme", "Clean");
+        for (key, value) in [
+            ("discordLink", json!(true)),
+            ("iconSize", json!(44)),
+            ("position", json!("Unknown")),
+        ] {
+            let mut invalid = json!(cfg);
+            invalid["appearances"]["Dark"]["values"][key] = value;
+            assert!(decode_preferences(invalid).is_err(), "{key}");
+        }
+        assert!(cfg.remove_pill(id));
+        let mut cfg = decode_preferences(cfg).unwrap();
+        cfg.set_text("theme", "Dark");
+        assert!(!cfg.pill_opacity.contains_key(id));
+        assert!(cfg.pill_colour(id).is_none());
+    }
+
+    #[test]
+    fn taskbar_formats_round_trip_independently_of_the_general_clock() {
+        let mut cfg = Settings::default();
+        assert_eq!(cfg.text("taskbarDate"), "Full");
+        assert_eq!(cfg.text("taskbarTime"), "Follow general");
+        assert_eq!(cfg.taskbar_time(), "12 h");
+        cfg.set_text("clock", "24 h");
+        assert_eq!(cfg.taskbar_time(), "24 h");
+        let rows = cfg.pill_rows("status");
+        for (key, value) in [
+            ("taskbarDate", "DD/MM/YYYY"),
+            ("taskbarTime", "12 h seconds"),
+        ] {
+            assert!(rows.iter().any(|row| row.key == key));
+            cfg.set_text(key, value);
+            cfg.set_text(key, "unknown");
+            assert_eq!(cfg.text(key), value);
+            let mut malformed = json!(&cfg);
+            malformed["values"][key] = json!("unknown");
+            assert!(decode_preferences(malformed).is_err());
+        }
+        let restored = decode_preferences(cfg).unwrap();
+        assert_eq!(restored.text("taskbarDate"), "DD/MM/YYYY");
+        assert_eq!(restored.taskbar_time(), "12 h seconds");
+        assert_eq!(restored.text("clock"), "24 h");
     }
 
     #[test]
@@ -973,6 +1076,8 @@ mod tests {
         s.order.push("cpu".into());
         assert!(s.validate().is_err());
         assert!(!valid_extra("desktops", &json!({"clock": 0})));
+        assert!(valid_extra("desktops", &json!({"snapToGrid": true})));
+        assert!(!valid_extra("desktops", &json!({"snapToGrid": 1})));
         assert!(!valid_extra(
             "desktops",
             &json!({"agenda": {"2028-01-01": 0}})

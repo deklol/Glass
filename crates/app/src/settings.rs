@@ -4,6 +4,7 @@ mod displays;
 mod draft;
 mod pills;
 mod schema;
+mod themes;
 pub(crate) use draft::Draft;
 mod storage;
 pub(crate) use storage::atomic_write;
@@ -49,6 +50,8 @@ pub struct Row {
 pub struct Settings {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     profiles: BTreeMap<String, displays::Profile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    appearances: BTreeMap<String, themes::Appearance>,
     #[serde(skip)]
     monitors: Arc<[glass_platform::Monitor]>,
     order: Vec<String>,
@@ -67,6 +70,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             profiles: BTreeMap::new(),
+            appearances: BTreeMap::new(),
             monitors: Arc::default(),
             custom: BTreeMap::new(),
             order: ISLANDS[..6]
@@ -166,6 +170,10 @@ fn published_client(key: &str) -> Option<&'static str> {
 }
 
 impl Settings {
+    pub(crate) fn first_open(&self) -> bool {
+        self.revision.load(Ordering::Relaxed) == 0
+    }
+
     pub(crate) fn default_client(&self, key: &str) -> Option<&'static str> {
         let id = published_client(key)?;
         let saved = self.text(key);
@@ -190,6 +198,7 @@ impl Settings {
     fn snapshot(&self) -> Self {
         Self {
             profiles: self.profiles.clone(),
+            appearances: self.appearances.clone(),
             monitors: self.monitors.clone(),
             custom: self.custom.clone(),
             order: self.order.clone(),
@@ -282,6 +291,16 @@ impl Settings {
     }
 
     pub fn enabled(&self, key: &str) -> bool {
+        if matches!(key, "mono" | "floating" | "reserve" | "stripEnabled")
+            && !self.values.contains_key(key)
+            && let Some(theme) = themes::design(self.text("theme"))
+        {
+            return match key {
+                "mono" => theme.name == "Minimalist",
+                "floating" => true,
+                _ => false,
+            };
+        }
         if key == "album" && self.afterglow() && !self.values.contains_key(key) {
             return false;
         }
@@ -361,8 +380,19 @@ impl Settings {
         if let Some(value) = self.values.get(key).and_then(Value::as_str) {
             return value;
         }
-        if matches!(key, "clock" | "mediaImage") && self.compact_layout() {
-            return if key == "clock" { "24 h" } else { "Artwork" };
+        match key {
+            "theme" => return themes::NAMES[0],
+            "position" if self.text("theme") == "Linux" => return "Left",
+            "clock" if self.compact_layout() || themes::design(self.text("theme")).is_some() => {
+                return "24 h";
+            }
+            "taskbarDate" if self.compact_layout() => return "Hidden",
+            "startIcon" => match self.text("theme") {
+                "Mac" => return "Glass",
+                "Linux" => return "Linux",
+                _ => {}
+            },
+            _ => {}
         }
         if let Some(id) = key.strip_prefix("display.")
             && self.compact_hidden(id)
@@ -373,6 +403,13 @@ impl Settings {
             Some(Control::Text(value)) => value,
             Some(Control::Choice(items, index)) => items[index],
             _ => "",
+        }
+    }
+
+    pub(crate) fn taskbar_time(&self) -> &str {
+        match self.text("taskbarTime") {
+            "Follow general" => self.text("clock"),
+            chosen => chosen,
         }
     }
 
@@ -392,8 +429,8 @@ impl Settings {
             if let Some(id) = key.strip_prefix("display.") {
                 self.clear_placement(id);
             }
-            if key == "theme" && value == "Afterglow" && self.text("theme") != "Afterglow" {
-                self.values.remove("palette");
+            if key == "theme" {
+                self.select_theme(value);
             }
             self.values.insert(key.into(), value.into());
         }
@@ -428,22 +465,7 @@ impl Settings {
         if let Some(value) = self.values.get(key).and_then(Value::as_i64) {
             return value as i32;
         }
-        if self.afterglow() {
-            match key {
-                "tint" => return 89,
-                "spacing" => return 7,
-                "padding" => return 13,
-                "radius" => return 36,
-                "iconSize" => return 24.min(self.number("size") - 4),
-                "slot" => return 35,
-                "shadow" => return 58,
-                _ => {}
-            }
-        }
-        match control(key) {
-            Some(Control::Range(_, _, default)) => default,
-            _ => 0,
-        }
+        themes::default_number(self.text("theme"), key)
     }
 
     pub fn set_number(&mut self, key: &str, value: i32) {
@@ -486,10 +508,15 @@ impl Settings {
     }
 
     pub fn pane_opacity(&self, id: &str, stored: i32) -> i32 {
-        if self.afterglow() && widget_default(id) == Some(stored) {
-            if id == "clock" { 0 } else { 93 }
-        } else {
-            stored
+        if widget_default(id) != Some(stored) {
+            return stored;
+        }
+        match (self.text("theme"), id) {
+            ("Afterglow" | "Drive" | "Modern" | "Minimalist", "clock") => 0,
+            ("Afterglow", _) => 93,
+            ("Mac", "clock") => 46,
+            ("Mac", "calendar") => 62,
+            _ => stored,
         }
     }
 
@@ -591,6 +618,7 @@ impl Settings {
             self.order.extend(self.custom.keys().cloned());
             colours::clear(self);
             self.profiles.clear();
+            self.appearances.clear();
             self.pill_opacity.clear();
             self.extra.remove("widgets");
             self.values.retain(|key, _| {
@@ -600,6 +628,9 @@ impl Settings {
                     && !matches!(
                         key.as_str(),
                         "accent"
+                            | "mono"
+                            | "reserve"
+                            | "floating"
                             | "switchBlur"
                             | "switchTint"
                             | "stripEnabled"

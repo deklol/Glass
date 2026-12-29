@@ -11,8 +11,8 @@ pub(crate) use paper::carry_news_photos;
 use crate::settings::Settings;
 use calendar::Date;
 use glass_platform::sources::{LocalTime, Window};
-use glass_ui::view::{Effect, Rect, View};
-use layout::{Layout, Placement};
+use glass_ui::view::{Effect, Rect, View, WIDGET_PADDING};
+use layout::{EDGE, Layout, Placement};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -153,6 +153,7 @@ struct Preferences {
     calendar: Item,
     quick: Item,
     paper: Item,
+    snap_to_grid: bool,
     twelve_hour: bool,
     seconds: bool,
     date_format: u8,
@@ -171,6 +172,7 @@ impl Default for Preferences {
             calendar: Item::new(66, Some(0xffbb85)),
             quick: Item::new(58, Some(0xffa66b)),
             paper: Item::new(76, None),
+            snap_to_grid: false,
             twelve_hour: false,
             seconds: false,
             date_format: 0,
@@ -250,6 +252,7 @@ pub struct Widgets {
     toolbar_scroll: f32,
     toolbar_view: Option<(Rect, f32)>,
     apps: crate::desktop::AppNames,
+    choices: Option<Box<dock::Choices>>,
     first_choice: Option<String>,
     all_apps: bool,
     panel: Panel,
@@ -316,6 +319,7 @@ impl Widgets {
             prefs.dock.validate();
             prefs.news.validate();
             self.prefs = prefs;
+            self.choices = None;
             self.seed_pins();
         }
     }
@@ -340,7 +344,7 @@ impl Widgets {
             return None;
         }
         let layout = Layout::new(self, width, height, self.stack_scroll);
-        Kind::ALL
+        self.draw_order(width)
             .into_iter()
             .rev()
             .find(|&kind| {
@@ -358,30 +362,27 @@ impl Widgets {
     ) {
         let layout = Layout::new(self, view.width, view.height, self.stack_scroll);
         let before_widgets = view.hits.len();
-        let grabbed = self.grabbed;
-        let mut reverse = true;
         self.agenda_view = None;
         if !self.edit {
             self.toolbar_view = None;
         }
         self.stack_scroll = self.stack_scroll.clamp(0., layout.scroll_limit);
-        for kind in Kind::ALL
-            .into_iter()
-            .filter(|&k| Some(k) != grabbed)
-            .chain(grabbed)
-        {
+        for kind in self.draw_order(view.width) {
             let item = self.prefs.item(kind);
             let bounds = layout.bounds[kind as usize];
             if !item.visible() {
                 continue;
             }
-            reverse = !reverse;
             if bounds.y >= view.height || bounds.y + bounds.height <= 0. {
                 continue;
             }
             let id = kind.id();
-            view.layer(format!("widget:{id}"), expand(bounds, 48.));
+            // The desktop host needs the edit handles in its window region,
+            // including when motion is disabled or this widget is held still.
+            let prefix = if self.edit { "widget:edit:" } else { "widget:" };
+            view.layer(format!("{prefix}{id}"), expand(bounds, WIDGET_PADDING));
             if self.edit && self.grabbed != Some(kind) && view.motion {
+                let reverse = matches!(kind, Kind::Calendar | Kind::Paper);
                 view.effect(Effect::Jiggle { reverse });
             }
             let previous = (view.ink, view.dim, view.accent, view.base);
@@ -403,7 +404,19 @@ impl Widgets {
             if opacity > 0. {
                 view.widget_glass(
                     bounds,
-                    item.radius(kind, view),
+                    if item.theme == 0 && item.style == 0 {
+                        match settings.text("theme") {
+                            "Mac" => 25.,
+                            "Linux" => 16.,
+                            "Drive" => 23.,
+                            "Minimalist" => 7.,
+                            "Clean" => 21.,
+                            "Modern" => 14.,
+                            _ => item.radius(kind, view),
+                        }
+                    } else {
+                        item.radius(kind, view)
+                    },
                     opacity,
                     shadow.clamp(0, 140) as f32 / 100.,
                     item.theme != 0,
@@ -459,6 +472,7 @@ impl Widgets {
         }
         self.panel = panel;
         self.page_rows = 1;
+        self.choices = None;
         self.first_choice = None;
         self.edit = false;
         self.grabbed = None;
@@ -492,6 +506,7 @@ impl Widgets {
                 self.open(Panel::Closed);
                 self.edit = true;
             }
+            "snap" if self.edit => self.prefs.snap_to_grid = !self.prefs.snap_to_grid,
             "arrange" => {
                 for kind in Kind::ALL {
                     self.prefs.item_mut(kind).placement = None;
@@ -691,39 +706,67 @@ impl Widgets {
     }
 
     pub fn drag(&mut self, action: &str, dx: f32, dy: f32, width: f32, height: f32) {
-        if !self.edit || !dx.is_finite() || !dy.is_finite() || width <= 0. || height <= 0. {
+        if !self.edit
+            || ![dx, dy, width, height].into_iter().all(f32::is_finite)
+            || width <= 0.
+            || height <= 0.
+            || (dx == 0. && dy == 0.)
+        {
             return;
         }
         if self.grabbed.is_none() {
             self.grab(action);
         }
         let Some(kind) = self.grabbed else { return };
-        let layout = Layout::new(self, width, height, self.stack_scroll);
-        let mut initial = layout.bounds[kind as usize];
-        if kind == Kind::Paper {
-            initial.height = layout.paper_cap;
+        let resize = action.starts_with("wd:resize:");
+        let stacked = self.stacked(kind, width) && resize;
+        if self.grab_origin.is_none() {
+            let layout = Layout::new(self, width, height, self.stack_scroll);
+            let mut initial = layout.bounds[kind as usize];
+            if kind == Kind::Paper {
+                initial.height = layout.paper_cap;
+            }
+            self.grab_origin = Some((initial, 0., 0.));
         }
-        // Keep the pointer offset even after the widget reaches a screen edge.
-        let (origin, x, y) = self.grab_origin.get_or_insert((initial, 0., 0.));
+        // Accumulate raw pointer movement. Never feed a snapped or clamped
+        // position into the next frame, even after dragging beyond the edge.
+        let Some((origin, x, y)) = &mut self.grab_origin else {
+            return;
+        };
         *x += dx;
         *y += dy;
         let mut r = *origin;
-        if action.starts_with("wd:resize:") {
-            r.width += *x;
-            r.height += *y;
-        } else if width <= 960. {
-            self.stack_scroll = (self.stack_scroll - dy).clamp(0., layout.scroll_limit);
-            return;
+        let align = |value| {
+            if self.prefs.snap_to_grid {
+                layout::snap(value)
+            } else {
+                value
+            }
+        };
+        if resize {
+            r.width = align(r.x + r.width + *x) - r.x;
+            r.height = align(r.y + r.height + *y) - r.y;
+            if !stacked {
+                r.width = r.width.min(width - r.x - EDGE);
+                if kind != Kind::Paper {
+                    r.height = r.height.min(height - r.y - EDGE);
+                }
+            }
         } else {
-            r.x += *x;
-            r.y += *y;
+            r.x = align(r.x + *x);
+            r.y = align(r.y + *y);
         }
         let mut rect = layout::constrain(kind, r, width, height);
-        if kind == Kind::Paper && width > 960. {
+        if kind == Kind::Paper && !stacked {
             let visible = self.sheet(rect).height;
-            rect.y = r.y.clamp(8., (height - visible - 8.).max(8.));
+            rect.y = r.y.clamp(EDGE, (height - visible - EDGE).max(EDGE));
         }
-        self.prefs.item_mut(kind).placement = Some(Placement::capture(rect, width, height));
+        self.prefs.item_mut(kind).placement = Some(Placement::capture(
+            rect,
+            width,
+            height,
+            width <= 960. && !stacked,
+        ));
     }
 
     pub fn scroll(&mut self, delta: f32, x: f32, y: f32, width: f32, height: f32) {
@@ -883,6 +926,71 @@ mod tests {
         widgets.agenda_scroll = limit;
         widgets.scroll(-1., x, y, 390., 500.);
         assert_eq!(widgets.stack_scroll, 55.);
+    }
+
+    #[test]
+    fn grid_toggle_is_accessible_persistent_and_off_for_existing_layouts() {
+        let mut w = Widgets::default();
+        w.command("wd:edit");
+        for enabled in [false, true] {
+            let mut view = View::new(390., 844., (-1., -1.), false);
+            view.collect_access = true;
+            w.edit_toolbar(&mut view);
+            assert_eq!(view.checked["wd:snap"], enabled);
+            assert!(view.hits.iter().any(|hit| hit.action == "wd:snap"));
+            let mut saved = w.save();
+            let mut restored = Widgets::default();
+            restored.restore(&saved);
+            assert_eq!(restored.prefs.snap_to_grid, enabled);
+            saved.as_object_mut().unwrap().remove("snapToGrid");
+            restored.restore(&saved);
+            assert!(!restored.prefs.snap_to_grid);
+            w.command("wd:snap");
+        }
+        assert!(!w.prefs.snap_to_grid);
+    }
+
+    #[test]
+    fn edit_handles_share_their_widget_layer_even_without_motion() {
+        let mut w = Widgets::default();
+        w.command("wd:edit");
+        for motion in [false, true] {
+            let mut view = View::new(1920., 1080., (-1., -1.), motion);
+            w.draw(&mut view, &Settings::default(), &LocalTime::default(), &[]);
+            assert_eq!(view.desktop_layers, Kind::ALL.len());
+            for layer in &view.layers[..view.desktop_layers] {
+                assert!(layer.key.starts_with("widget:edit:"));
+                assert_eq!(matches!(layer.effect, Effect::Jiggle { .. }), motion);
+            }
+        }
+    }
+
+    #[test]
+    fn corner_buttons_stay_on_screen_at_both_ends_of_the_tilt() {
+        let mut w = Widgets::default();
+        w.command("wd:edit");
+        for body in [
+            Rect::new(8., 8., 420., 76.),
+            Rect::new(1282., 252., 630., 820.),
+        ] {
+            let mut view = View::new(1920., 1080., (-1., -1.), true);
+            view.layer("widget:edit:paper", expand(body, WIDGET_PADDING));
+            w.edit_handles(&mut view, Kind::Paper, body, 0);
+            assert_eq!(view.hits.len(), 3);
+            let cx = body.x + body.width * 0.5;
+            let cy = body.y + body.height * 0.5;
+            for hit in &view.hits {
+                let dx = hit.rect.x + 15. - cx;
+                let dy = hit.rect.y + 15. - cy;
+                for tilt in [-glass_ui::view::WIDGET_TILT, glass_ui::view::WIDGET_TILT] {
+                    let (sin, cos) = tilt.to_radians().sin_cos();
+                    let x = cx + dx * cos - dy * sin;
+                    let y = cy + dx * sin + dy * cos;
+                    assert!((15.0..=view.width - 15.).contains(&x));
+                    assert!((15.0..=view.height - 15.).contains(&y));
+                }
+            }
+        }
     }
 
     #[test]

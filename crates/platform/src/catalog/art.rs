@@ -2,7 +2,10 @@
 //! The renderer keeps only its bounded, DPI-sized Direct2D textures.
 use super::*;
 use std::cell::RefCell;
-use windows::core::Owned;
+use windows::{
+    Win32::{Foundation::SIZE, Graphics::Gdi::HBITMAP},
+    core::Owned,
+};
 
 type PinIcons = Vec<(usize, crate::drawing::IconPixels)>;
 thread_local! {
@@ -62,6 +65,30 @@ pub(crate) fn take_prepared(index: usize, edge: u32) -> Option<crate::drawing::I
             .position(|(i, icon)| *i == index && icon.fits(edge))?;
         Some(pins.swap_remove(pos).1)
     })
+}
+
+// The AppsFolder image factory resolves scale-qualified package assets even
+// when the legacy IExtractIcon handler supplies no usable icon location.
+pub(crate) fn package_image(index: usize, edge: u32) -> Option<Owned<HBITMAP>> {
+    let pidl = {
+        let apps = APPS.get()?.try_read().ok()?;
+        let Target::Package(_, Some(identity)) = &apps.get(index)?.target else {
+            return None;
+        };
+        Arc::clone(identity)
+    };
+    let side = edge.clamp(1, 256) as i32;
+    let size = SIZE { cx: side, cy: side };
+    // SAFETY: Discovery copied the complete, terminated PIDL from a registered
+    // AppsFolder entry. Keep it alive for this call, never the COM interface.
+    // GetImage gives us an owned bitmap, released on every conversion path.
+    unsafe {
+        let item: IShellItemImageFactory = SHCreateItemFromIDList(pidl.as_ptr().cast()).ok()?;
+        let bitmap = item
+            .GetImage(size, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
+            .ok()?;
+        (!bitmap.is_invalid()).then(|| Owned::new(bitmap))
+    }
 }
 
 // GRPICONDIR uses a zero byte for each 256-pixel axis. Check the first

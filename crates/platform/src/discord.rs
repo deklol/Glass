@@ -131,6 +131,8 @@ pub struct Voice {
     notice: Option<Notice>,
     // Keep the ID even after refused consent so a tick cannot restart the worker.
     linked: Option<u64>,
+    // A host wake-up may drain the inbox before Settings consumes the result.
+    pending: bool,
 }
 
 impl Snapshot {
@@ -140,6 +142,10 @@ impl Snapshot {
 }
 
 impl Voice {
+    pub fn pending(&self) -> bool {
+        self.pending
+    }
+
     pub fn snapshot(&self) -> &Snapshot {
         &self.current
     }
@@ -203,8 +209,9 @@ impl Voice {
     pub fn sync(&mut self, enabled: bool, expanded: bool, application: &str) -> bool {
         let requested = enabled.then(|| application_id(application)).flatten();
         if self.linked != requested {
-            if requested.is_some() {
-                self.start(application, false)
+            // An ID edited during consent cannot inherit that request.
+            if requested.is_some() && !self.pending {
+                self.start(application, false);
             } else {
                 *self = Self::default()
             }
@@ -213,15 +220,23 @@ impl Voice {
         if let Some(w) = &self.worker {
             w.shared.expanded.store(expanded, Ordering::Relaxed);
         }
-        self.poll()
+        let changed = self.poll();
+        if self.pending && !self.current.connecting {
+            self.pending = false;
+            return true;
+        }
+        changed
     }
 
     pub fn connect(&mut self, application: &str) -> Result<()> {
         let Some(id) = application_id(application) else {
             return Err("Enter the Discord application ID in Settings first.");
         };
-        if self.linked != Some(id) || !self.current.connecting {
+        if self.linked != Some(id) || (!self.current.connecting && !self.pending) {
             self.start(application, true);
+            if self.worker.is_none() {
+                return Err(self.current.status);
+            }
         }
         Ok(())
     }
@@ -229,6 +244,7 @@ impl Voice {
     fn start(&mut self, application: &str, interactive: bool) {
         self.worker = None;
         self.linked = application_id(application);
+        self.pending = false;
         self.notice = None;
         self.current = Arc::new(Snapshot {
             connecting: true,
@@ -248,15 +264,26 @@ impl Voice {
             .name("Glass Discord".into())
             .spawn(move || session::run(&state, interactive))
         {
-            Ok(handle) => self.worker = Some(Worker { shared, handle }),
+            Ok(handle) => {
+                self.worker = Some(Worker { shared, handle });
+                self.pending = interactive;
+            }
             Err(_) => {
-                self.current = Arc::new(Snapshot::status("Could not start Discord connection."))
+                self.current = Arc::new(Snapshot::status("Could not start Discord connection."));
             }
         }
     }
 
     pub fn command(&mut self, command: &str) -> Result<()> {
         match command {
+            "cancel" if self.pending || self.current.connecting => {
+                // Retain the attempted ID so an approved silent retry stays stopped.
+                self.worker = None;
+                self.pending = false;
+                self.notice = None;
+                self.current = Arc::new(Snapshot::status("Discord connection cancelled."));
+                Ok(())
+            }
             "unlink" => {
                 *self = Self::default();
                 Ok(())
@@ -332,6 +359,57 @@ fn duration(seconds: u64) -> String {
     } else {
         format!("{}:{:02}:{:02}", minutes / 60, minutes % 60, seconds % 60)
     }
+}
+
+#[test]
+fn interactive_result_survives_an_early_host_poll_and_is_consumed_once() {
+    let id = "123456789012345678";
+    for connected in [false, true] {
+        let mut voice = Voice {
+            linked: application_id(id),
+            pending: true,
+            current: Arc::new(Snapshot {
+                connected,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(voice.pending());
+        assert!(voice.sync(true, false, id));
+        assert!(!voice.pending());
+        assert_eq!(voice.snapshot().connected, connected);
+        assert!(!voice.sync(true, false, id));
+        assert!(voice.command("cancel").is_err());
+        assert_eq!(voice.snapshot().connected, connected);
+    }
+}
+
+#[test]
+fn cancellation_stops_retries_and_id_edits_discard_even_a_queued_approval() {
+    let id = "123456789012345678";
+    let mut voice = Voice {
+        linked: application_id(id),
+        pending: true,
+        current: Arc::new(Snapshot {
+            connected: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut edited = Voice {
+        linked: voice.linked,
+        pending: true,
+        current: voice.current.clone(),
+        ..Default::default()
+    };
+    assert!(edited.sync(true, false, "123456789012345679"));
+    assert!(!edited.pending() && !edited.snapshot().connected && edited.worker.is_none());
+    voice.command("cancel").unwrap();
+    assert!(!voice.pending() && !voice.snapshot().connected);
+    assert!(!voice.sync(true, false, id));
+    assert!(voice.worker.is_none());
+    voice.command("unlink").unwrap();
+    assert!(voice.linked.is_none());
 }
 
 #[test]

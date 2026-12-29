@@ -260,7 +260,7 @@ function Save-GlassUpdate($Asset, $Installed, [string]$Parent, [switch]$Recovery
         if (!$KeepArchive) { [IO.File]::Delete($archive) }
         [IO.Directory]::Move($scratch,$target)
         $scratch = $null
-        Write-Output "Verified $target\GlassSetup.exe" 'Open it when ready. Choose the previous kit for recovery and review the update.'
+        Write-Output "Verified $target\GlassSetup.exe" 'Open it when ready. Setup checks for a backup before updating.'
     } finally { if ($scratch) { Clear-GlassScratch $scratch $files } }
 }
 
@@ -499,7 +499,7 @@ function Publish-GlassKit([string]$File, [string]$Hash, [string]$Signer, $Contro
         if ($refs -contains "refs/tags/$tag") { throw 'The release tag already exists.' }
         if (!$Controller.ShouldProcess("$repo $tag at $head", 'Upload the signed ZIP, verify it and publish the private release')) { return }
         Assert-PrivateGlass
-        $notes = "Windows 11 x64. Keep your previous kit for recovery. ZIP SHA-256 $Hash. Source $head."
+        $notes = "Windows 11 x64. Extract the folder and open GlassSetup.exe. ZIP SHA-256 $Hash. Source $head."
         $draft = Get-GlassApi '/releases' -X POST -f "tag_name=$tag" -f "target_commitish=$head" -F draft=true -f "name=Glass $tag" -f "body=$notes"
         if (!$draft.draft -or $draft.tag_name -cne $tag -or $draft.target_commitish -cne $head -or $draft.assets.Count) {
             throw 'Unexpected draft. No upload attempted.'

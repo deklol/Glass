@@ -35,12 +35,12 @@ pub(super) fn returned(model: &Model, next: &[Cached]) -> bool {
 pub(super) fn sink(
     c: &Compositor,
     layer: &Layer,
-    side: f32,
+    edge: BarEdge,
     speed: f32,
     calm: bool,
 ) -> Result<Duration> {
     if !calm {
-        return droplet::drain(c, layer, side, speed);
+        return droplet::drain(c, layer, edge, speed);
     }
     let icon = &layer.visual;
     let size = icon.Size()?;
@@ -60,14 +60,6 @@ pub(super) fn sink(
 
 pub(super) fn magnifies(m: &Model) -> bool {
     matches!(m.effect, Effect::Launcher { .. }) && m.key != "launcher:0"
-}
-
-/// Additional pixels above the icon at peak scale. The overlay region and the
-/// scale origin must agree even with oversized icons against a display edge.
-pub(crate) fn launcher_top(r: Rect, screen_height: f32, peak: f32) -> f32 {
-    let extra = (peak - 1.).max(0.) * r.height;
-    let below = (screen_height - r.y - r.height).max(0.);
-    (extra * 0.65).max(extra - below).min(r.y.max(0.))
 }
 
 // An exact 2:1 reduction at rest leaves room for 170% magnification and the
@@ -131,9 +123,9 @@ struct Binding {
 }
 
 impl Binding {
-    fn new(c: &Compositor) -> Result<Self> {
+    fn new(c: &Compositor, layout: LauncherLayout) -> Result<Self> {
         let inputs = c.CreatePropertySet()?;
-        inputs.InsertScalar(h!("PointerX"), 0.)?;
+        inputs.InsertScalar(h!("Pointer"), 0.)?;
         inputs.InsertScalar(h!("Strength"), 0.)?;
         inputs.InsertVector2(h!("Profile"), Vector2::new(1., 0.))?;
         let strength = c.CreateScalarKeyFrameAnimation()?;
@@ -143,8 +135,11 @@ impl Binding {
 
         // Sample the current icon centre during both island arrival and reflow.
         // Profile stores inverse reach and peak gain in composition pixels.
-        let centre = "(island.Offset.X + island.CenterPoint.X + (icon.Offset.X + icon.CenterPoint.X - island.CenterPoint.X) * island.Scale.X)";
-        let p = format!("Max(0.0, 1.0 - Abs(data.PointerX - {centre}) * data.Profile.X)");
+        let a = if layout.vertical() { "Y" } else { "X" };
+        let centre = format!(
+            "(island.Offset.{a} + island.CenterPoint.{a} + (icon.Offset.{a} + icon.CenterPoint.{a} - island.CenterPoint.{a}) * island.Scale.{a})"
+        );
+        let p = format!("Max(0.0, 1.0 - Abs(data.Pointer - {centre}) * data.Profile.X)");
         let expression = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!(
             "Vector3(1.0,1.0,1.0) + Vector3(1.0,1.0,0.0) * data.Strength * data.Profile.Y * {p} * {p} * (3.0 - 2.0 * {p})"
         )))?;
@@ -168,7 +163,7 @@ impl Binding {
 
     fn update(&self, old: State, next: State, speed: f32) -> Result<()> {
         if old.x != next.x {
-            self.inputs.InsertScalar(h!("PointerX"), next.x)?;
+            self.inputs.InsertScalar(h!("Pointer"), next.x)?;
         }
         if next.gain == 0. {
             self.inputs.StopAnimation(h!("Strength"))?;
@@ -190,6 +185,7 @@ impl Binding {
 }
 
 pub(super) struct Lens {
+    pub(super) layout: LauncherLayout,
     state: State,
     binding: Option<Binding>,
     detach: bool,
@@ -200,10 +196,11 @@ fn failed(error: &windows::core::Error) {
 }
 
 impl Lens {
-    pub(super) fn new(c: &Compositor) -> Self {
+    pub(super) fn new(c: &Compositor, layout: LauncherLayout) -> Self {
         Self {
+            layout,
             state: State::default(),
-            binding: Binding::new(c).inspect_err(failed).ok(),
+            binding: Binding::new(c, layout).inspect_err(failed).ok(),
             detach: false,
         }
     }
@@ -234,7 +231,7 @@ impl Lens {
     pub(super) fn move_to(&mut self, x: f32) {
         if self.state.inside && x.is_finite() && self.state.x != x {
             self.state.x = x;
-            self.apply(|binding| binding.inputs.InsertScalar(h!("PointerX"), x));
+            self.apply(|binding| binding.inputs.InsertScalar(h!("Pointer"), x));
         }
     }
 
@@ -253,7 +250,8 @@ impl Lens {
                 let _ = item.layer.face.StopAnimation(h!("Scale"));
             }
             let r = item.model.bounds;
-            let factor = self.state.factor((r.x + r.width * 0.5) * scale);
+            let centre = self.layout.axis(r.x + r.width * 0.5, r.y + r.height * 0.5);
+            let factor = self.state.factor(centre * scale);
             let _ = item.layer.face.SetScale(zoom(factor));
         }
         self.detach = false;
@@ -266,6 +264,7 @@ mod tests {
 
     fn input(pointer: Option<f32>) -> LauncherLens {
         LauncherLens {
+            layout: LauncherLayout::Row,
             bounds: Rect::new(0., 0., 440., 44.),
             radius: 92.,
             peak: 1.4,
@@ -276,6 +275,7 @@ mod tests {
     #[test]
     fn crossing_slots_keeps_strength_and_exit_holds_the_last_position() {
         let mut lens = Lens {
+            layout: LauncherLayout::Row,
             state: State::default(),
             binding: None,
             detach: false,
@@ -302,11 +302,11 @@ mod tests {
         let peak = 1.7;
         for y in [0., 3., 240., 553., 556.] {
             let r = Rect::new(15., y, 44., 44.);
-            let top = r.y - launcher_top(r, 600., peak);
+            let top = r.y - LauncherLayout::Row.pivot(r, 800., 600., peak).1 * (peak - 1.);
             assert!(top >= 0. && top + r.height * peak <= 600.001);
         }
         let r = Rect::new(10., 17., 26., 26.);
-        assert!((launcher_top(r, 600., 1.4) - 6.76).abs() < 0.0001);
+        assert!((LauncherLayout::Row.pivot(r, 800., 600., 1.4).1 * 0.4 - 6.76).abs() < 0.0001);
     }
 
     #[test]

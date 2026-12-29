@@ -1,12 +1,18 @@
 mod elevated;
 pub use elevated::CloseRequests;
 pub(crate) use elevated::is_elevated;
-use std::{collections::HashMap, mem::size_of, path::Path, ptr};
+use std::{
+    collections::HashMap,
+    mem::size_of,
+    path::{Component, Path, Prefix},
+    ptr,
+};
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, E_ACCESSDENIED, ERROR_INVALID_WINDOW_HANDLE, ERROR_NOT_ENOUGH_QUOTA, HWND,
-            LPARAM, NO_ERROR, POINT, RECT,
+            APPMODEL_ERROR_NO_APPLICATION, APPMODEL_ERROR_NO_PACKAGE, CloseHandle, E_ACCESSDENIED,
+            ERROR_INVALID_WINDOW_HANDLE, ERROR_NOT_ENOUGH_QUOTA, HWND, LPARAM, NO_ERROR, POINT,
+            RECT, WIN32_ERROR,
         },
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
@@ -43,6 +49,8 @@ pub struct Window {
     pub id: isize,
     pub title: String,
     pub app: String,
+    catalog_icon: isize,
+    pub(crate) desktop_program: bool,
     pub maximized: bool,
     coverage: Coverage,
     pub foreground: bool,
@@ -160,14 +168,28 @@ fn caption(hwnd: HWND) -> Option<String> {
     (!title.trim().is_empty()).then_some(title)
 }
 
-fn app_name(id: u32) -> Option<String> {
+fn desktop_program(path: &Path, status: WIN32_ERROR) -> bool {
+    // The window scanner only checks syntax. The action worker performs full
+    // local drive, directory, reparse point and file checks on selection.
+    matches!(
+        status,
+        APPMODEL_ERROR_NO_APPLICATION | APPMODEL_ERROR_NO_PACKAGE
+    ) && path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        && path.is_absolute()
+        && matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_)))
+}
+
+fn process_details(id: u32) -> Option<(String, Option<String>, bool)> {
     let mut path = [0u16; 1024];
     let mut len = path.len() as u32;
     let mut model = [0u16; 256];
     let mut model_len = model.len() as u32;
     // SAFETY: Only query permission is requested. Close the non-inheritable
     // handle after the bounded copy, including on a query failure.
-    let packaged = unsafe {
+    let status = unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id).ok()?;
         let result = QueryFullProcessImageNameW(
             process,
@@ -179,13 +201,50 @@ fn app_name(id: u32) -> Option<String> {
             GetApplicationUserModelId(process, &mut model_len, Some(PWSTR(model.as_mut_ptr())));
         let _ = CloseHandle(process);
         result.ok()?;
-        status == NO_ERROR
+        status
     };
-    let package = packaged
+    let package = (status == NO_ERROR)
         .then(|| String::from_utf16_lossy(model.split(|&c| c == 0).next().unwrap_or_default()));
-    let name = String::from_utf16_lossy(path.get(..len as usize)?);
-    crate::catalog::window_label(&name, package.as_deref())
-        .or_else(|| Some(Path::new(&name).file_stem()?.to_str()?.to_owned()))
+    let image = String::from_utf16(path.get(..len as usize)?).ok()?;
+    let program = desktop_program(Path::new(&image), status);
+    Some((image, package, program))
+}
+
+fn app_name(id: u32) -> Option<(String, bool, isize)> {
+    let (image, package, program) = process_details(id)?;
+    if let Some((label, icon)) = crate::catalog::window_app(&image, package.as_deref()) {
+        return Some((label, program, icon));
+    }
+    let label = Path::new(&image).file_stem()?.to_str()?.to_owned();
+    Some((label, program, 0))
+}
+
+// Legacy packaged windows share a frame host. Read identity from its direct
+// CoreWindow child. All DWM, focus, close and ownership checks stay on the frame.
+fn app_process(frame: HWND, owner: u32) -> u32 {
+    let mut class = [0u16; 32];
+    // SAFETY: These queries borrow both HWNDs. Only the process identifier
+    // is used, for read-only application discovery on the observation worker.
+    unsafe {
+        let length = GetClassNameW(frame, &mut class) as usize;
+        if class[..length]
+            .iter()
+            .copied()
+            .eq("ApplicationFrameWindow".encode_utf16())
+            && let Ok(child) = FindWindowExW(
+                Some(frame),
+                None,
+                windows::core::w!("Windows.UI.Core.CoreWindow"),
+                None,
+            )
+        {
+            let mut pid = 0;
+            if GetWindowThreadProcessId(child, Some(&mut pid)) != 0 && pid != 0 {
+                return pid;
+            }
+        }
+    }
+    owner
 }
 
 /// Keep one apartment and manager on the observation worker. Membership itself
@@ -271,10 +330,15 @@ fn process_label(
     labels: &mut HashMap<u32, usize>,
     windows: &[Window],
     pid: u32,
-    resolve: impl FnOnce(u32) -> Option<String>,
-) -> Option<String> {
+    resolve: impl FnOnce(u32) -> Option<(String, bool, isize)>,
+) -> Option<(String, bool, isize)> {
     if let Some(&index) = labels.get(&pid) {
-        return Some(windows[index].app.clone());
+        let window = &windows[index];
+        return Some((
+            window.app.clone(),
+            window.desktop_program,
+            window.catalog_icon,
+        ));
     }
     let name = resolve(pid)?;
     labels.insert(pid, windows.len());
@@ -310,8 +374,9 @@ fn enumerate(
             continue;
         };
         let Some(title) = caption(hwnd) else { continue };
-        let app = process_label(labels, &windows, owner.process, app_name)
-            .unwrap_or_else(|| title.clone());
+        let pid = app_process(hwnd, owner.process);
+        let (app, desktop_program, catalog_icon) = process_label(labels, &windows, pid, app_name)
+            .unwrap_or_else(|| (title.clone(), false, 0));
         let mut window = Window {
             id: hwnd.0 as isize,
             title,
@@ -321,6 +386,8 @@ fn enumerate(
             secondary: None,
             display: None,
             app,
+            catalog_icon,
+            desktop_program: desktop_program && pid == owner.process,
             owner,
         };
         window.read_placement(hwnd, multiple);
@@ -331,11 +398,28 @@ fn enumerate(
 }
 
 impl Window {
+    /// Never put a title fallback into saved launch history. A verified app
+    /// such as Calculator can legitimately have the same name and caption.
+    pub fn has_app_name(&self) -> bool {
+        self.catalog_icon < 0 || self.app != self.title
+    }
+
+    /// Artwork only. Live thumbnails and actions must always use the actual HWND.
+    pub fn icon_id(&self) -> isize {
+        if self.catalog_icon < 0 {
+            self.catalog_icon
+        } else {
+            self.id
+        }
+    }
+
     #[cfg(any(test, feature = "offscreen-fixtures"))]
     pub fn fixture() -> Self {
         Self {
             id: 7,
             app: "Player".into(),
+            catalog_icon: 0,
+            desktop_program: true,
             title: "Track 1".into(),
             maximized: false,
             coverage: Coverage::Clear,
@@ -418,6 +502,16 @@ impl Window {
 
     fn validated(&self) -> Option<HWND> {
         self.checked_target().ok()?
+    }
+
+    /// Resolve the current owner on the action worker. A caption or a display
+    /// name, even a unique match in the catalogue, cannot authorise a launch.
+    pub(crate) fn program_path(&self) -> Option<String> {
+        if current_window_owner(HWND(self.id as *mut _)) != Some(self.owner) {
+            return None;
+        }
+        let (image, _, program) = process_details(self.owner.process)?;
+        (program && self.still_current()).then_some(image)
     }
 }
 
@@ -776,6 +870,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_known_desktop_images_are_program_menu_candidates() {
+        let plain = APPMODEL_ERROR_NO_APPLICATION;
+        let path = Path::new(r"C:\Program Files\Tool.EXE");
+        assert!(desktop_program(path, plain));
+        assert!(!desktop_program(path, NO_ERROR));
+        assert!(!desktop_program(path, ERROR_INVALID_WINDOW_HANDLE));
+        for image in [
+            r"tool.exe",
+            r"C:tool.exe",
+            r"C:\tool.exe --option",
+            r"C:\link.lnk",
+            r"\\host\share\tool.exe",
+            r"\\?\C:\tool.exe",
+        ] {
+            assert!(!desktop_program(Path::new(image), plain), "{image}");
+        }
+    }
+
+    #[test]
     fn close_distinguishes_stale_denied_and_queued_without_touching_windows() {
         let stale = queue_close(Ok(None), |_| panic!(), || panic!()).unwrap_err();
         assert!(stale.contains("changed"));
@@ -903,12 +1016,27 @@ mod tests {
     }
 
     #[test]
+    fn title_only_fallback_is_excluded_from_history_until_identity_is_known() {
+        let mut window = Window::fixture();
+        assert!(window.has_app_name());
+        window.title.clone_from(&window.app);
+        assert!(!window.has_app_name());
+        window.catalog_icon = -2;
+        assert!(window.has_app_name());
+    }
+
+    #[test]
     fn process_labels_share_only_successful_results_in_one_snapshot() {
         let mut labels = HashMap::new();
         assert!(process_label(&mut labels, &[], 1, |_| None).is_none());
-        let app = process_label(&mut labels, &[], 1, |_| Some("Player".into()));
-        assert_eq!(app.as_deref(), Some("Player"));
-        let windows = [Window::fixture()];
+        let app = process_label(&mut labels, &[], 1, |_| Some(("Player".into(), true, -4)));
+        assert_eq!(app, Some(("Player".into(), true, -4)));
+        let mut window = Window::fixture();
+        assert_eq!(window.icon_id(), window.id);
+        window.catalog_icon = -4;
+        assert_eq!(window.icon_id(), -4);
+        assert_eq!(window.id, 7);
+        let windows = [window];
         assert_eq!(
             process_label(&mut labels, &windows, 1, |_| unreachable!()),
             app

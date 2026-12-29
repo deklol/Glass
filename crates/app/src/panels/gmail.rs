@@ -31,7 +31,14 @@ pub fn pill(d: &Desktop, v: &mut View, r: Rect, inset: f32) {
         None if d.cfg.enabled("gmailLink") => "—".into(),
         None => "Gmail".into(),
     };
-    let disc = draw_pill(v, r, inset, label);
+    let disc = if r.width < 72. {
+        let disc = r.at((r.width - 24.) * 0.5, 9., 24., 24.);
+        logo(v, disc, 4.);
+        v.center(r.at(4., 36., r.width - 8., 16.), label, 11., v.ink, true);
+        disc
+    } else {
+        draw_pill(v, r, inset, label)
+    };
     let unseen = d.gmail.unseen();
     if unseen {
         let badge = disc.at(disc.width - 9., -2., 12., 12.);

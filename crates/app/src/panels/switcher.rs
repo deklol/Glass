@@ -1,6 +1,7 @@
 use crate::{desktop::Desktop, settings::Settings};
 use glass_platform::sources::{Track, Window, is_spotify};
 use glass_ui::view::{Backdrop, Effect, Rect, SwitchGrid, View};
+use std::cell::RefCell;
 
 pub(crate) const ASPECT: f32 = 1.76;
 const HEADER: f32 = 32. + 12.;
@@ -12,9 +13,16 @@ fn tile_gap(screen: f32) -> f32 {
     if screen <= 680. { 4. } else { 8. }
 }
 
-pub fn filtered(d: &Desktop) -> impl Iterator<Item = &Window> {
-    matching(&d.windows, &d.query)
+#[derive(Default)]
+struct Matches {
+    query: String,
+    indices: Vec<usize>,
 }
+
+// Host::switch_target can be called after an edit but before a draw. It only
+// borrows Desktop, so populate the same index lazily for every consumer.
+#[derive(Default)]
+pub(crate) struct Filter(RefCell<Matches>);
 
 fn matches_query(app: &str, title: &str, query: &str, text: &mut String) -> bool {
     if query.is_empty() {
@@ -32,22 +40,50 @@ fn matches_query(app: &str, title: &str, query: &str, text: &mut String) -> bool
     }
 }
 
-pub fn matching<'a>(
-    windows: &'a [Window],
-    query: &str,
-) -> impl Iterator<Item = &'a Window> + use<'a> {
-    let query = query.to_lowercase();
-    let mut text = String::new();
-    windows
-        .iter()
-        .filter(move |w| matches_query(&w.app, &w.title, &query, &mut text))
+fn indices(d: &Desktop) -> impl ExactSizeIterator<Item = usize> + '_ {
+    let cache = &d.switch_filter.0;
+    let matches = if d.query.is_empty() {
+        None
+    } else {
+        if cache.borrow().query != d.query {
+            let query = d.query.to_lowercase();
+            let mut text = String::new();
+            let mut result = cache.borrow_mut();
+            result.query.clone_from(&d.query);
+            result.indices.clear();
+            result
+                .indices
+                .extend(d.windows.iter().enumerate().filter_map(|(i, w)| {
+                    matches_query(&w.app, &w.title, &query, &mut text).then_some(i)
+                }));
+        }
+        Some(cache.borrow())
+    };
+    let len = matches
+        .as_ref()
+        .map_or(d.windows.len(), |m| m.indices.len());
+    (0..len).map(move |i| matches.as_ref().map_or(i, |m| m.indices[i]))
+}
+
+pub fn filtered(d: &Desktop) -> impl ExactSizeIterator<Item = &Window> {
+    indices(d).map(|index| &d.windows[index])
 }
 
 pub fn count(d: &Desktop) -> usize {
-    if d.query.is_empty() {
-        d.windows.len()
-    } else {
-        filtered(d).count()
+    indices(d).len()
+}
+
+pub(crate) fn replace_windows(d: &mut Desktop, windows: Vec<Window>) {
+    let selected = d.selected;
+    let previous_index = indices(d).nth(selected);
+    let previous = std::mem::replace(&mut d.windows, windows);
+    d.switch_filter = Filter::default();
+    // A title may change without changing the target. A reused HWND may not.
+    d.selected = previous_index
+        .and_then(|i| filtered(d).position(|other| previous[i].same_target(other)))
+        .unwrap_or_else(|| selected.min(count(d).saturating_sub(1)));
+    if selected != d.selected {
+        d.scroll = scroll_to_selected(d);
     }
 }
 
@@ -222,7 +258,7 @@ fn thumbnail(v: &mut View, window: &Window, r: Rect, clip: Rect) {
     let top = ((r.height - side - 22.) / 2.).max(0.);
     v.app_icon(
         r.at((r.width - side) / 2., top, side, side),
-        window.id,
+        window.icon_id(),
         &window.app,
     );
     v.center(
@@ -288,7 +324,7 @@ fn draw_tile(
         );
         end -= 24. + gap;
     }
-    v.app_icon(r.at(11., 10., 20., 20.), id, &window.app);
+    v.app_icon(r.at(11., 10., 20., 20.), window.icon_id(), &window.app);
     v.text(
         r.at(title_x, 4., end - title_x, 32.),
         &window.title,
@@ -351,7 +387,7 @@ pub fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
 
     v.clip(Some(area));
     let mut selected = None;
-    for (index, window) in matching(&d.windows, &d.query).enumerate() {
+    for (index, window) in filtered(d).enumerate() {
         let tile = grid.tile(area, index, d.scroll);
         if tile.y >= area.y + area.height {
             break;
@@ -496,7 +532,7 @@ pub(crate) fn preview_card(preview: Rect, strip: Rect) -> Rect {
 
 fn draw_preview(v: &mut View, window: &Window, card: Rect, strip: Rect) {
     let id = window.id;
-    v.app_icon(card.at(10., 13.5, 17., 17.), id, &window.app);
+    v.app_icon(card.at(10., 13.5, 17., 17.), window.icon_id(), &window.app);
     v.text(
         card.at(35., 6., card.width - 85., 32.),
         &window.title,
@@ -591,6 +627,22 @@ pub fn tooltip(d: &Desktop, v: &mut View) {
     else {
         return;
     };
+    let rail = d
+        .panel_rect("apps")
+        .filter(|_| crate::bar::themes::vertical(&d.cfg));
+    let available = rail.map_or(v.width, |r| {
+        (v.width - r.width - r.x.min(v.width - r.x - r.width) - 18.).max(90.)
+    });
+    let position = |popup| {
+        rail.map_or(popup, |r| {
+            crate::bar::themes::beside(
+                (v.width, v.height),
+                r,
+                anchor.y + anchor.height * 0.5,
+                popup,
+            )
+        })
+    };
     let Some(window) = d.windows.iter().find(|w| w.id == id) else {
         if !d.cfg.enabled("labels") {
             return;
@@ -604,7 +656,7 @@ pub fn tooltip(d: &Desktop, v: &mut View) {
         } else {
             return;
         };
-        let r = tip_bounds(v.width, anchor, title, false, false);
+        let r = position(tip_bounds(available, anchor, title, false, false));
         tip_background(d, v, id, r, 14.);
         v.center(r.inset(2.), title, 12.5, v.ink, false);
         return;
@@ -626,13 +678,14 @@ pub fn tooltip(d: &Desktop, v: &mut View) {
     }
 
     let group = crate::bar::preview_group(d, &d.windows, &window.app);
-    let strip = PreviewStrip::new(
-        v.width,
+    let mut strip = PreviewStrip::new(
+        available,
         anchor,
         group.clone().count().max(1),
         d.tip_page,
         track.is_some(),
     );
+    strip.bounds = position(strip.bounds);
     let mut cards = group.skip(strip.page * strip.capacity).take(strip.capacity);
     // A live-only pin can point at one off-display window with no local group.
     let first = cards.next().unwrap_or(window);
@@ -742,6 +795,83 @@ mod tests {
         assert!(!matches_query("App", "New Tab", "other", &mut text));
         assert!(matches_query("Player", "Épisode", "épisode", &mut text));
         assert!(!matches_query("App", "Tab", "épisode", &mut text));
+    }
+
+    #[test]
+    fn filtering_before_draw_keeps_navigation_grid_and_preview_targets_together() {
+        use glass_platform::Host;
+        use glass_ui::view::{Event, Key};
+
+        let mut d = Desktop::new();
+        d.size = (1200., 800.);
+        d.windows = ["Other", "Épisode 1", "Épisode 2"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, title)| {
+                let mut w = Window::fixture();
+                w.id = (i + 1) as isize;
+                w.title = title.into();
+                w
+            })
+            .collect();
+        d.open("switch");
+        d.selected = 0;
+        d.query = "PLAYER É".into();
+        assert_eq!(d.switch_target().unwrap().id, 2);
+        let (width, height) = size(&d, d.size.0);
+        assert_eq!(width, nominal_width(2));
+        d.input(Event::Key(Key::Right, false, false));
+        assert_eq!(d.switch_target().unwrap().id, 3);
+        for motion in [true, false] {
+            let mut v = View::new(1200., 800., (-1., -1.), motion);
+            let area = Rect::new(0., 0., width, height);
+            v.layer("panel:switch", area);
+            draw(&mut d, &mut v, area);
+            assert_eq!(v.switch_grid.is_some(), motion);
+            if let Some(grid) = v.switch_grid {
+                assert_eq!((grid.count, grid.selected), (2, 1));
+            }
+            assert_eq!(v.previews.len(), 2);
+            assert_eq!(v.previews[1].window, 3);
+            assert_eq!(v.previews[1].owner, d.windows[2].preview_identity());
+            assert!(v.hits.iter().any(|h| h.action == "activate:3"));
+        }
+        let mut next = d.windows.clone();
+        next.swap(0, 2);
+        next[0].title = "Épisode 3".into();
+        replace_windows(&mut d, next);
+        assert_eq!(d.selected, 0);
+        assert_eq!(d.switch_target().unwrap().id, 3);
+        d.query = " Épisode 1".into();
+        assert_eq!(d.switch_target().unwrap().id, 2);
+        d.query = "  Épisode 1".into();
+        assert!(d.switch_target().is_none());
+        d.query.clear();
+        assert_eq!(count(&d), 3);
+        d.open("");
+        assert!(d.switch_filter.0.borrow().indices.is_empty());
+    }
+
+    #[test]
+    fn switcher_rechecks_changed_titles_and_releases_missing_targets() {
+        use glass_platform::Host;
+
+        let mut d = Desktop::new();
+        d.windows = vec![Window::fixture()];
+        d.open("switch");
+        d.query = "track".into();
+        assert!(d.switch_target().is_some());
+        let mut next = Window::fixture();
+        next.title = "Different".into();
+        replace_windows(&mut d, vec![next]);
+        assert!(d.switch_target().is_none());
+        replace_windows(&mut d, vec![Window::fixture()]);
+        let current = filtered(&d);
+        assert_eq!(count(&d), 1);
+        assert_eq!(current.len(), 1);
+        drop(current);
+        replace_windows(&mut d, Vec::new());
+        assert!(d.switch_target().is_none());
     }
 
     #[test]

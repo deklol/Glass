@@ -1,9 +1,11 @@
+mod accounts;
 use super::walls;
 use crate::{
     bar::start_icon::draw as mark,
     desktop::Desktop,
     settings::{Draft, Kind, PAGES, Row, Settings, colour_field, colours},
 };
+pub(crate) use accounts::Account;
 use glass_platform::updates::{Request, Status as Update};
 use glass_platform::{alerts::Status, startup::Status as Startup};
 use glass_ui::{
@@ -111,7 +113,7 @@ fn update_rows(rows: &mut Vec<Row>, index: usize, status: Update) {
         Update::Ready | Update::SetupOpened | Update::SetupUnavailable => return,
         Update::Pending(request) => {
             rows[index].unavailable = Some(match request {
-                Request::Manage => "Checking your signed setup kit…",
+                Request::Manage => "Verifying Glass Setup…",
                 Request::Check => "Checking GitHub…",
                 Request::Stage => "Downloading and verifying the signed kit…",
                 Request::Apply { .. } => "Verifying recovery and preparing to restart Glass…",
@@ -158,12 +160,12 @@ fn startup_row(status: Startup) -> Row {
 fn removal_rows(via_setup: bool) -> [Row; 5] {
     let (note, exit) = if via_setup {
         (
-            "Open the signed setup kit to restore the Windows taskbar and review removal. Setup backs up settings and checks administrator close permission. If the kit is unavailable, exit Glass and open GlassSetup.exe from this version’s original download.",
-            action_row("exitForSetup", "Exit to use Glass Setup"),
+            "Disconnect accounts first to clear local access. Setup checks administrator close permission and saves a backup. Glass stays open until you confirm uninstall. If Setup is unavailable, open the matching GlassSetup.exe. Codex hooks, certificate trust and provider permissions remain.",
+            action_row("exitForSetup", "Exit without uninstalling"),
         )
     } else {
         (
-            "Open the signed setup kit to restore the Windows taskbar and review removal with a backup. You can also remove Glass through Installed apps, which may erase your notes and settings. Separate Codex hooks stay installed.",
+            "Disconnect accounts first to clear local access. Exit restores the Windows taskbar. Setup keeps a private backup. Installed apps may erase notes and settings without a backup. Existing backups, separate Codex hooks, certificate trust and provider grants remain.",
             action_row("confirmRemoval", "Open Installed apps"),
         )
     };
@@ -177,7 +179,7 @@ fn removal_rows(via_setup: bool) -> [Row; 5] {
             ..action_row("", note)
         },
         action_row("cancelRemoval", "Keep Glass running"),
-        action_row("manageSetup", "Exit and review removal with a backup"),
+        action_row("manageSetup", "Review uninstall with a backup"),
         exit,
     ]
 }
@@ -205,6 +207,9 @@ impl Search {
             let mut group = page.to_string();
             let mut shown = false;
             let mut rows = session.rows(cfg, i);
+            if *page == "Accounts" {
+                rows.splice(0..0, accounts::search_rows());
+            }
             if *page == "Pills" {
                 for id in crate::settings::ISLANDS
                     .into_iter()
@@ -429,6 +434,25 @@ fn header(v: &mut View, head: Rect, title: &str, query: &str) {
 }
 
 pub fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
+    let session = Session {
+        desktop: glass_platform::guardian::supervised_desktop(),
+        writable: d.writable,
+        reduced_motion: d.reduced_motion,
+        tray: d.tray_count() > 0,
+        samples: !d.samples.is_empty(),
+        alerts: d.alerts.status(),
+        startup: d.sign_in.status(),
+        update: d.updates.status(),
+    };
+    draw_session(d, v, r, session);
+}
+
+#[cfg(test)]
+pub(crate) fn draw_installed_settings(d: &mut Desktop, v: &mut View, r: Rect) {
+    draw_session(d, v, r, tests::SESSION);
+}
+
+fn draw_session(d: &mut Desktop, v: &mut View, r: Rect, session: Session) {
     d.nav_scroll = d.nav_scroll.clamp(0., nav_limit(r.height));
     let query = d.query.trim();
     let browsing = query.is_empty();
@@ -453,23 +477,15 @@ pub fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
         &d.query,
     );
     let viewport = head.at(0., 48., head.width - 10., r.height - 78.);
-    let session = Session {
-        desktop: glass_platform::guardian::supervised_desktop(),
-        writable: d.writable,
-        reduced_motion: d.reduced_motion,
-        tray: d.tray_count() > 0,
-        samples: !d.samples.is_empty(),
-        alerts: d.alerts.status(),
-        startup: d.sign_in.status(),
-        update: d.updates.status(),
-    };
     let page;
     let review;
     let rows: &[Row] = if d.review_removal {
         review = removal_rows(d.remove_via_setup);
         &review
     } else if browsing {
-        page = if let Some(id) = d.selected_pill {
+        page = if PAGES[d.page] == "Accounts" {
+            accounts::rows(d, session)
+        } else if let Some(id) = d.selected_pill {
             d.cfg.pill_rows(id)
         } else if let Some(key) = d.selected_display.as_deref() {
             d.cfg.display_rows(key, session.tray)
@@ -568,6 +584,9 @@ fn hint(row: &Row) -> Option<&'static str> {
         "reset" => "Restores bar layout and colours. Keeps notes, pins and imported pills.",
         "unifiedOpacity" => "Turn off to restore individual settings.",
         "floating" => "Keep neighbouring pills still when a panel opens.",
+        "position" => {
+            "Move the bar to any screen edge. Mac and Linux keep a separate menu at the top."
+        }
         "hide" => "When in the way hides the bar when any window is maximised.",
         "equal" => "Keep every group at the same height",
         "pillWidth" => "Zero fits the contents",
@@ -604,7 +623,7 @@ fn hint(row: &Row) -> Option<&'static str> {
             "Start with CPU, apps, media, voice and time. Use Pills to add more. Hover the clock for tray access and the media image for volume."
         }
         "mediaImage" => {
-            "Use the playing app’s icon or its artwork. Glass falls back to whichever is available."
+            "Automatic favours album artwork for Spotify and shows the source app for other players. Compact Afterglow favours artwork for all players."
         }
         "mediaProgress" => {
             "Fill the play button as the song or video advances. Live streams with no duration stay plain."
@@ -737,7 +756,11 @@ impl<'a> Line<'a> {
                         }
                     } else {
                         (segment_width(item, compact, swatches)
-                            + if row.key == "palette" { 17. } else { 0. })
+                            + match row.key.as_str() {
+                                "palette" => 17.,
+                                "theme" => 29.,
+                                _ => 0.,
+                            })
                         .min(room - 6.)
                     };
                     let new_row = icons && index >= 5 && (index - 5).is_multiple_of(columns);
@@ -966,6 +989,20 @@ fn choice(v: &mut View, r: Rect, line: &Line<'_>, cfg: &Settings, items: &[&str]
                 let x = ((face.width - size) * 0.5).floor();
                 let y = ((face.height - size) * 0.5).floor();
                 mark(v, face.at(x, y, size, size), item);
+            } else if key == "theme" {
+                let (surface, accent) = colours::theme_sample(item, v.system_light);
+                let sample = face.at(7., (face.height - 14.) * 0.5, 21., 14.);
+                v.rect(sample, 5., surface, 1.);
+                v.outline(sample.inset(0.5), 4.5, v.ink, 0.32, 1.);
+                v.rect(sample.at(4., 4., 6., 6.), 3., accent, 1.);
+                v.rect(sample.at(12., 6., 5., 2.), 1., accent, 0.8);
+                v.center(
+                    face.at(29., 0., face.width - 29., face.height),
+                    *item,
+                    12.5,
+                    ink,
+                    false,
+                );
             } else if key == "palette" {
                 let shade = colours::sample(cfg, item, v.system_light);
                 v.rect(
@@ -982,7 +1019,18 @@ fn choice(v: &mut View, r: Rect, line: &Line<'_>, cfg: &Settings, items: &[&str]
                     false,
                 );
             } else {
-                v.center(face, *item, 12.5, ink, false);
+                let label = if (key == "align" || key.ends_with(".align"))
+                    && crate::bar::themes::vertical(cfg)
+                {
+                    match *item {
+                        "Left" => "Top",
+                        "Right" => "Bottom",
+                        other => other,
+                    }
+                } else {
+                    *item
+                };
+                v.center(face, label, 12.5, ink, false);
             }
         }
     }
@@ -1236,7 +1284,10 @@ fn draw_rows(
     let mut iter = rows.iter().filter(|r| !wallpaper(r)).peekable();
     while let Some(row) = iter.next() {
         let next = iter.next_if(|other| {
-            row.kind == Kind::Action && other.kind == Kind::Action && row.label == other.label
+            row.kind == Kind::Action
+                && other.kind == Kind::Action
+                && (row.label == other.label
+                    || row.key == "author:github" && other.key == "author:website")
         });
         let mut line = Line::new(row, next, viewport.width, compact);
         if lines.is_empty() && row.kind == Kind::Heading && row.label != "Glass" {
@@ -1312,7 +1363,7 @@ mod tests {
     use super::*;
     use glass_ui::view::Paint;
 
-    const SESSION: Session = Session {
+    pub(super) const SESSION: Session = Session {
         desktop: true,
         writable: true,
         reduced_motion: false,
@@ -1410,6 +1461,107 @@ mod tests {
     }
 
     #[test]
+    fn guided_setup_only_offers_authorisation_after_explicit_configuration() {
+        let mut d = Desktop::new();
+        d.cfg.toggle("manualClients");
+        d.open_accounts(None);
+        let home = accounts::rows(&d, SESSION);
+        assert!(home.iter().any(|r| r.key == "accountDone"));
+        assert!(
+            !home
+                .iter()
+                .any(|r| r.kind == Kind::Text && r.key != "githubUser")
+        );
+        for (name, id, key, connect, link, remove) in [
+            (
+                "spotify",
+                "0123456789abcdef0123456789abcdef",
+                "spotifyApp",
+                "accounts:library",
+                "spotifyLink",
+                "accounts:disconnect",
+            ),
+            (
+                "discord",
+                "123456789012345678",
+                "discordApp",
+                "discord:connect",
+                "discordLink",
+                "discord:unlink",
+            ),
+            (
+                "gmail",
+                "123456789012-example.apps.googleusercontent.com",
+                "gmailApp",
+                "gmail:connect",
+                "gmailLink",
+                "gmail:disconnect",
+            ),
+        ] {
+            let service = Account::parse(name).unwrap();
+            assert!(
+                home.iter()
+                    .any(|r| r.key == format!("setupAccount:{name}") && r.button() == "Set up")
+            );
+            d.open_accounts(Some(service));
+            if name == "gmail" {
+                let disabled = accounts::rows(&d, SESSION);
+                assert!(!disabled.iter().any(|r| r.key == connect));
+                assert!(disabled.iter().any(|r| r.key == "accountDone"));
+                d.cfg.toggle("plugin.gmail");
+            }
+            let before = accounts::rows(&d, SESSION);
+            assert_eq!(before.first().unwrap().button(), "Back");
+            assert_eq!(before.last().unwrap().button(), "Done");
+            assert!(before.iter().any(|r| r.key == key));
+            assert!(
+                before
+                    .iter()
+                    .any(|r| r.key == connect && r.unavailable.is_some())
+            );
+            assert!(before.iter().any(|r| r.key == format!("accounts:{name}")));
+            assert!(!d.cfg.enabled(link));
+            d.cfg.set_text(key, id);
+            let configured = accounts::rows(&d, SESSION);
+            assert!(
+                configured
+                    .iter()
+                    .any(|r| r.label == "1. Check your public app ID")
+            );
+            assert!(
+                configured
+                    .iter()
+                    .any(|r| r.key == connect && r.unavailable.is_none())
+            );
+            let read_only = Session {
+                writable: false,
+                ..SESSION
+            };
+            assert!(
+                accounts::rows(&d, read_only)
+                    .iter()
+                    .any(|r| r.key == connect && r.unavailable.is_some())
+            );
+            d.cfg.toggle(link);
+            d.cfg.toggle(&format!("plugin.{name}"));
+            let paused = accounts::rows(&d, SESSION);
+            assert!(
+                paused
+                    .iter()
+                    .any(|r| r.key == remove && r.unavailable.is_none())
+            );
+            assert!(!paused.iter().any(|r| r.key == key));
+            assert!(
+                paused
+                    .iter()
+                    .all(|r| r.kind != Kind::Action || !r.button().is_empty())
+            );
+        }
+        assert_eq!(Account::parse("other"), None);
+        assert!(!d.discord.pending() && !d.player.spotify.busy() && !d.gmail.busy());
+    }
+
+    #[test]
     fn startup_uses_windows_state_and_remove_requires_separate_review() {
         let cfg = Settings::default();
         let mut search = Search::default();
@@ -1465,6 +1617,8 @@ mod tests {
         assert_eq!(rows[4].button(), "Exit and open");
         let managed = removal_rows(true);
         assert!(managed[1].label.contains("GlassSetup.exe"));
+        assert!(managed[1].label.contains("stays open"));
+        assert!(!managed[3].label.contains("Exit"));
         assert_eq!(managed[3].button(), "Open setup");
         assert_eq!(managed[4].button(), "Exit Glass");
     }
@@ -1553,6 +1707,9 @@ mod tests {
         let cfg = Settings::default();
         let mut search = Search::default();
         for (query, key) in [
+            ("Spotify setup", "setupAccount:spotify"),
+            ("Gmail setup", "setupAccount:gmail"),
+            ("Discord setup", "setupAccount:discord"),
             ("gEnErAl monday", "monday"),
             ("motion Snappy", "speed"),
             ("shortcuts Alt+Tab", "altKey"),

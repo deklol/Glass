@@ -1,7 +1,7 @@
 use crate::{
     desktop::{Desktop, Pins, Press, Shot},
     drag::{Drag, Source},
-    panels::{filtered, mixer, player, preferences, start, switcher},
+    panels::{menu, mixer, player, preferences, start, switcher},
     settings::PAGES,
 };
 use glass_platform::{
@@ -146,6 +146,11 @@ fn text_target(action: &str) -> bool {
 }
 
 impl Desktop {
+    pub(crate) fn open_accounts(&mut self, account: Option<preferences::Account>) {
+        self.command("settings:Accounts");
+        self.selected_account = account;
+    }
+
     pub(crate) fn command_focused(&self) -> bool {
         self.focus
             .and_then(|i| self.actions.get(i))
@@ -163,6 +168,8 @@ impl Desktop {
             self.toast.take_if(|(title, ..)| *title == "Gmail");
         }
         self.review_removal = false;
+        self.welcome_open = false;
+        self.selected_account = None;
         self.selected_pill = None;
         self.selected_display = None;
         if !cfg!(test) && panel == "settings" && self.panel != panel {
@@ -219,6 +226,8 @@ impl Desktop {
         self.clip_history = (panel == "history")
             .then(|| Box::new(crate::panels::history::History::open(&self.cfg)));
         self.settings_search = Default::default();
+        self.start_search = Default::default();
+        self.switch_filter = Default::default();
         self.chatgpt
             .sync(&self.cfg, panel, false, self.codex_running);
         if panel == "clips" {
@@ -625,7 +634,7 @@ impl Desktop {
 
     pub(crate) fn window_activated(&mut self, id: isize) {
         if let Some(window) = self.windows.iter().find(|window| window.id == id)
-            && window.app != window.title
+            && window.has_app_name()
         {
             self.widgets.launched(&window.app);
             self.changed = true;
@@ -681,6 +690,10 @@ impl Desktop {
         let (key, arg) = action.split_once(':').unwrap_or((action, ""));
         let index = arg.parse::<usize>().ok();
         match key {
+            "menuStart" | "menuSearch" | "menuClips" => {
+                self.open(if key == "menuClips" { "clips" } else { "start" });
+                self.panel_source = Some("menubar");
+            }
             "close" => self.open(""),
             "hiddenIcons" => {
                 if self.panel == "overflow" {
@@ -776,7 +789,7 @@ impl Desktop {
                 if matches!(self.updates.status(), Status::Pending(_)) {
                     self.banner("Wait for the current update check to finish.");
                 } else {
-                    self.banner("Checking your signed setup kit…");
+                    self.banner("Verifying Glass Setup…");
                     self.updates.start(Request::Manage);
                 }
             }
@@ -794,7 +807,11 @@ impl Desktop {
                     && self.panel == "settings"
                     && glass_platform::packaged() == Some(true) =>
             {
-                if catalog::system_page("system:installed") {
+                if sources::CloseRequests::needs_setup_for_removal() {
+                    self.remove_via_setup = true;
+                    self.review_removal = true;
+                    self.banner("Use Glass Setup to check administrator close permission.");
+                } else if catalog::system_page("system:installed") {
                     self.quit = true;
                 } else {
                     glass_platform::diagnostics::failure("settings.installed", 0);
@@ -832,8 +849,25 @@ impl Desktop {
                 self.open(if self.panel == key { "" } else { key });
             }
             "gaming" => self.changed |= self.gaming.command(arg, &self.cfg),
+            "setupAccount" | "manageAccount" if self.panel == "settings" => {
+                if let Some(account) = preferences::Account::parse(arg) {
+                    self.open_accounts(Some(account));
+                }
+            }
+            "accountBack" if self.panel == "settings" => self.open_accounts(None),
+            "accountDone" if self.panel == "settings" => self.open(""),
             "openGmail" if self.cfg.pill_active("gmail") => {
                 self.open(if self.panel == "gmail" { "" } else { "gmail" });
+            }
+            "gmail" if arg == "cancel" && self.panel == "settings" => {
+                if self.gmail.interactive() && !self.cfg.enabled("gmailLink") {
+                    match self.gmail_action("disconnect") {
+                        Ok(()) => {
+                            self.banner("Gmail sign-in stopped. You can close the browser tab.")
+                        }
+                        Err(reason) => self.banner(reason),
+                    }
+                }
             }
             "gmail" if matches!(self.panel.as_str(), "settings" | "gmail") => {
                 if let Err(reason) = self.gmail_action(arg) {
@@ -854,12 +888,38 @@ impl Desktop {
                     {
                         self.banner("Open docs/accounts.html from the Glass release.");
                     }
+                    "cancel" if self.panel == "settings" && self.player.spotify.authorizing() => {
+                        if let Err(reason) = self.player.spotify.cancel_sign_in() {
+                            self.banner(reason);
+                        }
+                    }
                     "disconnect" if self.panel == "settings" => match self.disconnect_spotify() {
                         Ok(()) => self.banner("Spotify disconnected on this PC."),
                         Err(reason) => self.banner(reason),
                     },
                     "library" if !self.cfg.enabled(crate::plugins::SPOTIFY.key) => {
                         self.banner("Enable Spotify in Plugins first.")
+                    }
+                    "library"
+                        if self.panel == "settings"
+                            && (self.selected_account == Some(preferences::Account::Spotify)
+                                || self.cfg.default_client("spotifyApp").is_some())
+                            && !self.cfg.enabled("spotifyLink")
+                            && !self.player.spotify.connected() =>
+                    {
+                        if self.selected_account != Some(preferences::Account::Spotify) {
+                            self.open_accounts(Some(preferences::Account::Spotify));
+                        }
+                        if self.player.spotify.busy() {
+                            return;
+                        }
+                        if !self.overlay || !self.writable || cfg!(test) {
+                            self.banner("Use Glass on the desktop with writable settings to connect Spotify.");
+                        } else if let Err(reason) = self.player.start_sign_in(&mut self.cfg) {
+                            self.banner(reason);
+                        } else {
+                            self.changed = true;
+                        }
                     }
                     "library" => {
                         self.open("player");
@@ -884,42 +944,51 @@ impl Desktop {
                 }
             }
             "discord" if self.panel == "discord" || self.panel == "settings" => {
-                let arg = match (self.panel.as_str(), arg) {
-                    (_, "connect")
-                        if self.cfg.enabled("island:discord")
-                            && !self.cfg.pill_active("discord") =>
-                    {
-                        return;
+                let result = match arg {
+                    "connect" => {
+                        if !self.cfg.enabled(crate::plugins::DISCORD.key)
+                            || self.discord.pending()
+                            || self.cfg.enabled("island:discord")
+                                && !self.cfg.pill_active("discord")
+                        {
+                            return;
+                        }
+                        if self.panel == "settings"
+                            && self.selected_account != Some(preferences::Account::Discord)
+                            && self.cfg.default_client("discordApp").is_some()
+                        {
+                            self.open_accounts(Some(preferences::Account::Discord));
+                        }
+                        let id = self.cfg.sign_in_client("discordApp");
+                        if id.is_empty() {
+                            self.open_accounts(Some(preferences::Account::Discord));
+                            self.banner(
+                                "Add your application ID. Open the Discord guide for help.",
+                            );
+                            return;
+                        }
+                        if !self.overlay || !self.writable || cfg!(test) {
+                            self.banner("Use Glass on the desktop with writable settings to connect Discord.");
+                            return;
+                        }
+                        self.discord.connect(id)
                     }
-                    ("settings", "connect" | "unlink") => arg,
-                    ("settings", _) | ("discord", "unlink") => return,
-                    ("discord", "cancel") if self.discord.snapshot().connecting => "unlink",
-                    (_, "cancel") => return,
-                    _ => arg,
-                };
-                let result = if arg == "connect" {
-                    let id = self.cfg.sign_in_client("discordApp");
-                    if id.is_empty() {
-                        self.command("settings:Accounts");
-                        self.banner("Add your application ID. Open the Discord guide for help.");
-                        return;
+                    "unlink" if self.panel == "settings" => self.discord.command(arg),
+                    "cancel" if self.discord.pending() || self.discord.snapshot().connecting => {
+                        self.discord.command(arg)
                     }
-                    self.discord.connect(id)
-                } else {
-                    self.discord.command(arg)
+                    "unlink" | "cancel" => return,
+                    _ if self.panel == "discord" => self.discord.command(arg),
+                    _ => return,
                 };
                 if let Err(reason) = result {
                     self.banner(reason);
                     return;
                 }
-                if matches!(arg, "connect" | "unlink")
-                    && self.cfg.enabled("discordLink") != (arg == "connect")
-                {
-                    if arg == "connect" {
-                        self.cfg.pin_client("discordApp");
-                    }
+                if arg == "unlink" && self.cfg.enabled("discordLink") {
                     self.cfg.toggle("discordLink");
                     self.changed = true;
+                    self.open_accounts(Some(preferences::Account::Discord));
                 }
             }
             "openChatGPT" if self.codex_running && self.cfg.pill_active("chatgpt") => {
@@ -1377,6 +1446,25 @@ impl Desktop {
                 self.cfg.set_extra("hidden", serde_json::json!([]));
                 self.changed = true
             }
+            "runAdmin" | "properties" => {
+                let Some(target) = menu_key
+                    .filter(|key| *key == arg)
+                    .and_then(|key| menu::program_target(key, &self.windows, self.apps.len()))
+                    .filter(|target| target.is_program())
+                else {
+                    self.banner("App unavailable. Reopen its menu.");
+                    return;
+                };
+                let op = if key == "runAdmin" {
+                    catalog::ProgramAction::RunAsAdministrator
+                } else {
+                    catalog::ProgramAction::Properties
+                };
+                match self.program_requests.request(target, op) {
+                    Ok(()) => self.open(""),
+                    Err(reason) => self.banner(reason),
+                }
+            }
             "launch" | "newWindow" | "pin" | "pinStart" | "tray" => {
                 let Some(i) = index.filter(|i| *i < self.apps.len()) else {
                     return;
@@ -1507,8 +1595,11 @@ impl Desktop {
     }
 
     fn at_edge(&self, x: f32, y: f32) -> bool {
-        let distance = if self.top() { y } else { self.size.1 - y };
-        (0.0..self.size.0).contains(&x) && (0.0..=6.).contains(&distance)
+        glass_ui::view::RevealEdges::new(self.cfg.text("position"), self.top()).contains(
+            self.size,
+            (x, y),
+            6.,
+        )
     }
 
     fn over_bar(&self, x: f32, y: f32) -> bool {
@@ -1586,7 +1677,7 @@ impl Desktop {
         self.volume = over_player && !self.volume_dismissed;
         if !self.game && (self.at_edge(x, y) || self.over_bar(x, y)) {
             if self.hidden {
-                self.reveal_x = Some(x);
+                self.reveal_origin = Some((x, y));
                 self.hidden = false;
             }
             self.last_seen = Instant::now();
@@ -1631,7 +1722,7 @@ impl Desktop {
         } else if let Some(drag) = &mut p.drag
             && (p.dragged || dist >= drag.threshold())
         {
-            drag.follow(self, &p.hit, x, x - p.last.0);
+            drag.follow(self, &p.hit, (x, y), x - p.last.0);
             p.dragged = true;
         }
         p.last = (x, y);
@@ -1885,6 +1976,8 @@ impl Desktop {
                 self.command("music:library")
             } else if self.panel == "settings" && self.selected_display.is_some() {
                 self.command("settings:Displays");
+            } else if self.panel == "settings" && self.selected_account.is_some() {
+                self.open_accounts(None);
             } else if self.panel == "settings" && self.selected_pill.is_some() {
                 self.command("allPills")
             } else if self.mixer_close.take().is_some() {
@@ -2038,7 +2131,7 @@ impl Desktop {
                 } else {
                     self.selected
                 };
-                let target = filtered(self).nth(i).map(|window| window.id);
+                let target = switcher::filtered(self).nth(i).map(|window| window.id);
                 if let Some(id) = target {
                     let action = if k == Key::Delete {
                         "closeApp"
@@ -2051,23 +2144,22 @@ impl Desktop {
             return;
         }
         if self.panel == "start"
+            && matches!(k, Key::Up | Key::Down | Key::Enter)
             && !self.query.trim().is_empty()
             && self.menu.is_none()
             && !self.command_focused()
         {
-            let list = start::results(self);
+            start::prepare_search(self);
             if matches!(k, Key::Up | Key::Down) {
                 self.selected = self
                     .selected
                     .saturating_add_signed(if k == Key::Up { -1 } else { 1 })
-                    .min(list.len().saturating_sub(1));
+                    .min(self.start_search.len().saturating_sub(1));
                 self.scroll = start::scroll_to_selected(self);
                 return;
             }
-            if k == Key::Enter
-                && let Some((_, cmd)) = list.get(self.selected)
-            {
-                self.command(cmd);
+            if let Some(cmd) = self.start_search.command(self.selected) {
+                self.command(&cmd);
                 return;
             }
         }
@@ -2193,6 +2285,19 @@ impl Desktop {
     }
 
     pub fn input(&mut self, event: Event) -> bool {
+        // First use may be dismissed by Setup only until the user takes over.
+        if self.welcome_open
+            && !matches!(
+                event,
+                Event::Move(..)
+                    | Event::Cancel
+                    | Event::Tick
+                    | Event::FullscreenUnavailable
+                    | Event::BackdropUnavailable
+            )
+        {
+            self.welcome_open = false;
+        }
         if matches!(event, Event::Key(Key::Other(122), false, false)) {
             self.toggle_fullscreen();
             return true;
@@ -2383,16 +2488,21 @@ impl Desktop {
                         && hit
                             .as_ref()
                             .and_then(|h| self.launcher_name(&h.action))
-                            .is_some_and(|name| name.eq_ignore_ascii_case("Firefox")))
+                            .is_some())
                     && !self.bar.iter().any(|(_, r)| r.contains(x, y))
                 {
                     self.command(&format!("wd:settings:{id}"))
                 } else {
                     let key = match hit.map(|h| h.action).as_deref() {
                         Some("start" | "power") => "power".into(),
+                        Some(s) if s.starts_with("activate:") => {
+                            let Some(key) = menu::window_key(s, &self.windows) else {
+                                return false;
+                            };
+                            key
+                        }
                         Some(s)
-                            if s.starts_with("activate:")
-                                || s.starts_with("launch:")
+                            if s.starts_with("launch:")
                                 || s.starts_with("demoTray:")
                                 || s.starts_with("trayApp:") =>
                         {
@@ -2464,8 +2574,10 @@ impl Desktop {
                     return false;
                 };
                 let eligible = if self.widgets.editing() {
-                    matches!(press.hit.action.as_str(), "wd:done" | "wd:arrange")
-                        || press.hit.action.starts_with("wd:restore:")
+                    matches!(
+                        press.hit.action.as_str(),
+                        "wd:done" | "wd:arrange" | "wd:snap"
+                    ) || press.hit.action.starts_with("wd:restore:")
                 } else {
                     // The initial row may already have scrolled out of the view.
                     press.widget_press
@@ -2502,6 +2614,92 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_setup_routes_existing_accounts_without_starting_authorisation() {
+        use glass_platform::{Host, SetupPage};
+        use preferences::Account;
+
+        let mut d = Desktop::new();
+        d.overlay = true;
+        d.cfg.set_text("discordApp", "123456789012345678");
+        d.cfg.toggle("discordLink");
+        for (page, account) in [
+            (SetupPage::Spotify, Account::Spotify),
+            (SetupPage::Discord, Account::Discord),
+            (SetupPage::Gmail, Account::Gmail),
+        ] {
+            d.open_setup(page);
+            assert_eq!(d.panel, "settings");
+            assert_eq!(PAGES[d.page], "Accounts");
+            assert_eq!(d.selected_account, Some(account));
+            assert_eq!(d.pending_focus.as_deref(), Some("accountBack"));
+            d.open_setup(SetupPage::SkipWelcome);
+            assert_eq!(d.selected_account, Some(account));
+            d.command("accountBack");
+            assert_eq!(d.selected_account, None);
+            d.open_setup(page);
+            d.command("accountDone");
+            assert!(d.panel.is_empty());
+        }
+        assert!(d.cfg.enabled("discordLink") && !d.cfg.enabled("plugin.gmail"));
+        assert_eq!(d.cfg.text("discordApp"), "123456789012345678");
+        assert!(!d.cfg.enabled("spotifyLink") && !d.cfg.enabled("gmailLink"));
+        assert!(!d.discord.pending() && !d.player.spotify.busy() && !d.gmail.busy());
+    }
+
+    #[test]
+    fn bundled_account_actions_keep_consent_in_settings_and_never_link_on_navigation() {
+        use preferences::Account;
+        let mut d = Desktop::new();
+        for (account, id, action) in [
+            (Account::Spotify, "spotifyApp", "accounts:library"),
+            (Account::Discord, "discordApp", "discord:connect"),
+        ] {
+            d.open_accounts(None);
+            if d.cfg.default_client(id).is_some() {
+                d.command(action);
+                assert_eq!(d.panel, "settings");
+                assert_eq!(d.selected_account, Some(account));
+            }
+            assert!(d.cfg.text(id).is_empty());
+            assert!(!d.player.spotify.busy() && !d.discord.pending());
+            assert!(!d.cfg.enabled("spotifyLink") && !d.cfg.enabled("discordLink"));
+        }
+    }
+
+    #[test]
+    fn setup_skip_dismisses_only_the_untouched_first_use_offer() {
+        use glass_platform::{Host, SetupPage};
+
+        let mut d = Desktop::new();
+        d.overlay = true;
+        d.open_accounts(None);
+        d.welcome_open = true;
+        d.input(Event::Cancel);
+        d.open_setup(SetupPage::SkipWelcome);
+        assert!(d.panel.is_empty());
+        d.open_accounts(None);
+        d.welcome_open = true;
+        d.input(Event::Wheel(-1., 0., 0.));
+        d.open_setup(SetupPage::SkipWelcome);
+        assert_eq!(d.panel, "settings");
+        d.open_setup(SetupPage::Accounts);
+        d.open_setup(SetupPage::SkipWelcome);
+        assert_eq!(d.panel, "settings");
+        d.focus_field("edit:githubUser");
+        d.draft.begin("unsaved");
+        d.open_setup(SetupPage::Gmail);
+        assert_eq!(d.edit, "githubUser");
+        assert_eq!(d.draft.value, "unsaved");
+        assert!(d.selected_account.is_none());
+        d.input(Event::Key(Key::Escape, false, false));
+        d.command("settings:About");
+        d.review_removal = true;
+        d.open_setup(SetupPage::Spotify);
+        assert!(d.review_removal);
+        assert_eq!(PAGES[d.page], "About");
+    }
 
     #[test]
     fn a_power_confirmation_requires_its_own_live_review_menu() {
@@ -2541,6 +2739,50 @@ mod tests {
         assert_eq!(tray_edge(&hits[..1], false), None);
         hits[1].rect.x = 950.;
         assert_eq!(tray_edge(&hits, true), None);
+    }
+
+    #[test]
+    #[ignore = "offscreen menu with a synthetic window and Windows text metrics"]
+    fn trial_pointer_program_menu_names_its_verbs_and_rejects_stale_commands() {
+        use glass_ui::view::{Application, View};
+        let mut d = Desktop::new();
+        d.cfg = crate::settings::Settings::default();
+        d.overlay = true;
+        let window = sources::Window::fixture();
+        let command = format!("activate:{}", window.id);
+        d.pins.bar = vec![window.app.clone()];
+        d.pins.hidden.clear();
+        d.windows.push(window);
+        let draw = |d: &mut Desktop| {
+            let mut view = View::new(1920., 1080., (-1., -1.), true);
+            view.collect_access = true;
+            d.draw(&mut view);
+            view
+        };
+        draw(&mut d);
+        let icon = d
+            .actions
+            .iter()
+            .find(|h| h.action == command)
+            .unwrap()
+            .clone();
+        let rect = icon.rect;
+        d.input(Event::Context(Some(icon), rect.x, rect.y));
+        let menu = draw(&mut d);
+        let key = d.menu.as_ref().unwrap().0.clone();
+        for (label, verb) in [
+            ("Run as administrator", "runAdmin"),
+            ("Properties", "properties"),
+        ] {
+            assert!(
+                menu.accessible.iter().any(|item| {
+                    item.name == label && item.hit.action == format!("{verb}:{key}")
+                })
+            );
+        }
+        d.windows.clear();
+        d.command(&format!("runAdmin:{key}"));
+        assert!(d.notice.is_some() && !d.program_requests.pending());
     }
 
     #[test]
@@ -2970,6 +3212,20 @@ mod tests {
 
     #[test]
     #[ignore = "offscreen account navigation without authentication"]
+    fn guided_spotify_setup_stays_in_accounts_without_desktop_access() {
+        let mut d = Desktop::new();
+        d.cfg = crate::settings::Settings::default();
+        d.cfg
+            .set_text("spotifyApp", "abcdef0123456789abcdef0123456789");
+        d.open_accounts(Some(preferences::Account::Spotify));
+        d.command("accounts:library");
+        assert_eq!(d.panel, "settings");
+        assert_eq!(d.selected_account, Some(preferences::Account::Spotify));
+        assert!(!d.player.spotify.busy() && !d.cfg.enabled("spotifyLink"));
+    }
+
+    #[test]
+    #[ignore = "offscreen account navigation without authentication"]
     fn trial_account_setup_rejects_bad_edits_and_waits_for_an_id() {
         let mut d = Desktop::new();
         d.cfg = crate::settings::Settings::default();
@@ -3009,9 +3265,13 @@ mod tests {
         d.cfg.set_text("discordApp", "123456789012345678");
         d.cfg.toggle("discordLink");
         d.open("discord");
+        d.command("discord:cancel");
+        assert!(d.cfg.enabled("discordLink"));
         d.command("discord:unlink");
         assert!(d.cfg.enabled("discordLink"));
         d.command("settings:Accounts");
+        d.command("discord:cancel");
+        assert!(d.cfg.enabled("discordLink"));
         d.query = "unlink discord".into();
         let mut view = View::new(1920., 1080., (-1., -1.), false);
         d.draw(&mut view);
@@ -3022,9 +3282,33 @@ mod tests {
         assert_eq!(d.panel, "settings");
         d.query.clear();
         let mut view = View::new(1920., 1080., (-1., -1.), false);
+        view.collect_access = true;
         d.draw(&mut view);
-        assert!(d.actions.iter().any(|hit| hit.action == "discord:connect"));
+        // The read-only preview cannot sign in. Check that it explains why,
+        // then exercise the exact same page with the installed UI capabilities.
+        assert!(!d.actions.iter().any(|hit| hit.action == "discord:connect"));
+        assert!(
+            view.accessible
+                .iter()
+                .any(|a| a.disabled && a.name.contains("Discord"))
+        );
         assert!(!d.actions.iter().any(|hit| hit.action == "discord:unlink"));
+        let mut installed = View::new(1920., 1080., (-1., -1.), false);
+        let area = glass_ui::view::Rect::new(300., 180., 880., 620.);
+        installed.layer("settings", area);
+        preferences::draw_installed_settings(&mut d, &mut installed, area);
+        assert!(
+            installed
+                .hits
+                .iter()
+                .any(|hit| hit.action == "discord:connect")
+        );
+        assert!(
+            !installed
+                .hits
+                .iter()
+                .any(|hit| hit.action == "discord:unlink")
+        );
     }
 
     #[test]

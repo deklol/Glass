@@ -4,6 +4,7 @@ use crate::desktop::{
     Desktop,
     samples::{Samples, hop_id},
 };
+use glass_ui::motion::BarEdge;
 use glass_ui::view::{Effect, Hit, Rect, View};
 
 pub enum Source {
@@ -29,11 +30,21 @@ fn launcher_id(command: &str) -> Option<isize> {
     command.strip_prefix("activate:")?.parse().ok()
 }
 
-fn destination(source: usize, x: f32, siblings: impl Iterator<Item = (usize, Rect)>) -> usize {
+fn destination(
+    source: usize,
+    pointer: (f32, f32),
+    edge: BarEdge,
+    siblings: impl Iterator<Item = (usize, Rect)>,
+) -> usize {
+    let cursor = edge.axes(pointer.0, pointer.1).0;
     let mut last = None;
     for (index, rect) in siblings.filter(|(idx, _)| *idx != source) {
         let before = index - usize::from(index > source);
-        if x < rect.x + rect.width * 0.5 {
+        if cursor
+            < edge
+                .axes(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5)
+                .0
+        {
             return before;
         }
         last = Some(before + 1);
@@ -41,7 +52,14 @@ fn destination(source: usize, x: f32, siblings: impl Iterator<Item = (usize, Rec
     last.unwrap_or(source)
 }
 
-fn reorder_sample(samples: &mut Samples, hits: &[Hit], bar: Rect, id: &str, x: f32) {
+fn reorder_sample(
+    samples: &mut Samples,
+    hits: &[Hit],
+    bar: Rect,
+    id: &str,
+    pointer: (f32, f32),
+    edge: BarEdge,
+) {
     let Some((from, _)) = samples.icon_slot(id) else {
         return;
     };
@@ -53,7 +71,7 @@ fn reorder_sample(samples: &mut Samples, hits: &[Hit], bar: Rect, id: &str, x: f
         }
         Some((samples.icon_slot(name)?.0, r))
     });
-    let to = destination(from, x, siblings);
+    let to = destination(from, pointer, edge, siblings);
     samples.reorder_icon(from, to);
 }
 
@@ -97,6 +115,10 @@ impl Drag {
                 && let Some(item) = launcher_id(command)
             {
                 (Source::Launcher(item), hit.rect)
+            } else if id == "menubar"
+                || id == "apps" && crate::bar::themes::split(d.cfg.text("theme"))
+            {
+                return None;
             } else {
                 (Source::Group(id.clone()), *bounds)
             }
@@ -123,7 +145,8 @@ impl Drag {
         }
     }
 
-    pub fn follow(&mut self, d: &mut Desktop, hit: &Hit, x: f32, movement: f32) {
+    pub fn follow(&mut self, d: &mut Desktop, hit: &Hit, pointer: (f32, f32), movement: f32) {
+        let edge = BarEdge::new(d.cfg.text("position"));
         if !matches!(self.source, Source::Preview(_) | Source::SamplePreview(_)) {
             d.tooltip = None;
         }
@@ -133,7 +156,7 @@ impl Drag {
             }
             Source::Sample(id) => {
                 if let Some(bar) = d.panel_rect("apps") {
-                    reorder_sample(&mut d.samples, &d.actions, bar, id, x);
+                    reorder_sample(&mut d.samples, &d.actions, bar, id, pointer, edge);
                 }
             }
             Source::Group(id) => {
@@ -143,11 +166,19 @@ impl Drag {
                 let order = d.cfg.order();
                 let index = |id: &str| order.iter().position(|name| name == id);
                 let Some(from) = index(id) else { return };
+                let split = crate::bar::themes::split(d.cfg.text("theme"));
                 let siblings = d
                     .bar
                     .iter()
+                    .filter(|(id, _)| !split || id != "apps")
                     .filter_map(|(id, rect)| Some((index(id)?, *rect)));
-                let to = destination(from, x, siblings);
+                // The top menu is laid out from right to left. Its detached
+                // launcher is never a reorder destination for a menu item.
+                let to = if split {
+                    destination(from, pointer, BarEdge::Top, siblings.rev())
+                } else {
+                    destination(from, pointer, edge, siblings)
+                };
                 if from != to {
                     d.cfg.move_island(id, to);
                     d.changed = true;
@@ -167,7 +198,7 @@ impl Drag {
                     }
                     Some((d.pinned_slot(&other.action)?, r))
                 });
-                let to = destination(from, x, siblings).min(d.pins.bar.len() - 1);
+                let to = destination(from, pointer, edge, siblings).min(d.pins.bar.len() - 1);
                 if from != to {
                     let name = d.pins.bar.remove(from);
                     d.pins.bar.insert(to, name);
@@ -177,7 +208,7 @@ impl Drag {
             Source::Quick => {
                 d.widgets.reorder_pin(
                     self.origin.x + self.origin.width * 0.5,
-                    x,
+                    pointer.0,
                     d.size.0,
                     d.size.1,
                 );
@@ -272,12 +303,21 @@ mod tests {
     #[test]
     fn reorder_uses_sibling_centres_and_ignores_the_source() {
         let slots = || (0..4).map(|index| (index, Rect::new(index as f32 * 50., 0., 40., 40.)));
-        assert_eq!(destination(0, 69., slots()), 0);
-        assert_eq!(destination(0, 70., slots()), 1);
-        assert_eq!(destination(2, 19., slots()), 0);
-        assert_eq!(destination(3, 70., slots()), 2);
-        assert_eq!(destination(1, 1000., slots()), 3);
-        assert_eq!(destination(4, 1000., std::iter::empty()), 4);
+        for edge in [BarEdge::Bottom, BarEdge::Top, BarEdge::Left, BarEdge::Right] {
+            let to = |source, point| {
+                let items = slots().map(|(index, r)| {
+                    let (x, y) = edge.axes(r.x, r.y);
+                    (index, Rect::new(x, y, r.width, r.height))
+                });
+                destination(source, edge.axes(point, 300.), edge, items)
+            };
+            assert_eq!(to(0, 69.), 0);
+            assert_eq!(to(0, 70.), 1);
+            assert_eq!(to(2, 19.), 0);
+            assert_eq!(to(3, 70.), 2);
+            assert_eq!(to(1, 1000.), 3);
+            assert_eq!(destination(4, (1000., 300.), edge, std::iter::empty()), 4);
+        }
     }
 
     #[test]
@@ -305,11 +345,32 @@ mod tests {
             hit(200., "sample:show:player"),
             hit(500., "sample:toggle:terminal"),
         ];
-        reorder_sample(&mut samples, &hits, bar, "firefox", 99.);
+        reorder_sample(
+            &mut samples,
+            &hits,
+            bar,
+            "firefox",
+            (99., 20.),
+            BarEdge::Bottom,
+        );
         assert_eq!(samples.icon_slot("firefox"), Some((0, "firefox")));
-        reorder_sample(&mut samples, &hits, bar, "firefox", 100.);
+        reorder_sample(
+            &mut samples,
+            &hits,
+            bar,
+            "firefox",
+            (100., 20.),
+            BarEdge::Bottom,
+        );
         assert_eq!(samples.icon_slot("firefox"), Some((1, "firefox")));
-        reorder_sample(&mut samples, &hits, bar, "firefox", 600.);
+        reorder_sample(
+            &mut samples,
+            &hits,
+            bar,
+            "firefox",
+            (600., 20.),
+            BarEdge::Bottom,
+        );
         assert_eq!(samples.icon_slot("firefox"), Some((1, "firefox")));
         assert_eq!(samples.active(), Some("firefox"));
     }

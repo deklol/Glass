@@ -1,7 +1,10 @@
 use super::{Kind, Layout, Rect, Settings, View, Widgets, Window};
 use glass_ui::view::{Effect, LauncherLens};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+};
 
 const DEFAULT_PINS: [&str; 6] = [
     "Firefox",
@@ -171,6 +174,33 @@ impl Slots {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Choice {
+    Pin(usize),
+    Installed(usize),
+    Running(usize),
+}
+
+pub(super) struct Choices {
+    query: String,
+    ranked: bool,
+    pins: Vec<String>,
+    bar: Option<Vec<serde_json::Value>>,
+    custom: Vec<String>,
+    running: Vec<String>,
+    rows: Box<[(Choice, u32)]>,
+}
+
+impl Choices {
+    fn name<'a>(&'a self, source: Choice, apps: &'a [String]) -> &'a String {
+        match source {
+            Choice::Pin(i) => &self.pins[i],
+            Choice::Installed(i) => &apps[i],
+            Choice::Running(i) => &self.running[i],
+        }
+    }
+}
+
 impl Widgets {
     /// Count successful Glass launches only. Window discovery is not usage.
     pub fn launched(&mut self, name: &str) {
@@ -179,6 +209,7 @@ impl Widgets {
         }
         let count = self.prefs.usage.entry(name.to_lowercase()).or_default();
         *count = count.saturating_add(1);
+        self.choices = None;
     }
 
     /// On the desktop, wait for app discovery before creating any shortcuts.
@@ -196,6 +227,7 @@ impl Widgets {
 
     /// Preserve the catalog order. Its indices are valid only for the supplied session.
     pub(crate) fn set_apps(&mut self, names: impl Into<crate::desktop::AppNames>) {
+        self.choices = None;
         self.apps = names.into();
         self.seed_pins();
     }
@@ -374,12 +406,12 @@ impl Widgets {
             }
             if let Some(window) = windows
                 .iter()
-                .find(|w| w.app != w.title && w.app.eq_ignore_ascii_case(pin))
+                .find(|w| w.has_app_name() && w.app.eq_ignore_ascii_case(pin))
             {
                 let image = self
                     .apps
                     .position(pin)
-                    .map_or(window.id, |i| -(i as isize) - 1);
+                    .map_or(window.icon_id(), |i| -(i as isize) - 1);
                 view.app_icon(icon, image, pin);
                 view.hit(target, format!("activate:{}", window.id));
             } else if let Some(i) = self.apps.unique(pin) {
@@ -419,6 +451,79 @@ impl Widgets {
         }
         view.hit(add, "wd:choose");
         view.clip(outer);
+    }
+
+    fn prepare_choices(&mut self, windows: &[Window], settings: &Settings) {
+        let ranked = !self.all_apps && self.input.is_empty();
+        let bar = settings
+            .extra("home")
+            .filter(|_| ranked)
+            .and_then(|v| v["launcher"]["bar"].as_array());
+        let custom = settings.extra("localApps").and_then(|v| v.as_object());
+        let custom_names = || custom.into_iter().flat_map(|files| files.keys());
+        // Exclude per-document title fallbacks. Window IDs and visibility still
+        // come from the current frame, even if the eligible names stay identical.
+        let running = || windows.iter().filter(|w| w.has_app_name()).map(|w| &w.app);
+        let pins = &self.prefs.dock.pins;
+        if let Some(cache) = &self.choices
+            && cache.query == self.input
+            && cache.ranked == ranked
+            && cache.pins == *pins
+            && cache.bar.as_ref() == bar
+            && cache.custom.iter().eq(custom_names())
+            && cache.running.iter().eq(running())
+        {
+            return;
+        }
+
+        let mut cache = Choices {
+            query: self.input.clone(),
+            ranked,
+            pins: pins.clone(),
+            bar: bar.cloned(),
+            custom: custom_names().cloned().collect(),
+            running: running().cloned().collect(),
+            rows: Box::new([]),
+        };
+        let query = self.input.to_lowercase();
+        let mut names = HashMap::new();
+        let candidates = (0..pins.len())
+            .map(Choice::Pin)
+            .chain((0..self.apps.len()).map(Choice::Installed))
+            .chain((0..cache.running.len()).map(Choice::Running));
+        for source in candidates {
+            let name = cache.name(source, &self.apps);
+            if name.is_empty() || name.chars().count() > 128 {
+                continue;
+            }
+            let lower = name.to_lowercase();
+            if lower.contains(&query) {
+                names.entry(lower).or_insert(source);
+            }
+        }
+        // A folded name has one winner, so the final sort key is unique.
+        let mut ordered: Vec<_> = names
+            .into_iter()
+            .map(|(lower, source)| {
+                let name = cache.name(source, &self.apps);
+                let opens = self.prefs.usage.get(&lower).copied().unwrap_or(0);
+                let rank = if ranked { opens } else { 0 };
+                let pinned = ranked
+                    && bar.map_or_else(
+                        || matches!(source, Choice::Pin(_)),
+                        |pins| {
+                            pins.iter()
+                                .filter_map(|p| p.as_str())
+                                .any(|p| p.eq_ignore_ascii_case(name))
+                        },
+                    );
+                let added = custom.is_some_and(|files| files.contains_key(name.as_str()));
+                ((Reverse(rank), !pinned, !added, lower), (source, opens))
+            })
+            .collect();
+        ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        cache.rows = ordered.into_iter().map(|(_, row)| row).collect();
+        self.choices = Some(Box::new(cache));
     }
 
     pub(super) fn draw_chooser(
@@ -470,56 +575,10 @@ impl Widgets {
             "browseExe",
             false,
         );
-        let query = self.input.to_lowercase();
+        self.prepare_choices(windows, settings);
+        let cache = self.choices.as_ref().unwrap();
+        let choices = &cache.rows;
         let dock = &self.prefs.dock;
-        let custom = settings.extra("localApps").and_then(|v| v.as_object());
-        let bar = settings
-            .extra("home")
-            .and_then(|v| v["launcher"]["bar"].as_array());
-        let mut names = HashSet::new();
-        // The Windows adapter can return a title when process lookup fails.
-        // Do not offer these transient document titles as persistent app names.
-        let running = windows.iter().filter(|w| w.app != w.title).map(|w| &w.app);
-        let mut choices = dock
-            .pins
-            .iter()
-            .chain(self.apps.iter())
-            .chain(running)
-            .filter(|name| {
-                if name.is_empty() || name.chars().count() > 128 {
-                    return false;
-                }
-                let value = name.to_lowercase();
-                value.contains(&query) && names.insert(value)
-            })
-            .collect::<Vec<_>>();
-        let opens = |name: &str| {
-            self.prefs
-                .usage
-                .get(&name.to_lowercase())
-                .copied()
-                .unwrap_or(0)
-        };
-        let ranked = !self.all_apps && query.is_empty();
-        choices.sort_by_cached_key(|name| {
-            let rank = if ranked { opens(name) } else { 0 };
-            let pinned = ranked
-                && bar.map_or_else(
-                    || dock.pins.contains(name),
-                    |pins| {
-                        pins.iter()
-                            .filter_map(|p| p.as_str())
-                            .any(|p| p.eq_ignore_ascii_case(name))
-                    },
-                );
-            let added = custom.is_some_and(|files| files.contains_key(name.as_str()));
-            (
-                std::cmp::Reverse(rank),
-                !pinned,
-                !added,
-                name.to_lowercase(),
-            )
-        });
         let top = if area.height >= 185. {
             view.text(
                 area.at(0., 80., area.width, 24.),
@@ -537,7 +596,12 @@ impl Widgets {
         let skip = self.panel_scroll;
         // Enter must target the exact row the user can see, including running
         // apps and existing pins that have no current catalog match.
-        self.first_choice = choices.get(skip).map(|name| (*name).clone());
+        let first = choices
+            .get(skip)
+            .map(|&(source, _)| cache.name(source, &self.apps));
+        if self.first_choice.as_ref() != first {
+            self.first_choice = first.cloned();
+        }
         if choices.is_empty() {
             view.center(
                 area.at(0., top, area.width, (area.height - top).max(1.)),
@@ -548,7 +612,8 @@ impl Widgets {
             );
             return;
         }
-        for (index, name) in choices.into_iter().skip(skip).take(rows).enumerate() {
+        for (index, &(source, opens)) in choices.iter().skip(skip).take(rows).enumerate() {
+            let name = cache.name(source, &self.apps);
             let row = area.at(0., top + index as f32 * 43., area.width, 40.);
             let position = dock
                 .pins
@@ -556,9 +621,9 @@ impl Widgets {
                 .position(|pin| pin.eq_ignore_ascii_case(name));
             let window = windows
                 .iter()
-                .find(|w| w.app != w.title && w.app.eq_ignore_ascii_case(name));
+                .find(|w| w.has_app_name() && w.app.eq_ignore_ascii_case(name));
             let id = window
-                .map(|w| w.id)
+                .map(|w| w.icon_id())
                 .or_else(|| self.apps.unique(name).map(|i| -(i as isize) - 1));
             if view.over(row) || position.is_some() {
                 view.rect(row, 10., view.ink, 0.08);
@@ -571,8 +636,8 @@ impl Widgets {
             }
             let label = if id.is_none() {
                 missing_label(name)
-            } else if opens(name) > 0 {
-                format!("{name} · {} opens", opens(name))
+            } else if opens > 0 {
+                format!("{name} · {opens} opens")
             } else {
                 name.to_owned()
             };
@@ -664,6 +729,90 @@ mod tests {
         widgets.command("wd:catalog:used");
         widgets.launched("Alpha");
         assert_eq!(first(&mut widgets), "Alpha");
+    }
+
+    #[test]
+    fn chooser_rechecks_saved_priorities_catalogue_and_direct_search_edits() {
+        let mut widgets = Widgets::default();
+        widgets.set_apps(vec!["Alpha".into(), "Beta".into(), "Zulu".into()]);
+        widgets.command("wd:add:Beta");
+        widgets.command("wd:choose");
+        let first = |w: &mut Widgets, settings: &Settings| {
+            let mut view = View::new(400., 225., (-1., -1.), false);
+            let area = Rect::new(0., 0., 400., 225.);
+            view.layer("chooser", area);
+            w.draw_chooser(&mut view, area, &[], settings);
+            w.first_choice.clone().unwrap()
+        };
+        let mut settings = Settings::default();
+        assert_eq!(first(&mut widgets, &settings), "Beta");
+        settings.set_extra("home", serde_json::json!({"launcher":{"bar":[]}}));
+        assert_eq!(first(&mut widgets, &settings), "Alpha");
+        settings.set_extra("home", serde_json::json!({"launcher":{"bar":["ZULU"]}}));
+        assert_eq!(first(&mut widgets, &settings), "Zulu");
+        widgets.command("wd:catalog:all");
+        assert_eq!(first(&mut widgets, &settings), "Alpha");
+        settings.set_extra(
+            "localApps",
+            serde_json::json!({"Beta":{"source":"Beta.exe","target":[1,2,3,4]}}),
+        );
+        assert_eq!(first(&mut widgets, &settings), "Beta");
+        assert!(widgets.replace_field("wd:input", "ZU"));
+        assert_eq!(first(&mut widgets, &settings), "Zulu");
+        assert!(widgets.replace_field("wd:input", "A"));
+        assert_eq!(first(&mut widgets, &settings), "Beta");
+        settings.set_extra("localApps", serde_json::json!({}));
+        assert_eq!(first(&mut widgets, &settings), "Alpha");
+        widgets.set_apps(vec!["Zero".into(), "Beta".into(), "Zulu".into()]);
+        assert_eq!(first(&mut widgets, &settings), "Beta");
+        widgets.command("wd:close");
+        assert!(widgets.choices.is_none());
+    }
+
+    #[test]
+    fn chooser_reuses_ranked_names_but_resolves_icons_from_current_windows() {
+        use glass_ui::view::Paint;
+
+        let mut widgets = Widgets::default();
+        widgets.set_apps(vec!["Éditor".into(), "éditeur".into()]);
+        widgets.command("wd:choose");
+        widgets.command("wd:pin:ÉDITOR");
+        let mut running = Window::fixture();
+        running.app = "Éditor".into();
+        let mut fallback = Window::fixture();
+        fallback.app.clone_from(&fallback.title);
+        let draw = |w: &mut Widgets, windows: &[Window]| {
+            let mut view = View::new(400., 300., (-1., -1.), false);
+            let area = Rect::new(0., 0., 400., 300.);
+            view.layer("chooser", area);
+            w.draw_chooser(&mut view, area, windows, &Settings::default());
+            view.layers[0]
+                .items
+                .iter()
+                .find_map(|item| match &item.paint {
+                    Paint::AppIcon(id, name, ..) if name == "ÉDITOR" => Some(*id),
+                    _ => None,
+                })
+        };
+        assert_eq!(
+            draw(&mut widgets, std::slice::from_ref(&running)),
+            Some(running.id)
+        );
+        let cache = widgets.choices.as_ref().unwrap();
+        assert_eq!(cache.rows.len(), 2);
+        let rows = cache.rows.as_ptr();
+        running.id = 86;
+        assert_eq!(draw(&mut widgets, &[fallback, running]), Some(86));
+        assert_eq!(widgets.choices.as_ref().unwrap().rows.as_ptr(), rows);
+        let extra = Window::fixture();
+        assert_eq!(draw(&mut widgets, &[extra]), Some(-1));
+        assert_eq!(widgets.choices.as_ref().unwrap().rows.len(), 3);
+        assert_eq!(draw(&mut widgets, &[]), Some(-1));
+        assert_eq!(widgets.choices.as_ref().unwrap().rows.len(), 2);
+        assert!(widgets.choices.as_ref().unwrap().running.is_empty());
+        widgets.command("wd:pin:ÉDITOR");
+        assert_eq!(draw(&mut widgets, &[]), None);
+        assert_eq!(widgets.first_choice.as_deref(), Some("éditeur"));
     }
 
     #[test]

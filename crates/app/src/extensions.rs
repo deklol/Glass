@@ -142,6 +142,7 @@ impl Pill {
     }
 
     pub fn draw(&self, d: &Desktop, v: &mut View, r: Rect, feed: Option<&Snapshot>) {
+        let stacked = crate::bar::themes::on_side(&d.cfg, "custom");
         let pad = d.cfg.number("padding") as f32;
         let mut x = pad;
         if let Some(icon) = self.icon {
@@ -162,7 +163,11 @@ impl Pill {
                 .and_then(parse_hex)
                 .unwrap_or(v.accent);
             v.icon(
-                r.at(x, 0., 16., r.height),
+                if stacked {
+                    r.at(0., 7., r.width, 18.)
+                } else {
+                    r.at(x, 0., 16., r.height)
+                },
                 glyph,
                 16.,
                 readable(tint, v.base),
@@ -172,7 +177,24 @@ impl Pill {
         let width = (r.width - x - pad).max(0.);
         let render =
             |line: &Line| line.render(&d.stats, d.time, d.cfg.text("clock"), d.windows.len(), feed);
-        if let Some(detail) = &self.detail {
+        if stacked {
+            let top = if self.icon.is_some() {
+                26.
+            } else {
+                (r.height - 30.) * 0.5
+            };
+            let area = r.at(5., top, r.width - 10., 15.);
+            v.scrolling_text(area, &render(&self.text), 11., v.ink, true);
+            if let Some(detail) = &self.detail {
+                v.scrolling_text(
+                    area.at(0., 15., area.width, 15.),
+                    &render(detail),
+                    10.,
+                    v.dim,
+                    false,
+                );
+            }
+        } else if let Some(detail) = &self.detail {
             let mid = r.height * 0.5;
             let h = mid.min(16.);
             v.text(

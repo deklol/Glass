@@ -220,6 +220,11 @@ pub fn pill(d: &Desktop, v: &mut View, r: Rect, id: &str, scale: f32) {
             )
         }
     };
+    if crate::bar::themes::on_side(cfg, id) {
+        v.icon(r.at(0., 9., r.width, 20.), glyph, 16., v.ink);
+        v.center(r.at(3., 32., r.width - 6., 17.), label, 10.5, v.ink, true);
+        return;
+    }
     let pad = cfg.number("padding") as f32 * scale;
     v.icon(
         r.at(pad, 0., 16. * scale, r.height),

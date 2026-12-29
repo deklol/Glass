@@ -20,8 +20,8 @@ use windows::{
         },
         Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow},
         System::Threading::{
-            CreateMutexW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-            WaitForSingleObject,
+            CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, OpenProcess,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, SetEvent, WaitForSingleObject,
         },
         UI::{
             Input::KeyboardAndMouse::{
@@ -569,6 +569,61 @@ fn supervisor_id(args: &[OsString]) -> io::Result<Option<u32>> {
     }
 }
 
+const SETUP_SIGN_IN: &str = "--setup-sign-in";
+const SETUP_DISABLE_SIGN_IN: &str = "--setup-disable-sign-in";
+
+// Both session-local reply events must exist before touching the startup task.
+// Setup owns their lifetime. The token correlates this operation with its waiter.
+fn setup_reply<T>(
+    args: &[OsString],
+    mut open: impl FnMut(&str) -> Option<T>,
+    change: impl FnOnce(bool) -> bool,
+) -> Option<(T, bool)> {
+    let [flag, token] = args else { return None };
+    let (enable, outcome) = match flag.to_str()? {
+        SETUP_SIGN_IN => (true, "Enabled"),
+        SETUP_DISABLE_SIGN_IN => (false, "Disabled"),
+        _ => return None,
+    };
+    let token = token.to_str()?;
+    if token.len() != 32
+        || !token
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let confirmed = open(&format!(r"Local\Glass.SignIn.{token}.{outcome}"))?;
+    let unavailable = open(&format!(r"Local\Glass.SignIn.{token}.Unavailable"))?;
+    Some(if change(enable) {
+        (confirmed, true)
+    } else {
+        (unavailable, false)
+    })
+}
+
+fn setup_sign_in(args: &[OsString]) -> ExitCode {
+    let open = |name: &str| {
+        let name = HSTRING::from(name);
+        // SAFETY: Borrow the terminated name for one non-inheritable open.
+        // Immediately adopt the event handle, including on partial handoff.
+        unsafe {
+            let handle = OpenEventW(EVENT_MODIFY_STATE, false, &name).ok()?;
+            Some(OwnedHandle::from_raw_handle(handle.0))
+        }
+    };
+    let Some((reply, confirmed)) = setup_reply(args, open, crate::startup::set_for_setup) else {
+        return ExitCode::FAILURE;
+    };
+    // SAFETY: The locally owned event stays open through the signal.
+    let sent = unsafe { SetEvent(HANDLE(reply.as_raw_handle())) }.is_ok();
+    if sent && confirmed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 pub(crate) fn packaged<A: crate::Host>(app: impl FnOnce() -> A) -> io::Result<ExitCode> {
     // Only the separate one-window helper may run elevated. Refuse before
     // starting the launcher, processing settings or hiding Explorer.
@@ -578,6 +633,12 @@ pub(crate) fn packaged<A: crate::Host>(app: impl FnOnce() -> A) -> io::Result<Ex
         return Err(io::Error::other("Glass requires a normal user token"));
     }
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if matches!(
+        args.first().and_then(|flag| flag.to_str()),
+        Some(SETUP_SIGN_IN | SETUP_DISABLE_SIGN_IN)
+    ) {
+        return Ok(setup_sign_in(&args));
+    }
     let Some(pid) = supervisor_id(&args)? else {
         return sign_in();
     };
@@ -598,6 +659,79 @@ pub(crate) fn packaged<A: crate::Host>(app: impl FnOnce() -> A) -> io::Result<Ex
     }
     result?;
     Ok(ExitCode::SUCCESS)
+}
+
+#[test]
+fn setup_sign_in_requires_exact_arguments_and_both_reply_events() {
+    let token = "0123456789abcdef0123456789abcdef";
+    let args = [OsString::from(SETUP_SIGN_IN), token.into()];
+    let refuse = |_| panic!("invalid handoff requested a startup change");
+    for bad in [
+        vec![SETUP_SIGN_IN.into()],
+        vec![SETUP_SIGN_IN.into(), token.to_uppercase().into()],
+        vec![SETUP_SIGN_IN.into(), token[..31].into()],
+        vec![SETUP_SIGN_IN.into(), format!("{token}0").into()],
+        vec![SETUP_SIGN_IN.into(), token.replace('f', "g").into()],
+        vec![SETUP_SIGN_IN.into(), token.into(), "extra".into()],
+        vec![SETUP_DISABLE_SIGN_IN.into(), token.into(), "extra".into()],
+        vec!["--supervised".into(), token.into()],
+    ] {
+        assert!(setup_reply::<()>(&bad, |_| panic!("unexpected event open"), refuse).is_none());
+    }
+    for missing in ["Enabled", "Unavailable"] {
+        assert!(
+            setup_reply(
+                &args,
+                |name| (!name.ends_with(missing)).then_some(()),
+                refuse
+            )
+            .is_none()
+        );
+    }
+    for (on, suffix) in [(true, "Enabled"), (false, "Unavailable")] {
+        let mut opened = Vec::new();
+        let reply = setup_reply(
+            &args,
+            |name| {
+                opened.push(name.to_owned());
+                Some(name.to_owned())
+            },
+            |enable| {
+                assert!(enable);
+                on
+            },
+        );
+        assert_eq!(opened.len(), 2);
+        assert_eq!(
+            reply,
+            Some((format!(r"Local\Glass.SignIn.{token}.{suffix}"), on))
+        );
+    }
+    let args = [OsString::from(SETUP_DISABLE_SIGN_IN), token.into()];
+    for missing in ["Disabled", "Unavailable"] {
+        assert!(
+            setup_reply(
+                &args,
+                |name| (!name.ends_with(missing)).then_some(()),
+                refuse
+            )
+            .is_none()
+        );
+    }
+    for (confirmed, suffix) in [(true, "Disabled"), (false, "Unavailable")] {
+        let reply = setup_reply(
+            &args,
+            |name| Some(name.to_owned()),
+            |enable| {
+                assert!(!enable);
+                confirmed
+            },
+        );
+        assert_eq!(
+            reply,
+            Some((format!(r"Local\Glass.SignIn.{token}.{suffix}"), confirmed))
+        );
+    }
 }
 
 #[test]

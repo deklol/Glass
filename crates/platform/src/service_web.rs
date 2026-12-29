@@ -161,6 +161,11 @@ pub(crate) enum Endpoint<'a> {
         token: &'a str,
         body: &'a str,
     },
+    SpotifyState(&'a str),
+    SpotifyControl {
+        token: &'a str,
+        change: crate::spotify::PlaybackChange,
+    },
     DiscordToken(&'a str),
     DiscordAvatar {
         id: &'a str,
@@ -172,18 +177,31 @@ impl<'a> Endpoint<'a> {
     fn spotify_api(&self) -> bool {
         matches!(
             self,
-            Self::SpotifyPlaylists { .. } | Self::SpotifyItems { .. } | Self::SpotifyPlay { .. }
+            Self::SpotifyPlaylists { .. }
+                | Self::SpotifyItems { .. }
+                | Self::SpotifyPlay { .. }
+                | Self::SpotifyState(_)
+                | Self::SpotifyControl { .. }
         )
     }
 
     fn spotify_status(&self, status: u32) -> Outcome<()> {
         match (self, status) {
-            (Self::SpotifyPlay { .. }, 204) => Ok(()),
+            (Self::SpotifyState(_), 204) => {
+                Err("Start playback on a Spotify device, then refresh.")
+            }
+            (Self::SpotifyState(_), 403) => {
+                Err("Spotify declined playback access. Check your account permissions.")
+            }
+            (Self::SpotifyControl { .. }, 200 | 400) => {
+                Err("Spotify did not accept that playback mode.")
+            }
+            (Self::SpotifyPlay { .. } | Self::SpotifyControl { .. }, 204) => Ok(()),
             (Self::SpotifyPlay { .. }, 200 | 400) => Err("Spotify could not play this selection."),
-            (Self::SpotifyPlay { .. }, 403) => {
+            (Self::SpotifyPlay { .. } | Self::SpotifyControl { .. }, 403) => {
                 Err("Playback blocked. Check Premium and device access.")
             }
-            (Self::SpotifyPlay { .. }, 404) => {
+            (Self::SpotifyPlay { .. } | Self::SpotifyControl { .. }, 404) => {
                 Err("Start music on a Spotify device, then try again.")
             }
             (Self::SpotifyItems { .. }, 403 | 404) => {
@@ -286,6 +304,22 @@ impl<'a> Endpoint<'a> {
                 HSTRING::from("/v1/me/player/play"),
                 format!("Authorization: Bearer {token}\r\nContent-Type: application/json\r\n"),
                 Some(body.as_bytes()),
+                0,
+            ),
+            Self::SpotifyState(token) => (
+                w!("api.spotify.com"),
+                w!("GET"),
+                HSTRING::from("/v1/me/player"),
+                format!("Authorization: Bearer {token}\r\n"),
+                None,
+                128 * 1024,
+            ),
+            Self::SpotifyControl { token, change } => (
+                w!("api.spotify.com"),
+                w!("PUT"),
+                HSTRING::from(change.path()),
+                format!("Authorization: Bearer {token}\r\n"),
+                None,
                 0,
             ),
         };
@@ -555,7 +589,25 @@ mod tests {
         assert!(play.spotify_status(404).unwrap_err().contains("device"));
         assert!(play.spotify_status(403).unwrap_err().contains("Premium"));
         assert!(songs.spotify_status(404).unwrap_err().contains("playlist"));
-        for endpoint in [play, songs] {
+        let state = Endpoint::SpotifyState("");
+        let change = Endpoint::SpotifyControl {
+            token: "",
+            change: crate::spotify::PlaybackChange::Shuffle(true),
+        };
+        assert!(state.spotify_status(200).is_ok());
+        assert!(state.spotify_status(204).unwrap_err().contains("device"));
+        assert!(
+            state
+                .spotify_status(403)
+                .unwrap_err()
+                .contains("permissions")
+        );
+        assert!(change.spotify_status(204).is_ok());
+        assert!(change.spotify_status(200).is_err());
+        assert!(change.spotify_status(400).is_err());
+        assert!(change.spotify_status(403).unwrap_err().contains("Premium"));
+        assert!(change.spotify_status(404).unwrap_err().contains("device"));
+        for endpoint in [play, songs, state, change] {
             assert_eq!(endpoint.spotify_status(401), Err(SPOTIFY_SIGN_IN));
             assert_eq!(endpoint.spotify_status(429), Err(SPOTIFY_LIMIT));
             assert!(endpoint.spotify_status(307).is_err());

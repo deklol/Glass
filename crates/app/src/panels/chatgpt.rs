@@ -523,12 +523,18 @@ impl State {
 
     pub(crate) fn pill(&self, v: &mut View, r: Rect, icon: Option<usize>, inset: f32) {
         let side = (r.height - 8.).clamp(12., 23.);
-        logo(v, r.at(inset, (r.height - side) * 0.5, side, side), icon);
         let (title, status) = self.pill_text();
         if v.collect_access {
             v.labels
                 .insert("openChatGPT".into(), format!("Codex · {title} · {status}"));
         }
+        if r.height > r.width {
+            logo(v, r.at((r.width - side) * 0.5, 9., side, side), icon);
+            v.media_title(r.at(5., 34., r.width - 10., 15.), title, 11.);
+            v.scrolling_text(r.at(5., 50., r.width - 10., 15.), status, 10., v.dim, false);
+            return;
+        }
+        logo(v, r.at(inset, (r.height - side) * 0.5, side, side), icon);
         let text = r.at(
             inset + side + 8.,
             r.height * 0.5,

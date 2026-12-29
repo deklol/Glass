@@ -7,6 +7,11 @@ use crate::{
     transitions::{Curve, Transitions},
 };
 
+/// Widget layers include space for the shadow and corner controls. The native
+/// region and compositor use the same layout and rotation limits.
+pub const WIDGET_PADDING: f32 = 48.;
+pub const WIDGET_TILT: f32 = 0.5;
+
 impl Rect {
     pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
         Self {
@@ -209,6 +214,7 @@ pub enum Afterglow {
 #[derive(Clone, PartialEq)]
 pub struct Layer {
     pub afterglow: Option<Afterglow>,
+    pub monochrome: bool,
     pub key: String,
     pub bounds: Rect,
     pub items: Vec<Draw>,
@@ -299,10 +305,129 @@ pub struct Ripple {
     pub rgb: u32,
 }
 
-/// Horizontal position and reach use the same DIPs as the launcher slots.
+/// Shared by the pointer path, compositor and window clipping mask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LauncherLayout {
+    #[default]
+    Row,
+    Dock,
+    Left,
+    Right,
+    Top,
+    TopDock,
+}
+
+impl LauncherLayout {
+    pub fn new(position: &str, dock: bool) -> Self {
+        match (position, dock) {
+            ("Left", _) => Self::Left,
+            ("Right", _) => Self::Right,
+            ("Top", true) => Self::TopDock,
+            ("Top", false) => Self::Top,
+            (_, true) => Self::Dock,
+            (_, false) => Self::Row,
+        }
+    }
+
+    pub fn vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    pub fn axis(self, x: f32, y: f32) -> f32 {
+        if self.vertical() { y } else { x }
+    }
+
+    /// The CSS transform origin, clamped so the magnified bitmap fits the display.
+    pub fn pivot(self, r: Rect, width: f32, height: f32, peak: f32) -> (f32, f32) {
+        let (x, y) = match self {
+            Self::Row => (0.5, 0.65),
+            Self::Dock => (0.5, 0.84),
+            Self::Left => (0.1, 0.5),
+            Self::Right => (0.9, 0.5),
+            Self::Top => (0.5, 0.35),
+            Self::TopDock => (0.5, 0.16),
+        };
+        let fit = |fraction: f32, start: f32, extent: f32, limit: f32| {
+            let gain = peak - 1.;
+            let anchor = fraction * extent;
+            if gain <= 0. {
+                return anchor;
+            }
+            let room = (limit - start - extent).max(0.);
+            anchor.max(extent - room / gain).min(start.max(0.) / gain)
+        };
+        (fit(x, r.x, r.width, width), fit(y, r.y, r.height, height))
+    }
+}
+
+/// Both native input regions and pointer handling use the same physical edges.
+/// A split layout keeps its menu at the top, independently of the launcher.
+#[derive(Clone, Copy)]
+pub struct RevealEdges {
+    launcher: LauncherLayout,
+    menu: bool,
+}
+
+impl RevealEdges {
+    pub fn new(position: &str, menu: bool) -> Self {
+        Self {
+            launcher: LauncherLayout::new(position, false),
+            menu: menu && position != "Top",
+        }
+    }
+
+    pub fn strips(self, (w, h): (f32, f32), depth: f32) -> impl Iterator<Item = Rect> {
+        let x = depth.min(w);
+        let y = depth.min(h);
+        let top = Rect::new(0., 0., w, y);
+        let first = match self.launcher {
+            LauncherLayout::Left => Rect::new(0., 0., x, h),
+            LauncherLayout::Right => Rect::new(w - x, 0., x, h),
+            LauncherLayout::Top | LauncherLayout::TopDock => top,
+            LauncherLayout::Row | LauncherLayout::Dock => Rect::new(0., h - y, w, y),
+        };
+        std::iter::once(first).chain(self.menu.then_some(top))
+    }
+
+    pub fn contains(self, size: (f32, f32), point: (f32, f32), depth: f32) -> bool {
+        self.strips(size, depth)
+            .any(|r| r.contains(point.0, point.1))
+    }
+}
+
+#[test]
+fn auto_hide_preserves_both_split_edges_and_yields_the_interior() {
+    let size = (1920., 1080.);
+    let edges = [
+        ("Left", (1., 500.)),
+        ("Top", (500., 1.)),
+        ("Right", (1919., 500.)),
+        ("Bottom", (500., 1079.)),
+    ];
+    for (side, _) in edges {
+        for split in [false, true] {
+            let reveal = RevealEdges::new(side, split);
+            assert_eq!(
+                reveal.strips(size, 2.).count(),
+                1 + usize::from(split && side != "Top")
+            );
+            assert!(!reveal.contains(size, (500., 500.), 6.));
+            assert!(!reveal.contains(size, (-1., 1.), 6.));
+            for (edge, point) in edges {
+                assert_eq!(
+                    reveal.contains(size, point, 2.),
+                    edge == side || split && edge == "Top"
+                );
+            }
+        }
+    }
+}
+
+/// Position along the strip and reach use the same DIPs as the launcher slots.
 /// The compositor holds the last position during the exit animation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LauncherLens {
+    pub layout: LauncherLayout,
     pub bounds: Rect,
     pub pointer: Option<f32>,
     pub radius: f32,
@@ -322,9 +447,22 @@ impl LauncherLens {
     }
 
     pub fn new(view: &View, bounds: Rect, scale: f32, percent: i32) -> Option<Self> {
+        Self::for_layout(view, bounds, scale, percent, LauncherLayout::Row)
+    }
+
+    pub fn for_layout(
+        view: &View,
+        bounds: Rect,
+        scale: f32,
+        percent: i32,
+        layout: LauncherLayout,
+    ) -> Option<Self> {
         (view.motion && !view.suppress_lens && percent > 100).then_some(Self {
+            layout,
             bounds,
-            pointer: view.over(bounds).then_some(view.cursor.0),
+            pointer: view
+                .over(bounds)
+                .then(|| layout.axis(view.cursor.0, view.cursor.1)),
             radius: 92. * scale,
             peak: percent as f32 / 100.,
         })
@@ -338,8 +476,26 @@ impl LauncherLens {
 }
 
 #[test]
+fn lens_axis_and_origin_follow_the_selected_display_edge() {
+    let icon = Rect::new(150., 150., 30., 30.);
+    for (layout, expected) in [
+        (LauncherLayout::Left, (3., 15.)),
+        (LauncherLayout::Right, (27., 15.)),
+        (LauncherLayout::Top, (15., 10.5)),
+        (LauncherLayout::TopDock, (15., 4.8)),
+        (LauncherLayout::Row, (15., 19.5)),
+        (LauncherLayout::Dock, (15., 25.2)),
+    ] {
+        let (x, y) = layout.pivot(icon, 500., 500., 1.6);
+        assert!((x - expected.0).abs() < 0.001 && (y - expected.1).abs() < 0.001);
+        assert_eq!(layout.axis(2., 3.), if y == 15. { 3. } else { 2. });
+    }
+}
+
+#[test]
 fn pointer_only_updates_use_the_actual_shifted_launcher_bounds() {
     let lens = LauncherLens {
+        layout: LauncherLayout::Row,
         bounds: Rect::new(40., 12., 320., 44.),
         pointer: Some(124.),
         radius: 92.,
@@ -520,6 +676,7 @@ impl View {
         self.clip = None;
         self.layers.push(Layer {
             afterglow: None,
+            monochrome: false,
             key: key.into(),
             bounds,
             items: self.buffers.take(),
@@ -631,6 +788,11 @@ impl View {
     }
 
     fn push(&mut self, rect: Rect, paint: Paint) {
+        self.push_with(rect, || paint)
+    }
+
+    // Delay owned text and glyph creation until the original clipping checks pass.
+    fn push_with(&mut self, rect: Rect, paint: impl FnOnce() -> Paint) {
         if rect.width <= 0. || rect.height <= 0. {
             return;
         }
@@ -654,7 +816,7 @@ impl View {
         }
         layer.items.push(Draw {
             rect: local(rect),
-            paint,
+            paint: paint(),
             clip: self.clip.map(local),
         });
     }
@@ -762,30 +924,38 @@ impl View {
     }
 
     fn draw_field(&mut self, r: Rect, value: &str, offsets: (u32, u32), size: f32) {
-        self.push(
-            r,
-            Paint::Field {
-                value: value.into(),
-                size,
-                offsets,
-                ink: self.ink,
-                accent: self.accent_text(),
-            },
-        );
+        let ink = self.ink;
+        let accent = self.accent_text();
+        self.push_with(r, || Paint::Field {
+            value: value.into(),
+            size,
+            offsets,
+            ink,
+            accent,
+        });
     }
 
     pub fn text(&mut self, r: Rect, value: impl Into<String>, size: f32, rgb: u32, bold: bool) {
-        self.push(
-            r,
-            Paint::Text {
-                value: value.into(),
-                size,
-                rgb,
-                bold,
-                center: false,
-                icon: false,
-            },
-        )
+        self.label(r, || value.into(), size, rgb, bold, false)
+    }
+
+    fn label(
+        &mut self,
+        r: Rect,
+        value: impl FnOnce() -> String,
+        size: f32,
+        rgb: u32,
+        bold: bool,
+        center: bool,
+    ) {
+        self.push_with(r, || Paint::Text {
+            value: value(),
+            size,
+            rgb,
+            bold,
+            center,
+            icon: false,
+        })
     }
 
     pub fn media_title(&mut self, r: Rect, value: &str, size: f32) {
@@ -793,13 +963,15 @@ impl View {
     }
 
     pub fn scrolling_text(&mut self, r: Rect, value: &str, size: f32, rgb: u32, bold: bool) {
-        let text: String = value
-            .chars()
-            .take(128)
-            .filter(|c| !c.is_control())
-            .collect();
+        let text = || {
+            value
+                .chars()
+                .take(128)
+                .filter(|c| !c.is_control())
+                .collect()
+        };
         let Some(speed) = self.title_speed.filter(|s| self.motion && s.is_finite()) else {
-            self.text(r, text, size, rgb, bold);
+            self.label(r, text, size, rgb, bold, false);
             return;
         };
         let crop = self.clip.map_or(r, |clip| r.intersection(clip));
@@ -816,7 +988,7 @@ impl View {
             layer.titles.push(Title {
                 bounds: local(r),
                 crop: local(crop),
-                text,
+                text: text(),
                 size,
                 rgb,
                 bold,
@@ -826,17 +998,7 @@ impl View {
     }
 
     pub fn center(&mut self, r: Rect, value: impl Into<String>, size: f32, rgb: u32, bold: bool) {
-        self.push(
-            r,
-            Paint::Text {
-                value: value.into(),
-                size,
-                rgb,
-                bold,
-                center: true,
-                icon: false,
-            },
-        )
+        self.label(r, || value.into(), size, rgb, bold, true)
     }
 
     pub fn clock_text(&mut self, r: Rect, value: String, size: f32, rgb: u32, style: u8) {
@@ -901,23 +1063,24 @@ impl View {
     }
 
     pub fn icon(&mut self, r: Rect, glyph: char, size: f32, rgb: u32) {
-        self.push(
-            r,
-            Paint::Text {
-                value: glyph.to_string(),
-                size,
-                rgb,
-                bold: false,
-                center: true,
-                icon: true,
-            },
-        )
+        self.push_with(r, || Paint::Text {
+            value: glyph.to_string(),
+            size,
+            rgb,
+            bold: false,
+            center: true,
+            icon: true,
+        })
     }
 
     pub fn app_icon(&mut self, r: Rect, id: isize, fallback: impl Into<String>) {
-        let name = fallback.into();
-        let invert = self.light_surface() && name.eq_ignore_ascii_case("ChatGPT");
-        self.push(r, Paint::AppIcon(id, name, invert, self.ink))
+        let light = self.light_surface();
+        let ink = self.ink;
+        self.push_with(r, || {
+            let name = fallback.into();
+            let invert = light && name.eq_ignore_ascii_case("ChatGPT");
+            Paint::AppIcon(id, name, invert, ink)
+        })
     }
 
     pub fn image(&mut self, r: Rect, bytes: std::sync::Arc<[u8]>) {
@@ -1258,6 +1421,20 @@ pub struct MediaGlow {
 impl MediaGlow {
     const EDGE_ALPHA: f32 = 0.66;
 
+    /// Lift quiet signals at higher slider settings while preserving peak headroom.
+    /// The input already has an envelope. Adding another time filter here would lag.
+    pub fn response(self, level: f32) -> f32 {
+        if !level.is_finite() || !self.intensity.is_finite() {
+            return 0.;
+        }
+        let strength = self.intensity.clamp(0., 1.);
+        let x = level.clamp(0., 1.);
+        // Limit the added light to 15% of the remaining headroom. Quiet
+        // syllables lift quickly and the steady level stays well below a hit.
+        let lift = 0.15 * strength * x / (x + 0.008);
+        strength * (x + (1. - x) * lift)
+    }
+
     /// The surface already applied the intensity slider. Recover the sound level
     /// for the spread so a dimmer preference still gives a full-width crescendo.
     pub fn opacities(self, opacity: f32) -> Option<(f32, f32)> {
@@ -1367,6 +1544,26 @@ pub enum Cursor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_audio_keeps_dynamics_and_peak_headroom() {
+        let mut glow = MediaGlow {
+            color: 0xffffff,
+            radius: 20.,
+            intensity: 1.,
+        };
+        assert!(glow.response(0.05) > 0.17);
+        assert_eq!(glow.response(f32::NAN), 0.);
+        for setting in [0., 0.1, 0.5, 0.8, 1.] {
+            glow.intensity = setting;
+            assert_eq!(glow.response(0.), 0.);
+            assert_eq!(glow.response(1.), setting);
+            for i in 1..=100 {
+                let x = i as f32 / 100.;
+                assert_eq!(glow.response(x) > glow.response(x - 0.01), setting > 0.);
+            }
+        }
+    }
 
     #[test]
     fn glow_depth_follows_sound_and_brightness_follows_the_slider() {
@@ -1669,6 +1866,40 @@ mod tests {
         assert_eq!((v.width, v.height, v.cursor), (640., 480., (11., 12.)));
         assert!(v.clip.is_none() && !v.motion);
         assert_eq!((v.speed, v.ink), (1., style::INK));
+    }
+
+    #[test]
+    fn clipped_labels_skip_conversion_but_partial_rows_keep_text_and_hits() {
+        struct Hidden;
+        impl From<Hidden> for String {
+            fn from(_: Hidden) -> Self {
+                panic!("clipped label converted to owned text")
+            }
+        }
+
+        let mut v = View::new(200., 100., (0., 0.), true);
+        let clip = Rect::new(10., 10., 120., 30.);
+        let hidden = Rect::new(10., 40., 100., 20.);
+        v.layer("list", clip);
+        v.clip(Some(clip));
+        v.text(hidden, Hidden, 12., 0, false);
+        v.center(hidden, Hidden, 12., 0, false);
+        v.app_icon(hidden, 1, Hidden);
+        v.icon(hidden, 'A', 12., 0);
+        v.field(hidden, "hidden", (0, 0));
+        v.button_hit(hidden, "hidden", 3.);
+        assert!(v.layers[0].items.is_empty() && v.hits.is_empty());
+
+        let partial = Rect::new(10., 35., 100., 20.);
+        v.collect_access = true;
+        v.button(partial, "Visible", "open", false);
+        assert_eq!(v.hits[0].rect, partial.intersection(clip));
+        assert_eq!(v.labels["open"], "Visible");
+        let item = v.layers[0].items.last().unwrap();
+        assert_eq!(item.clip, Some(Rect::new(0., 0., 120., 30.)));
+        assert!(
+            matches!(&item.paint, Paint::Text { value, center: true, .. } if value == "Visible")
+        );
     }
 
     #[test]

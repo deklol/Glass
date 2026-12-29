@@ -1,7 +1,11 @@
 //! All geometry is in the bar's unscaled coordinates, including the hit targets.
 use super::{clock, memory, rate, status_date};
 use crate::desktop::Desktop;
-use glass_platform::{sources::LocalTime, text_width};
+use glass_platform::{
+    sources::{Connection, LocalTime},
+    text_width,
+};
+use glass_ui::style::mix;
 use glass_ui::view::{Rect, View};
 
 #[derive(Default)]
@@ -11,6 +15,7 @@ pub(super) struct Status {
     date_width: f32,
     time_width: f32,
     compact_layout: bool,
+    wireless: bool,
     inset: f32,
 }
 
@@ -21,65 +26,131 @@ impl Status {
 
     const COMPACT_FONT: f32 = 14.7;
 
-    pub(super) fn new(t: &LocalTime, format: &str, inset: f32, compact_layout: bool) -> Self {
-        let time = clock(t, format);
-        let sample = if format == "24 h" {
-            "00:00"
-        } else {
-            "00:00 AM"
+    pub(super) fn new(
+        t: &LocalTime,
+        time_format: &str,
+        date_format: &str,
+        inset: f32,
+        compact_layout: bool,
+    ) -> Self {
+        // Measure fixed samples, so changing digits or rolling over at midnight
+        // doesn't move the clock or the other pills.
+        let sample = match time_format {
+            "24 h" => "00:00",
+            "24 h seconds" => "00:00:00",
+            "12 h seconds" => "00:00:00 AM",
+            _ => "00:00 AM",
         };
-        if compact_layout {
-            return Self {
-                time,
-                time_width: text_width(sample, Self::COMPACT_FONT, true).ceil().max(48.),
-                compact_layout,
-                inset: inset.max(13.),
-                ..Self::default()
-            };
-        }
+        let date_width = |text| text_width(text, Self::DATE_SIZE, false).ceil() + 2.;
         Self {
-            // Reserve both lines once by format so the clock stays put at midnight.
-            date_width: text_width("Wednesday 22nd", Self::DATE_SIZE, false)
-                .max(text_width("September 0000", Self::DATE_SIZE, false))
-                .ceil()
-                + 2.,
-            time_width: text_width(sample, 13., true),
+            date_width: match date_format {
+                "Hidden" => 0.,
+                "Short" => date_width("Wed 00 May"),
+                "DD/MM/YYYY" | "MM/DD/YYYY" => date_width("00/00/0000"),
+                "YYYY-MM-DD" => date_width("0000-00-00"),
+                _ => date_width("Wednesday 22nd").max(date_width("September 0000")),
+            },
+            time_width: if compact_layout {
+                text_width(sample, Self::COMPACT_FONT, true).ceil().max(48.)
+            } else {
+                text_width(sample, 13., true).ceil()
+            },
             compact_layout,
-            date: status_date(t),
-            time,
-            inset,
+            wireless: false,
+            date: status_date(t, date_format),
+            time: clock(t, time_format),
+            inset: if compact_layout {
+                inset.max(13.)
+            } else {
+                inset
+            },
+        }
+    }
+
+    pub(super) fn with_connection(mut self, connection: Connection) -> Self {
+        self.wireless = matches!(connection, Connection::Wifi(_));
+        self
+    }
+
+    fn date_space(&self) -> f32 {
+        if self.date_width > 0. {
+            self.date_width + 8.
+        } else {
+            0.
         }
     }
 
     pub(super) fn width(&self, compact: bool) -> f32 {
-        if self.compact_layout {
-            return self.time_width + 20. + 2. * self.inset;
+        let mut width = 2. * self.inset + self.time_width;
+        if !compact {
+            width += self.date_space();
         }
-        let extra = if compact {
-            0.
-        } else {
-            Self::HIDDEN + Self::QUICK + self.date_width + 8.
-        };
-        (2. * self.inset + self.time_width + extra).round()
+        if self.compact_layout {
+            width += if self.wireless { 46. } else { 20. };
+        } else if !compact {
+            width += Self::HIDDEN + Self::QUICK;
+        }
+        width.round()
+    }
+
+    fn draw_clock(&self, v: &mut View, area: Rect, compact: bool, font: f32) {
+        let date_space = if compact { 0. } else { self.date_space() };
+        if date_space > 0. {
+            let line = (area.height * 0.5).min(15.);
+            let y = if self.date[1].is_empty() {
+                (area.height - line) * 0.5
+            } else {
+                area.height * 0.5 - line
+            };
+            let first = area.at(0., y, self.date_width, line);
+            v.center(first, &self.date[0], Self::DATE_SIZE, v.ink, false);
+            if !self.date[1].is_empty() {
+                v.center(
+                    first.at(0., line, self.date_width, line),
+                    &self.date[1],
+                    Self::DATE_SIZE,
+                    v.dim,
+                    false,
+                );
+            }
+        }
+        v.center(
+            area.at(date_space, 0., self.time_width, area.height),
+            &self.time,
+            font,
+            v.ink,
+            true,
+        );
     }
 
     pub(super) fn draw(&self, d: &Desktop, v: &mut View, r: Rect) {
+        let compact = r.width < self.width(false) - 0.5;
         if self.compact_layout {
-            let speaker = r.at(self.inset - 4., 0., 24., r.height);
+            let offset = if self.wireless { 26. } else { 0. };
+            let quick = r.at(16., 0., self.inset + 4. + offset, r.height);
+            let speaker = r.at(self.inset - 4. + offset, 0., 24., r.height);
+            if self.wireless {
+                draw_connection(v, quick.at(1., 0., 15., r.height), d.stats.connection);
+            }
             let muted = d
                 .devices
                 .volume()
                 .or_else(|| d.media.system_volume())
                 .is_some_and(|volume| volume.muted);
-            let time = r.at(speaker.x - r.x + 27., 0., self.time_width, r.height);
             v.icon(
                 speaker,
                 if muted { '\u{e74f}' } else { '\u{e767}' },
                 16.,
                 v.ink,
             );
-            v.hit(speaker, "quick");
-            v.center(time, &self.time, Self::COMPACT_FONT, v.ink, true);
+            v.hit(quick, "quick");
+            let x = speaker.x - r.x + 27.;
+            self.draw_clock(
+                v,
+                r.at(x, 0., r.width - x, r.height),
+                compact,
+                Self::COMPACT_FONT,
+            );
             let tray = r.at(0., 0., 16., r.height);
             if v.over(r) || d.panel == "overflow" {
                 v.icon(tray, '\u{e70e}', 9., v.ink);
@@ -87,7 +158,6 @@ impl Status {
             v.hit(tray, "hiddenIcons");
             return;
         }
-        let compact = r.width < self.width(false) - 0.5;
         let button = |x, width| r.at(x, r.height * 0.09, width, r.height * 0.82);
         let edge = self.inset.min(9.);
         let outer = self.inset - edge;
@@ -114,16 +184,7 @@ impl Status {
         let quick = button(outer + Self::HIDDEN, start - outer - Self::HIDDEN);
         status_hover(v, quick, "quick");
         let volume = d.devices.volume().or_else(|| d.media.system_volume());
-        v.icon(
-            quick.at(edge, 0., 14., quick.height),
-            if d.stats.network.is_some() {
-                '\u{E7F4}'
-            } else {
-                '\u{E774}'
-            },
-            14.,
-            v.ink,
-        );
+        draw_connection(v, quick.at(edge, 0., 14., quick.height), d.stats.connection);
         v.icon(
             quick.at(edge + 22., 0., 15., quick.height),
             if volume.is_some_and(|vol| vol.muted) {
@@ -135,28 +196,56 @@ impl Status {
             v.ink,
         );
         v.hit(quick, "quick");
-        let x = 9.;
-        let line = (r.height * 0.5).min(15.);
-        let center = home.height * 0.5;
-        for (text, y, color) in [
-            (&self.date[0], center - line, v.ink),
-            (&self.date[1], center, v.dim),
-        ] {
-            v.center(
-                home.at(x, y, self.date_width, line),
-                text,
-                Self::DATE_SIZE,
-                color,
-                false,
-            );
+        self.draw_clock(v, home.at(9., 0., home.width - 9., home.height), false, 13.);
+    }
+}
+
+pub(super) fn draw_connection(v: &mut View, area: Rect, connection: Connection) {
+    // The Fluent dot and arcs share a baseline. Keep the empty arcs faintly
+    // visible so a weak signal still reads as Wi-Fi at taskbar size.
+    const WIFI: char = '\u{E701}';
+    let glyph = match connection {
+        Connection::Unavailable => '\u{E774}',
+        Connection::Wired => '\u{E7F4}',
+        Connection::Wifi(Some(4 | 5)) => WIFI,
+        Connection::Wifi(bars) => {
+            v.icon(area, WIFI, 14., mix(v.base, v.ink, 0.35));
+            match bars {
+                Some(1) => '\u{E872}',
+                Some(2) => '\u{E873}',
+                Some(3) => '\u{E874}',
+                _ => return,
+            }
         }
-        v.center(
-            home.at(x + self.date_width + 8., 0., self.time_width, home.height),
-            &self.time,
-            13.,
-            v.ink,
-            true,
-        );
+    };
+    v.icon(area, glyph, 14., v.ink);
+}
+
+#[test]
+fn wireless_status_keeps_empty_arcs_dim_and_never_invents_strength() {
+    use glass_ui::view::Paint;
+    let icons = |connection| {
+        let mut view = View::new(32., 32., (-1., -1.), true);
+        let area = Rect::new(0., 0., 14., 32.);
+        view.layer("bar:status", area);
+        draw_connection(&mut view, area, connection);
+        view.layers[0]
+            .items
+            .iter()
+            .filter_map(|item| match &item.paint {
+                Paint::Text { value, rgb, .. } if *rgb == view.ink => value.chars().next(),
+                _ => None,
+            })
+            .collect::<String>()
+    };
+    assert_eq!(icons(Connection::Unavailable), "\u{E774}");
+    assert_eq!(icons(Connection::Wired), "\u{E7F4}");
+    assert_eq!(icons(Connection::Wifi(None)), "");
+    let levels = [
+        "", "\u{E872}", "\u{E873}", "\u{E874}", "\u{E701}", "\u{E701}",
+    ];
+    for (bars, expected) in levels.into_iter().enumerate() {
+        assert_eq!(icons(Connection::Wifi(Some(bars as u8))), expected);
     }
 }
 
@@ -316,6 +405,9 @@ impl Meters {
     }
 
     pub(super) fn width(&mut self, d: &Desktop, name: &str, inset: f32) -> f32 {
+        if d.cfg.text("theme") == "Drive" && matches!(name, "cpu" | "memory") {
+            return 76.;
+        }
         let reading = self.slot(name).insert(Reading::measure(d, name));
         if d.cfg.enabled("uniform") {
             d.cfg.number("units") as f32
@@ -327,14 +419,68 @@ impl Meters {
     }
 
     pub(super) fn draw(&mut self, d: &Desktop, v: &mut View, r: Rect, name: &str) {
+        if d.cfg.text("theme") == "Drive" && matches!(name, "cpu" | "memory") {
+            let (label, value) = if name == "cpu" {
+                ("CPU", d.stats.cpu.map(|p| p / 100.))
+            } else {
+                (
+                    "RAM",
+                    memory::display(d.stats.memory).fraction.map(|p| p as f32),
+                )
+            };
+            let size = r.height.min(r.width) * 0.85;
+            let face = r.at((r.width - size) * 0.5, (r.height - size) * 0.5, size, size);
+            let center = face.at(0., 0., size, size);
+            v.ring(center, value.unwrap_or(0.), ' ');
+            v.center(
+                face.at(0., size * 0.27, size, size * 0.2),
+                label,
+                size * 0.15,
+                v.dim,
+                true,
+            );
+            v.center(
+                face.at(0., size * 0.47, size, size * 0.28),
+                value.map_or("—".into(), |p| format!("{:.0}%", p * 100.)),
+                size * 0.23,
+                v.ink,
+                true,
+            );
+            return;
+        }
         // DirectWrite remeasures at the scaled font size. Allow one DIP on
         // either side for rounding without moving the text or its neighbours.
         let label = |x, w| r.at(x - 1., 0., w + 2., r.height);
+        let side = super::themes::on_side(&d.cfg, name);
         match self
             .slot(name)
             .take()
             .unwrap_or_else(|| Reading::measure(d, name))
         {
+            Reading::Ring {
+                glyph,
+                fraction,
+                primary,
+                secondary,
+                ..
+            } if side => {
+                v.ring(r.at(22., 6., 20., 20.), fraction, glyph);
+                v.center(r.at(3., 26., 58., 15.), primary, 11., v.ink, true);
+                v.center(r.at(3., 41., 58., 15.), secondary, 10., v.dim, false);
+            }
+            Reading::Cpu { text, .. } if side => {
+                v.center(r.at(0., 5., 64., 15.), "CPU", 10., v.dim, false);
+                v.center(r.at(0., 20., 64., 17.), text, 12., v.ink, true);
+                v.graph(r.at(12., 39., 40., 15.), &d.history[0]);
+            }
+            Reading::Network { rates, .. } if side => {
+                for (text, (glyph, y)) in
+                    rates.into_iter().zip([('\u{e74b}', 4.), ('\u{e74a}', 35.)])
+                {
+                    v.icon(r.at(0., y, 64., 14.), glyph, 12., v.accent_text());
+                    v.center(r.at(0., y + 14., 64., 15.), text, 10., v.ink, false);
+                }
+            }
             Reading::Ring {
                 glyph,
                 fraction,
@@ -449,7 +595,7 @@ mod tests {
             day: 22,
             ..LocalTime::default()
         };
-        let status = Status::new(&time, "12 h", 20., false);
+        let status = Status::new(&time, "12 h", "Full", 20., false);
         assert_eq!(status.date, ["Wednesday 22nd", "September 2027"]);
         for label in &status.date {
             assert!(text_width(label, Status::DATE_SIZE, false) < status.date_width);
@@ -457,8 +603,95 @@ mod tests {
         time.day += 1;
         assert_eq!(
             status.width(false),
-            Status::new(&time, "12 h", 20., false).width(false)
+            Status::new(&time, "12 h", "Full", 20., false).width(false)
         );
+    }
+
+    #[test]
+    fn date_options_keep_the_time_stable_and_collapse_on_narrow_bars() {
+        let morning = LocalTime {
+            year: 2026,
+            month: 1,
+            day: 1,
+            hour: 1,
+            minute: 2,
+            second: 3,
+        };
+        let evening = LocalTime {
+            year: 2027,
+            month: 9,
+            day: 22,
+            hour: 23,
+            minute: 59,
+            second: 59,
+        };
+        for afterglow in [false, true] {
+            let status = |t, date| Status::new(t, "12 h seconds", date, 13., afterglow);
+            let hidden = status(&morning, "Hidden");
+            assert_eq!(hidden.date_space(), 0.);
+            assert_eq!(
+                hidden.width(false) - hidden.time_width,
+                if afterglow { 46. } else { 105. }
+            );
+            for date in ["Full", "Short", "DD/MM/YYYY", "MM/DD/YYYY", "YYYY-MM-DD"] {
+                let early = status(&morning, date);
+                let late = status(&evening, date);
+                assert_eq!(early.width(false), late.width(false));
+                assert_eq!(late.width(true), hidden.width(true));
+                assert_eq!(
+                    late.width(false) - hidden.width(false),
+                    late.date_width + 8.
+                );
+                for label in &late.date {
+                    assert!(text_width(label, Status::DATE_SIZE, false) <= late.date_width);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn date_rows_are_centred_and_hidden_dates_leave_no_gap() {
+        let time = LocalTime {
+            year: 2026,
+            month: 12,
+            day: 9,
+            ..Default::default()
+        };
+        for (date, compact, rows) in [
+            ("Full", false, 2),
+            ("Short", false, 1),
+            ("Hidden", false, 0),
+            ("Full", true, 0),
+        ] {
+            let status = Status::new(&time, "24 h", date, 13., false);
+            let mut view = View::new(320., 42., (-1., -1.), false);
+            let area = Rect::new(0., 0., 320., 42.);
+            view.layer("clock", area);
+            status.draw_clock(&mut view, area, compact, 13.);
+            let items = &view.layers[0].items;
+            assert_eq!(items.len(), rows + 1);
+            let clock = items[rows].rect;
+            if rows == 0 {
+                assert_eq!(clock.x, 0.);
+            } else {
+                let last = items[rows - 1].rect;
+                assert_eq!(items[0].rect.y + last.y + last.height, area.height);
+                assert_eq!(clock.x, last.x + last.width + 8.);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_wifi_width_tracks_adapter_and_stays_stable_across_signal_changes() {
+        let status = |connection| {
+            Status::new(&LocalTime::default(), "24 h", "Hidden", 13., true)
+                .with_connection(connection)
+                .width(false)
+        };
+        let base = status(Connection::Wired);
+        for level in [None, Some(0), Some(2), Some(5)] {
+            assert_eq!(status(Connection::Wifi(level)), base + 26.);
+        }
     }
 
     #[test]
@@ -466,17 +699,23 @@ mod tests {
         let time = LocalTime {
             hour: 23,
             minute: 58,
+            second: 4,
             ..LocalTime::default()
         };
-        for (format, expected) in [("24 h", "23:58"), ("12 h", "11:58 PM")] {
-            let status = Status::new(&time, format, 13., true);
+        for (format, expected) in [
+            ("24 h", "23:58"),
+            ("12 h", "11:58 PM"),
+            ("24 h seconds", "23:58:04"),
+            ("12 h seconds", "11:58:04 PM"),
+        ] {
+            let status = Status::new(&time, format, "Hidden", 13., true);
             assert_eq!(status.time, expected);
             let width = status.width(false);
             assert_eq!(width, status.width(true));
             assert!(width >= 46. + text_width(expected, Status::COMPACT_FONT, true));
             assert_eq!(
                 width,
-                Status::new(&LocalTime::default(), format, 13., true).width(false)
+                Status::new(&LocalTime::default(), format, "Hidden", 13., true).width(false)
             );
         }
     }
@@ -487,7 +726,7 @@ mod tests {
         let desktop = Desktop::new();
         for (width, height) in [(1920., 1080.), (2560., 1440.)] {
             for scale in [0.84, 1., 1.25] {
-                let status = Status::new(&desktop.time, "24 h", 20., false);
+                let status = Status::new(&desktop.time, "24 h", "Full", 20., false);
                 let mut view = View::new(width, height, (-1., -1.), true);
                 let bounds = Rect::new(0., 0., status.width(false) * scale, 44. * scale);
                 view.layer("bar:status", bounds);

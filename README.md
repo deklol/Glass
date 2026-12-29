@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.32 · Windows 11 x64 · Rust · MIT licence" />
+  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.37 · Windows 11 x64 · Rust · MIT licence" />
 </p>
 
 <p align="center">
@@ -66,7 +66,7 @@ Open a CPU, memory, disk or network pill for a closer look. Hardware monitoring 
 
 ## Desktop widgets
 
-Widgets sit behind your windows on the main screen. Press and hold to move, resize or remove one. Right-click for its settings.
+Widgets sit behind your windows on the main screen. Press and hold to move, resize or remove one. Drag freely or turn on **Snap to grid** for 16-pixel alignment. Right-click for settings.
 
 - **Time and date** · Choose a clock format and adjust the type, colour and transparency.
 - **Calendar** · See today, holidays and your events at a glance.
@@ -84,6 +84,10 @@ Widgets sit behind your windows on the main screen. Press and hold to move, resi
 <p align="center"><a href="https://deklol.github.io/Glass-demo/#light">Try Light</a> &nbsp; · &nbsp; <a href="https://deklol.github.io/Glass-demo/#afterglow">Try Afterglow</a></p>
 
 Start in **Settings → Appearance**. Choose **Dark** or **Light**, follow Windows with **System**, or try **Afterglow** for a bright glass rim, peach accents, mint playback glow and lavender thumbnail highlights.
+
+**Mac** pairs a top menu with a floating dock. **Linux** opens with a left launcher and a separate menu. **Drive** has instrument dials, **Modern** has a continuous rail, **Minimalist** has a fine divider and **Clean** uses light cards. Each theme remembers its own colours and layout.
+
+Choose **Settings → Bar → Screen edge** to move the launcher to the top, bottom, left or right. On a side rail, icons stay upright and labels stack. Mac and Linux keep their menu at the top. Glass leaves Windows' work area unchanged, so a floating bar can overlap a maximised window. Use **Hide the taskbar → When in the way** if you want it to yield.
 
 - **Colour** — Pick Cobalt, Lagoon, Orchid, Ember, Sage, Rose or Graphite. Enter a hex value to change a single colour. Your overrides survive a palette change. Use the arrow beside a colour to restore it.
 - **Light and transparency** — Set the hover light, playback glow, thumbnail highlight and active app indicator separately. **Backgrounds** can override every pill and widget at once. Zero opacity removes the backing, blur, rim and shadow. Switch off the override to restore individual choices.
@@ -108,13 +112,13 @@ Right-click the bar and open **Settings**. Search by name or description, or sta
 
 | Plugin | What it adds | How to get started |
 | --- | --- | --- |
-| **Spotify** | Open **Now Playing → Spotify**, browse playlists, filter by title or artist and play a song or a whole playlist. | Connect in **Accounts**. Enable playback separately for an active Premium device. Windows media controls also work without this plugin. |
+| **Spotify** | See album art and a white progress fill in Now Playing. Open the player to browse the current playlist, search songs, shuffle, repeat or open Spotify. | Choose **Connect** in **Accounts**. Allow playback access separately for an active Premium device. Windows media controls also work without this plugin. |
 | **Discord voice** | See the channel, up to five stacked portraits and a count of everyone else. Speaking rings, join and leave messages, call duration and participant volumes make it easier to follow a busy call. | Authorise the Discord desktop app in **Accounts**. Open the pill for the full participant list and timer. |
 | **Gmail** | See the unread count. Optional arrival alerts can detect new messages even if another message was marked read. | Enable the plugin, choose count only or **New email alerts**, then connect Google. Changing the permission can require a fresh sign-in. |
 | **Codex** | See local session status and AI usage limits when available. | Open **Plugins → Codex setup and usage**. The optional status helper provides live session events. No second Codex login is needed. |
 | **Local pill data** | Show a reading from a tool you already run, such as a build result or test count. | Enable the plugin and [pair a local data file](docs/plugin-feed.md) with a custom pill. |
 
-Spotify, Discord and Codex start enabled. Gmail and Local pill data start off. Enabling a plugin does not authorise an account. Open **Settings → Accounts → Open guide** for the illustrated steps. The [offline guide](docs/accounts.html) is also in the setup kit.
+Spotify, Discord and Codex start enabled. Gmail and Local pill data start off. In this build, choose **Connect** beside Spotify or Discord in **Settings → Accounts**. Each person signs in to their own account. Provider restrictions can limit access to approved testers. Gmail has a separate illustrated setup guide.
 
 ## Make your own pill
 
@@ -147,32 +151,36 @@ For external readings, a helper you control writes up to 1 KiB of JSON to a pair
 ## Install or update
 
 > **Private test build · Windows 11 x64**<br>
-> Glass uses a locally trusted test certificate. You need the complete signed kit and its independently supplied checksums. If [Releases](https://github.com/deklol/Glass/releases) is empty, a downloadable build has yet to be published there. The browser demo works without a kit. A source ZIP cannot install Glass.
+> This build uses a locally trusted test certificate. A public release still needs a trusted publisher signature. Visit the [browser demo](https://deklol.github.io/Glass-demo/) to explore Glass without installing it.
 
-1. **Keep a way back.** Extract the kit to a local folder. A first install requires a verified restore point. For an update, keep the previous kit and select its `Release.json` when asked.
-2. **Review setup.** Check the publisher and checksum of **GlassSetup.exe**. Open it as your normal Windows user. Stop if the signer is unexpected or untrusted. [Closing administrator windows](packaging/README.md#closing-administrator-windows) is optional and starts off on a fresh install.
-3. **Open Glass from Start.** Launch at sign-in is optional. Enable the integrations you want in **Settings → Plugins**, then open **Accounts** to connect. The [illustrated account guide](docs/accounts.html) works offline from the kit. On GitHub, save the HTML file and open it locally.
-4. **Choose when to update.** **Settings → About** offers manual checks, automatic downloads and installation when idle. [Private updates](docs/updates.md) require GitHub CLI. Use Glass Setup if administrator window closing is enabled.
+**Already running Glass?** Open **Settings → About → Check now**. Choose **Download** and then **Restart Glass**. This closes Glass and clears any running Glass timer. Windows stays running.
+
+1. **Get started.** Verify the signed ZIP from the [private release](https://github.com/deklol/Glass/releases/latest), extract the entire folder, and open **GlassSetup.exe**. Stop if the signer is unexpected or untrusted.
+2. **Choose your preferences.** Start at sign-in is checked on a fresh installation. Manual upgrades show your existing preference. [Closing administrator windows](packaging/README.md#closing-administrator-windows) is optional.
+3. **Review and install.** On first install, Setup offers to create a Windows restore point. You can use a recent manual point or skip it. Glass always saves its own recovery files. Upgrades back up the existing version and settings.
+4. **Connect your apps.** Select **Open Glass** beside Spotify or Discord, then **Connect**. Approve access with the provider. **Guide** opens illustrated instructions inside Setup. Choose **Set up** for Gmail or **Continue** to skip.
+5. **Finish.** Leave **Launch Glass when finished** checked to start now. Revisit connections in **Settings → Accounts** and [update options](docs/updates.md) in **Settings → About**.
 
 ## Exit, recover or uninstall
 
 Explorer keeps running while Glass is active. Choose **Exit Glass** or use <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>G</kbd>. If Glass stops responding, use the independent recovery shortcut <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>R</kbd>. Check that the Windows taskbar has returned.
 
-To remove Glass, turn off launch at sign-in and choose **Settings → General → Uninstall Glass → Review → Open setup**. Choose **Review removal**. If Glass cannot open the saved kit, exit and use the matching **GlassSetup.exe**. [Installation, rollback and removal guide](packaging/README.md)
+Choose **Settings → General → Uninstall Glass → Review → Open setup**. Glass stays open while you review. Choose **Review uninstall** and confirm to let Setup close Glass, check the Windows taskbars and save a backup before removal. If the saved installer is unavailable, open **GlassSetup.exe** for the installed version. [Installation, rollback and removal guide](packaging/README.md)
 
 Removal retains recovery copies and saved setup files. Unlink accounts before removal if desired. Any optional Codex hooks and separately trusted signing certificate have their own removal steps in the setup guide.
 
 ## File size and RAM
 
-The **0.1.32 Windows x64 test kit** has three useful size figures. The ZIP contains the MSIX, and the MSIX contains the application. These sizes overlap.
+The **0.1.37 Windows x64 installer** contains the compressed package, which includes the application. These sizes overlap.
 
 | File | Size |
 | --- | ---: |
-| Compressed setup ZIP | **2.36 MiB** |
-| Signed Windows package | 2.31 MiB |
-| Main executable, uncompressed | 4.99 MiB |
+| Download from Glass | **2.52 MiB** |
+| Standalone installer | 2.71 MiB |
+| Signed Windows package | 2.45 MiB |
+| Main executable, uncompressed | 5.28 MiB |
 
-**How much RAM does the full desktop use?** We haven’t measured the complete 0.1.32 desktop yet. An isolated offscreen test of the media pill reached **18.4 MiB** of sampled private working set and **62.6 MiB** of peak total working set. The total includes shareable pages. Neither figure predicts your desktop’s memory use.
+**How much RAM does the full desktop use?** We haven’t measured the complete 0.1.37 desktop yet. An earlier isolated offscreen test of the media pill reached **18.4 MiB** of sampled private working set and **62.6 MiB** of peak total working set. The total includes shareable pages. Neither figure predicts your desktop’s memory use.
 
 That test submitted 480 frames in four seconds at 125% scaling. Frame preparation took **0.493 ms at the 95th percentile**. Displayed frame rate, GPU usage and latency still need a live desktop test. [Test conditions and release checklist](docs/release-checklist.md)
 
@@ -187,7 +195,7 @@ The Windows app uses Rust and Windows Composition. The HTML demo runs separately
 
 ## Windows permissions and recovery
 
-The packaged supervisor checks taskbar coverage before hiding Explorer’s bars. It attempts restoration on exit or failure. Glass runs as a normal user. Its optional signed close helper runs on demand for eligible windows. Apps can still ask you to save changes or decline to close. You can revoke the permission in **Glass Setup → Manage permission**.
+The packaged supervisor checks taskbar coverage before hiding Explorer’s bars. It attempts restoration on exit or failure. Glass runs as a normal user. Its optional signed close helper runs on demand for eligible windows. Apps can still ask you to save changes or decline to close. You can revoke the permission in **Glass Setup → Administrator window closing**.
 
 The Start menu can open Windows account settings and request lock, sleep, sign out, restart and shutdown. Save work before confirming. Hardware and Windows policy determine availability. Glass temporarily requests the existing Windows shutdown privilege only when required.
 
@@ -195,7 +203,7 @@ Setup never imports certificates or relaxes Windows security settings. A public 
 
 ## Account access and local data
 
-- **Spotify** requests playlist access through your browser. **Enable playback** adds [Spotify playback permission](https://developer.spotify.com/personal/documentation/web-api/reference/start-a-users-playback) separately. **Discord** uses the desktop client for voice activity and controls. In [publisher-configured builds](docs/provider-setup.md), choose **Connect**. If an ID field appears, follow the guide for that service. Never enter tokens, passwords or client secrets.
+- **Spotify** asks to read your playlists through your browser. Current playback and playback controls require separate approval. **Discord** uses the desktop client for voice activity and controls. [Publisher configuration and access limits](docs/provider-setup.md) apply. Never paste a password, token or client secret into Glass.
 - **Gmail** checks the inbox every two minutes or checks for new arrivals every 30 seconds with optional [metadata access](https://developers.google.com/workspace/gmail/api/auth/scopes). Count-only access permits label edits. Metadata access permits headers. Glass requests IDs, labels and counts, skips message contents and makes no mailbox changes. [Remove Google access](https://myaccount.google.com/connections).
 - **Saved connections** · Windows protects Spotify and Gmail refresh tokens for your account in the installed app’s local cache. Glass Setup excludes that cache from recovery copies. Discord handles its own authorisation. Glass can reconnect when the integration is active. Choose **Disconnect** or **Unlink** in **Accounts** to stop reconnection on this PC.
 - **Local pill data** · A paired helper writes a plain-text snapshot. The file may outlast the reading or the pairing. Keep sensitive information out of it and share the copied path only with a trusted helper.

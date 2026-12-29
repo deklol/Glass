@@ -215,6 +215,22 @@ struct Edit {
 }
 
 impl Snapshot {
+    // Never send a command addressed to the previous item while a metadata
+    // notification or a failed Windows read leaves the current item uncertain.
+    fn keep_display(&mut self, previous: &mut Self) {
+        self.timeline = None;
+        if self.spotify_only == previous.spotify_only
+            && let Some(mut track) = previous.track.take()
+        {
+            track.can_toggle = false;
+            track.can_previous = false;
+            track.can_next = false;
+            track.can_seek = false;
+            self.track = Some(track);
+            self.generation = previous.generation;
+        }
+    }
+
     fn apply(&mut self, edit: Edit) -> bool {
         let volume = match edit.target {
             Target::Master(route) if route == self.route => self.system.as_mut(),
@@ -783,7 +799,7 @@ impl Player {
         }
     }
 
-    fn track(&mut self, changed: bool) -> Option<Track> {
+    fn track(&mut self, changed: bool) -> Option<(Track, Status)> {
         if changed || self.changes.is_none() || self.metadata.is_none() {
             let previous = self.metadata.take();
             let properties = wait(self.session.TryGetMediaPropertiesAsync())?;
@@ -841,7 +857,7 @@ impl Player {
                 }
                 .unwrap_or(false);
         }
-        Some(track)
+        Some((track, status))
     }
 
     fn seek(&self, seconds: u32) -> Option<bool> {
@@ -916,49 +932,88 @@ fn priority(source: &str, playing: bool, current: bool) -> (u8, bool) {
     (rank, current)
 }
 
-fn selected_session(manager: &Manager, spotify_only: bool) -> Option<Session> {
-    let current = manager.GetCurrentSession().ok();
-    let Ok(sessions) = manager.GetSessions() else {
-        return current.filter(|_| !spotify_only);
-    };
-    let count = sessions.Size().ok()?;
-    if !spotify_only && count <= 1 {
-        return current.or_else(|| sessions.GetAt(0).ok());
+fn owns_playback(status: Status) -> bool {
+    matches!(status, Status::Playing | Status::Paused | Status::Changing)
+}
+
+// A Windows "current" change can be caused by focus alone. Only a new
+// Playing edge can take ownership from a playing or paused session.
+struct SessionOrder<'a, T> {
+    owner: Option<&'a T>,
+    playing: &'a [T],
+    spotify_only: bool,
+}
+
+impl<T: Eq> SessionOrder<'_, T> {
+    fn rank(
+        &self,
+        session: &T,
+        source: &str,
+        status: Status,
+        current: bool,
+    ) -> Option<(bool, bool, (u8, bool))> {
+        if status == Status::Closed || self.spotify_only && !is_spotify(source) {
+            return None;
+        }
+        let playing = status == Status::Playing;
+        let started = playing && !self.playing.contains(session);
+        let retained = self.owner == Some(session) && owns_playback(status);
+        Some((started, retained, priority(source, playing, current)))
     }
+}
+
+// Compare the exact session, never its app ID. Two browser sessions can
+// advertise the same source. Commit observed playback only after validation.
+fn selected_session(
+    manager: &Manager,
+    order: &SessionOrder<'_, Session>,
+    observed: &mut Vec<Session>,
+) -> Result<Option<Session>> {
+    observed.clear();
+    let current = manager.GetCurrentSession().ok();
+    let sessions = manager.GetSessions()?;
     let mut best = None;
-    for index in 0..count {
-        let Ok(session) = sessions.GetAt(index) else {
-            continue;
+    for index in 0..sessions.Size()? {
+        let session = sessions.GetAt(index)?;
+        let info = session
+            .SourceAppUserModelId()
+            .and_then(|source| Ok((source, session.GetPlaybackInfo()?.PlaybackStatus()?)));
+        let (source, status) = match info {
+            Ok(info) => info,
+            Err(error) if order.owner == Some(&session) => return Err(error),
+            Err(_) => {
+                if order.playing.contains(&session) {
+                    observed.push(session);
+                }
+                continue;
+            }
         };
-        let Ok(source) = session.SourceAppUserModelId() else {
-            continue;
-        };
-        let source = source.to_string_lossy();
-        if spotify_only && !is_spotify(&source) {
-            continue;
-        }
-        let Ok(status) = session.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()) else {
-            continue;
-        };
-        if status == Status::Closed {
-            continue;
-        }
-        let rank = priority(
-            &source,
-            status == Status::Playing,
+        let Some(rank) = order.rank(
+            &session,
+            &source.to_string_lossy(),
+            status,
             Some(&session) == current.as_ref(),
-        );
+        ) else {
+            continue;
+        };
+        if status == Status::Playing
+            || status == Status::Changing && order.playing.contains(&session)
+        {
+            observed.push(session.clone());
+        }
         if best.as_ref().is_none_or(|(old, _)| rank > *old) {
             best = Some((rank, session));
         }
     }
-    best.map(|(_, session)| session)
+    Ok(best.map(|(_, session)| session))
 }
 
 fn run(receive: Receiver<Request>, queue: Weak<Queue>, updates: &Mutex<Snapshot>) {
     let mut manager: Option<Manager> = None;
     let mut subscription = None;
     let mut player: Option<Player> = None;
+    let mut playing = Vec::new();
+    let mut observed = Vec::new();
     let mut generation = 0u64;
     let mut route = 0u64;
     let mut audio = Audio::default();
@@ -1020,22 +1075,32 @@ fn run(receive: Receiver<Request>, queue: Weak<Queue>, updates: &Mutex<Snapshot>
                 .ok();
             manager = Some(service);
         }
-        let selected = || {
-            manager
-                .as_ref()
-                .and_then(|service| selected_session(service, spotify_only))
+        let mut selected = |owner: Option<&Session>| {
+            let Some(service) = &manager else {
+                observed.clear();
+                return Ok(None);
+            };
+            let order = SessionOrder {
+                owner,
+                playing: &playing,
+                spotify_only,
+            };
+            selected_session(service, &order, &mut observed)
         };
-        let session = selected();
-        let switched = player.as_ref().map(|p| &p.session) != session.as_ref();
-        if switched {
-            player = session.map(|session| Player::new(session, &queue));
+        let owner = player.as_ref().map(|p| &p.session);
+        let selection = selected(owner);
+        let failed = selection.is_err();
+        let switched = selection.as_ref().is_ok_and(|next| owner != next.as_ref());
+        if switched && let Ok(next) = selection {
+            player = next.map(|session| Player::new(session, &queue));
         }
         // Consume the invalidation before dispatch. A notification received
         // while a command is in flight must remain pending for the next pass.
-        let changed = player
-            .as_ref()
-            .is_some_and(|p| p.dirty.swap(false, Ordering::AcqRel));
-        if switched || changed {
+        let changed = !failed
+            && player
+                .as_ref()
+                .is_some_and(|p| p.dirty.swap(false, Ordering::AcqRel));
+        if switched || changed || failed {
             generation = generation.wrapping_add(1);
         }
 
@@ -1089,13 +1154,29 @@ fn run(receive: Receiver<Request>, queue: Weak<Queue>, updates: &Mutex<Snapshot>
 
         // Recheck after asynchronous metadata and artwork. A stale reply must
         // neither publish an old player nor trigger an unbounded retry loop.
-        let mut track = player.as_mut().and_then(|p| p.track(changed)).filter(|_| {
-            player.as_ref().is_some_and(|p| {
-                !p.dirty.load(Ordering::Acquire) && Some(&p.session) == selected().as_ref()
-            })
-        });
-        let prefer_discord =
-            observe_player && !spotify_only && !track.as_ref().is_some_and(|t| t.playing);
+        let playback = player
+            .as_mut()
+            .filter(|_| !failed)
+            .and_then(|p| p.track(changed));
+        let stable = !failed
+            && player.as_ref().is_none_or(|p| {
+                playback.is_some()
+                    && selected(Some(&p.session)).is_ok_and(|s| s.as_ref() == Some(&p.session))
+                    && !p.dirty.load(Ordering::Acquire)
+            });
+        if stable {
+            std::mem::swap(&mut playing, &mut observed);
+        } else if !failed {
+            generation = generation.wrapping_add(1);
+        }
+        observed.clear();
+        let prefer_discord = observe_player
+            && !spotify_only
+            && stable
+            && playback
+                .as_ref()
+                .is_none_or(|(_, status)| !owns_playback(*status));
+        let mut track = playback.filter(|_| stable).map(|(track, _)| track);
         if audio.refresh(track.as_ref().map(|t| t.source.as_str()), prefer_discord) {
             route = route.wrapping_add(1);
         }
@@ -1103,7 +1184,9 @@ fn run(receive: Receiver<Request>, queue: Weak<Queue>, updates: &Mutex<Snapshot>
         if discord {
             track = Some(Track::discord_audio());
         }
-        crate::catalog::prepare_media_icon(track.as_ref().map(|track| track.source.as_str()));
+        if stable {
+            crate::catalog::prepare_media_icon(track.as_ref().map(|track| track.source.as_str()));
+        }
         let rows = if mixer_open() {
             mixer.rows().map(Arc::from)
         } else {
@@ -1133,6 +1216,9 @@ fn run(receive: Receiver<Request>, queue: Weak<Queue>, updates: &Mutex<Snapshot>
         let Ok(mut snapshot) = updates.lock() else {
             break;
         };
+        if !stable {
+            state.keep_display(&mut snapshot);
+        }
         state.peak = snapshot.peak;
         if mixer_open() {
             active.mixer_changed.store(true, Ordering::Release);
@@ -1156,6 +1242,115 @@ fn run(receive: Receiver<Request>, queue: Weak<Queue>, updates: &Mutex<Snapshot>
 mod tests {
     use super::*;
 
+    fn winner(
+        order: &SessionOrder<'_, u8>,
+        current: u8,
+        rows: &[(u8, &str, Status)],
+    ) -> Option<u8> {
+        rows.iter()
+            .filter_map(|&(id, app, status)| {
+                order
+                    .rank(&id, app, status, id == current)
+                    .map(|rank| (rank, id))
+            })
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, id)| id)
+    }
+
+    #[test]
+    fn pause_keeps_the_exact_owner_even_if_a_background_player_remains_active() {
+        let order = SessionOrder {
+            owner: Some(&1),
+            playing: &[1, 2],
+            spotify_only: false,
+        };
+        let video = (1, "Firefox.exe", Status::Paused);
+        let music = (2, "Spotify.exe", Status::Playing);
+        let tab = (3, "Firefox.exe", Status::Paused);
+        assert_eq!(winner(&order, 2, &[music, video, tab]), Some(1));
+        assert_eq!(winner(&order, 3, &[tab, video]), Some(1));
+        let mut paused = SessionOrder {
+            playing: &[],
+            ..order
+        };
+        let idle = (2, "Spotify.exe", Status::Paused);
+        assert_eq!(winner(&paused, 2, &[idle, tab, video]), Some(1));
+        assert_eq!(winner(&paused, 1, &[video, music]), Some(2));
+        assert_eq!(
+            winner(&paused, 1, &[video, (3, "Firefox.exe", Status::Playing)]),
+            Some(3)
+        );
+        paused.spotify_only = true;
+        assert_eq!(winner(&paused, 1, &[video, idle]), Some(2));
+        assert_eq!(winner(&paused, 1, &[video]), None);
+        assert!(owns_playback(Status::Paused));
+        assert!(!owns_playback(Status::Stopped));
+    }
+
+    #[test]
+    fn a_new_start_wins_and_survives_the_post_metadata_check() {
+        let cold = SessionOrder {
+            owner: None,
+            playing: &[],
+            spotify_only: false,
+        };
+        let spotify = (1, "Spotify", Status::Playing);
+        let movie = (2, "vlc.exe", Status::Playing);
+        let both = [spotify, movie];
+        assert_eq!(winner(&cold, 2, &both), Some(1));
+        let started = SessionOrder {
+            owner: Some(&1),
+            playing: &[1],
+            ..cold
+        };
+        assert_eq!(winner(&started, 1, &both), Some(2));
+        let probe = SessionOrder {
+            owner: Some(&2),
+            ..started
+        };
+        assert_eq!(winner(&probe, 1, &both), Some(2));
+        let stable = SessionOrder {
+            playing: &[1, 2],
+            ..probe
+        };
+        assert_eq!(winner(&stable, 1, &both), Some(2));
+        assert_eq!(
+            winner(&stable, 2, &[spotify, (2, "vlc.exe", Status::Closed)]),
+            Some(1)
+        );
+        assert_eq!(winner(&stable, 2, &[spotify]), Some(1));
+        assert_eq!(winner(&stable, 2, &[]), None);
+    }
+
+    #[test]
+    fn invalidated_metadata_keeps_only_the_previous_display_and_respects_mode_changes() {
+        let mut track = Track::discord_audio();
+        track.source = "Firefox.exe".into();
+        track.title = "Paused video".into();
+        track.can_toggle = true;
+        track.can_seek = true;
+        let mut old = Snapshot {
+            generation: 5,
+            track: Some(track),
+            ..Default::default()
+        };
+        let mut held = Snapshot {
+            generation: 6,
+            ..Default::default()
+        };
+        held.keep_display(&mut old);
+        let display = held.track.as_ref().unwrap();
+        assert_eq!(display.title, "Paused video");
+        assert!(!display.can_toggle && !display.can_seek);
+        assert_eq!(held.generation, 5);
+        let mut locked = Snapshot {
+            spotify_only: true,
+            ..Default::default()
+        };
+        locked.keep_display(&mut held);
+        assert!(locked.track.is_none());
+    }
+
     #[test]
     fn playing_spotify_then_browsers_take_precedence_over_windows_default() {
         let spotify = priority("Spotify.exe", true, false);
@@ -1175,7 +1370,14 @@ mod tests {
         // Windows interfaces before balancing successful initialisation.
         unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
         let route = (|| {
-            let session = selected_session(&wait(Manager::RequestAsync())?, false)?;
+            let order = SessionOrder {
+                owner: None,
+                playing: &[],
+                spotify_only: false,
+            };
+            let session =
+                selected_session(&wait(Manager::RequestAsync())?, &order, &mut Vec::new())
+                    .ok()??;
             if session.GetPlaybackInfo().ok()?.PlaybackStatus().ok()? != Status::Playing {
                 return None;
             }

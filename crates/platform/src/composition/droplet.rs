@@ -75,21 +75,19 @@ fn coordinates(half: Half) -> [f32; 26] {
 struct Outline {
     half: [f32; 26],
     size: Vector2,
-    side: f32,
+    edge: BarEdge,
 }
 impl Outline {
     fn point(&self, index: usize) -> Vector2 {
         let point = 2 * index.min(24 - index);
         let (x, y) = (self.half[point], self.half[point + 1]);
         let x = if index <= 12 { x } else { -x };
-        Vector2::new(
-            self.size.X * (0.5 + x * 0.01),
-            self.size.Y * (0.5 + self.side * (y * 0.01 - 0.5)),
-        )
+        let (dx, dy) = self.edge.offset(x * 0.01, y * 0.01 - 0.5);
+        Vector2::new(self.size.X * (0.5 + dx), self.size.Y * (0.5 + dy))
     }
 }
 
-pub(super) fn drain(c: &Compositor, layer: &Layer, side: f32, speed: f32) -> Result<Duration> {
+pub(super) fn drain(c: &Compositor, layer: &Layer, edge: BarEdge, speed: f32) -> Result<Duration> {
     let size = layer.visual.Size()?;
     let duration = transitions::span(DURATION, speed);
     let linear = c.CreateLinearEasingFunction()?;
@@ -113,7 +111,7 @@ pub(super) fn drain(c: &Compositor, layer: &Layer, side: f32, speed: f32) -> Res
     for frame in 0..=40 {
         let t = frame as f32 / 40.;
         let half = sample(&knots, t);
-        let profile = Outline { half, size, side };
+        let profile = Outline { half, size, edge };
         let shape = curves::path(std::array::from_fn::<_, 25, _>(|i| profile.point(i)))?;
         if t == 0. {
             outline.SetPath(&shape)?;
@@ -121,17 +119,17 @@ pub(super) fn drain(c: &Compositor, layer: &Layer, side: f32, speed: f32) -> Res
         path.InsertKeyFrameWithEasingFunction(t, &shape, &linear)?;
         let r = half[6] * 0.01;
         let cy = half[7] * 0.01;
-        centre.InsertKeyFrameWithEasingFunction(
-            t,
-            Vector2::new(0.5, 0.5 + side * (cy - 0.5) / 1.4),
-            &linear,
-        )?;
-        radius.InsertKeyFrameWithEasingFunction(t, Vector2::new(r, r / 1.4), &linear)?;
+        let (dx, dy) = edge.offset(0., (cy - 0.5) / 1.4);
+        centre.InsertKeyFrameWithEasingFunction(t, Vector2::new(0.5 + dx, 0.5 + dy), &linear)?;
+        let (rx, ry) = edge.axes(r, r / 1.4);
+        radius.InsertKeyFrameWithEasingFunction(t, Vector2::new(rx, ry), &linear)?;
         let [x, y, dy, light, alpha] = sample(FLOW, t);
+        let (x, y) = edge.axes(x, y);
         stretch.InsertKeyFrameWithEasingFunction(t, Vector3::new(x, y, 1.), &linear)?;
+        let (dx, dy) = edge.offset(0., dy);
         pull.InsertKeyFrameWithEasingFunction(
             t,
-            Vector3::new(0., dy * side * size.Y, 0.),
+            Vector3::new(dx * size.X, dy * size.Y, 0.),
             &linear,
         )?;
         sheen.InsertKeyFrameWithEasingFunction(t, light, &linear)?;
@@ -152,8 +150,9 @@ pub(super) fn drain(c: &Compositor, layer: &Layer, side: f32, speed: f32) -> Res
     }
     brush.SetGradientOriginOffset(Vector2::new(-0.36, -0.42))?;
     let shine = c.CreateSpriteVisual()?;
-    shine.SetSize(Vector2::new(size.X, 1.4 * size.Y))?;
-    shine.SetOffset(Vector3::new(0., -0.2 * size.Y, 0.))?;
+    let (x, y) = edge.axes(0., 0.2);
+    shine.SetSize(Vector2::new((1. + 2. * x) * size.X, (1. + 2. * y) * size.Y))?;
+    shine.SetOffset(Vector3::new(-x * size.X, -y * size.Y, 0.))?;
     shine.SetBrush(&brush)?;
     shine.SetOpacity(0.)?;
     let clip = c.CreateGeometricClipWithGeometry(&outline)?;
@@ -184,10 +183,18 @@ mod tests {
             let bottom = Outline {
                 half: coordinates(half),
                 size: Vector2::new(100., 100.),
-                side: 1.,
+                edge: BarEdge::Bottom,
             };
             let top = Outline {
-                side: -1.,
+                edge: BarEdge::Top,
+                ..bottom
+            };
+            let left = Outline {
+                edge: BarEdge::Left,
+                ..bottom
+            };
+            let right = Outline {
+                edge: BarEdge::Right,
                 ..bottom
             };
             assert!(half[3].0 < previous);
@@ -195,6 +202,9 @@ mod tests {
             assert!(half.windows(2).all(|p| p[0].1 <= p[1].1));
             for i in 0..=24 {
                 assert!((bottom.point(i).Y + top.point(i).Y - 100.).abs() < 0.001);
+                assert_eq!(right.point(i).X, bottom.point(i).Y);
+                assert_eq!(left.point(i).X, top.point(i).Y);
+                assert_eq!(left.point(i).Y, bottom.point(i).X);
                 assert!((bottom.point(i).X + bottom.point(24 - i).X - 100.).abs() < 0.001);
             }
             if t >= 0.4 {

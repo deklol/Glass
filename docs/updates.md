@@ -21,11 +21,11 @@ If the previous kit is unavailable, Windows keeps the updater inside the package
 ## Manual setup
 
 1. In Glass, open **Settings → About → View updates**. Sign in to GitHub in your browser if needed. Compare the installed version in About with the latest stable release.
-2. Keep the extracted setup kit for your **currently installed version**. Setup needs its `Release.json` and matching files to prepare recovery. If you've lost them, retrieve the same original version before proceeding.
+2. Setup automatically checks its saved copy of your installed version. Keep any older installer available in case the saved copy is missing.
 3. For a newer version, choose `Glass-<version>-Windows-x64.zip` under **Assets**. Check the ZIP's SHA-256 against the publisher's independently supplied value. Extract it into a new folder on a local fixed drive. Keep the old kit separate.
 4. Check **GlassSetup.exe → Properties → Digital Signatures** for the same trusted signer as the installed version. If a signature, version or checksum differs, stop. Never import a certificate from a download to get past a warning.
-5. Open **GlassSetup.exe**. If Setup cannot find a matching saved kit, select **Choose previous kit** and pick its `Release.json`. Choose **Review update**. The reviewed update can restart Glass and clear in-memory timers. Administrator window closing may need fresh approval because the helper's signed location changes.
-6. Keep the new kit and your private recovery receipt. See [setup, recovery and removal](../packaging/README.md) for details.
+5. Open **GlassSetup.exe** or the independently verified standalone installer. Choose **Get started**, check your startup preference, then select **Review update → Update Glass**. A running Glass restarts and clears in-memory timers. Administrator window closing may need fresh approval because the helper's signed location changes. Choose services to connect or skip them, then select **Finish**.
+6. If **Backup unavailable** appears, use **Locate original installer** when offered. For builds without a signed launcher, use an upgrade that includes the matching backup. See [setup, recovery and removal](../packaging/README.md).
 
 ### Optional command-line check
 

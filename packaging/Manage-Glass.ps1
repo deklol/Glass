@@ -6,9 +6,12 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ReleaseHash,
     [string]$PreviousRelease,
     [switch]$Restart,
+    [switch]$CloseForRemoval,
     [switch]$InAppUpdate,
     [switch]$WhenIdle,
     [switch]$EnableAdminClose,
+    [switch]$EnableSignIn,
+    [switch]$DisableSignIn,
     [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$PreviousHash,
     [string]$TrialSettings,
     [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$TrialSettingsHash,
@@ -18,6 +21,7 @@ param(
     [guid]$Snapshot,
     [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$SnapshotHash,
     [switch]$VerifyPoint,
+    [switch]$SkipRestorePoint,
     [ValidateRange(1,9223372036854775807)][long]$ManualPointRecord
 )
 Set-StrictMode -Version Latest
@@ -493,10 +497,11 @@ function Save-GlassSnapshot($Previous, $Settings) {
         Settings = $null
         Pending = $null
         Notes = $null
-        Startup = 'Controlled by Windows user, default off'
+        Startup = 'Sign-in is controlled by Windows for this account'
         ExplorerShell = $shellBefore
     }
     if ($ManualPointRecord) { $record.ManualPointRecord = $ManualPointRecord }
+    if ($SkipRestorePoint) { $record.SkipRestorePoint = $true }
     if ($Action -eq 'Rollback') { $record.Source = $Snapshot.ToString('N') }
     if ($Previous) {
         $record.Family = $installed.PackageFamilyName
@@ -532,15 +537,26 @@ function Save-GlassSnapshot($Previous, $Settings) {
     $receipt = Join-Path $destination 'Snapshot.json'
     $record | ConvertTo-Json -Depth 5 | Out-File -LiteralPath $receipt -Encoding UTF8 -NoClobber
     $recordHash = (Get-FileHash -LiteralPath $receipt).Hash
-    if ($InAppUpdate) {
-        # The UI process exits during deployment. Keep a copy of its normal
-        # receipt for manual recovery, never as a trust anchor for an update.
-        $recordHash | Out-File -LiteralPath (Join-Path $destination 'Snapshot.sha256') -Encoding ASCII -NoClobber
-    }
+    # Convenience copy only. Verification and rollback require an independently retained digest.
+    $recordHash | Out-File -LiteralPath (Join-Path $destination 'Snapshot.sha256') -Encoding ASCII -NoClobber
     Write-Host "Recovery ID $($record.Id) in $destination"
     Write-Host "Record SHA256 $recordHash"
     # Hold the verified backup open during UAC and the package operation.
     [void](Read-GlassSnapshot $transaction $recordHash)
+}
+
+function Start-GlassCheckpoint([string]$Arguments) {
+    # Keep the native Win32 error when the user declines UAC.
+    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'powershell.exe'), $Arguments)
+    $start.WorkingDirectory = [Environment]::SystemDirectory
+    $start.UseShellExecute = $true
+    $start.Verb = 'runas'
+    $start.WindowStyle = 'Hidden'
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $process.WaitForExit()
+        $process.ExitCode
+    } finally { $process.Dispose() }
 }
 
 function Invoke-GlassCheckpoint([guid]$Id, [ValidateSet('Verify','Create')][string]$Mode, [int]$Sequence, [long]$Earliest, [long]$ManualId) {
@@ -549,11 +565,24 @@ function Invoke-GlassCheckpoint([guid]$Id, [ValidateSet('Verify','Create')][stri
     $arguments = '-NoProfile -NonInteractive -File "{0}" -Mode {1} -Transaction {2}' -f $tool, $Mode, $Id
     if ($Mode -eq 'Verify') { $arguments += " -Sequence $Sequence -EarliestUtc $Earliest" }
     if ($ManualId -gt 0) { $arguments += " -ManualPointRecord $ManualId" }
-    $result = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden -PassThru -Wait
-    if ($result.ExitCode -le 0x47000000 -or $result.ExitCode -gt 0x47ffffff) {
-        throw 'Windows restore point verification failed. No package change was attempted.'
+    try {
+        $code = Start-GlassCheckpoint $arguments
+        if ($code -gt 0x47000000 -and $code -le 0x47ffffff) { return $code - 0x47000000 }
+        # Only the signed helper's explicit recovery statuses qualify for retry.
+        $reason = switch ($code) {
+            0x46000001 { if ($ManualId) { 'Manual' } else { 'Unavailable' } }
+            0x46000002 { 'Disabled' }
+            0x46000003 { 'Throttled' }
+            default { throw "The Windows restore point helper stopped unexpectedly ($code)." }
+        }
+    } catch {
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -isnot [ComponentModel.Win32Exception] -or $cause.NativeErrorCode -ne 1223) { throw }
+        $reason = 'Cancelled'
     }
-    $result.ExitCode - 0x47000000
+    $failure = [InvalidOperationException]::new("Windows restore point verification failed ($reason). No package change was attempted.")
+    if ($Action -eq 'Install' -and !$installed -and $Mode -eq 'Create') { $failure.Data['GlassCheckpoint'] = $reason }
+    throw $failure
 }
 
 function Assert-GlassClosed($Package) {
@@ -597,6 +626,9 @@ namespace Glass.Update {
         [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr w, int field);
         [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr w, uint flags);
         [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr w, uint msg, IntPtr a, IntPtr b);
+        [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(uint pid);
+        [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr w, uint msg,
+            UIntPtr page, IntPtr unused, uint flags, uint timeout, out UIntPtr result);
 
         static IntPtr Bar(uint ui, IntPtr monitor) {
             var w = IntPtr.Zero;
@@ -627,6 +659,22 @@ namespace Glass.Update {
             } while (tray != IntPtr.Zero);
             return true;
         }
+        public static bool SetupPage(uint ui, int page) {
+            if (ui == 0 || page < 1 || page > 5) return false;
+            var tray = FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_TrayWnd", null);
+            if (tray == IntPtr.Zero) return false;
+            var primary = MonitorFromWindow(tray, 0);
+            if (primary == IntPtr.Zero) return false;
+            var bar = Bar(ui, primary);
+            uint owner;
+            if (bar == IntPtr.Zero || GetWindowThreadProcessId(bar, out owner) == 0 || owner != ui)
+                return false;
+            if (page < 5) AllowSetForegroundWindow(ui);
+            const uint block = 1, abortIfHung = 2, errorOnExit = 32;
+            UIntPtr result;
+            return SendMessageTimeoutW(bar, 0x8014, (UIntPtr)(uint)page, IntPtr.Zero,
+                block | abortIfHung | errorOnExit, 600, out result) != IntPtr.Zero && result.ToUInt64() == 1;
+        }
         public static bool Quit(uint ui) {
             var bar = Bar(ui, IntPtr.Zero);
             uint owner;
@@ -653,10 +701,21 @@ function Get-GlassPair($Package) {
     $child
 }
 
-function Stop-GlassDesktop($Package) {
+function Get-GlassReadyDesktop($Package) {
+    Initialize-GlassDesktop
     $child = Get-GlassPair $Package
-    if (-not $child -or -not [Glass.Update.Desktop]::Ready($child.ProcessId)) {
-        throw 'Glass is not covering the desktop. Leave Windows unchanged.'
+    if (!$child -or ![Glass.Update.Desktop]::Ready($child.ProcessId) -or
+        (Get-Process -Name glass-close -ErrorAction SilentlyContinue)) {
+        throw 'Wait for Glass to cover all taskbars and finish any pending window close request.'
+    }
+    $child
+}
+
+function Stop-GlassDesktop($Package, $Expected = $null) {
+    $child = Get-GlassReadyDesktop $Package
+    if ($Expected -and ($child.ProcessId -ne $Expected.ProcessId -or $child.ParentProcessId -ne $Expected.ParentProcessId -or
+        $child.CreationDate -ne $Expected.CreationDate)) {
+        throw 'Glass restarted during approval. Review the operation again.'
     }
     $parent = [Diagnostics.Process]::GetProcessById($child.ParentProcessId)
     try {
@@ -679,6 +738,23 @@ function Stop-GlassDesktop($Package) {
     Assert-GlassClosed $Package
 }
 
+function Invoke-GlassRemovalExit($Package, $Release, $Controller) {
+    if ($Action -ne 'Remove' -or !$Package) { throw 'CloseForRemoval requires an installed Glass package and Remove.' }
+    $running = Get-GlassReadyDesktop $Package
+    $plan = 'Exit Glass, restore the Windows taskbar, back up and uninstall Glass'
+    if ($retireClose) { $plan += ' and retire any administrator close permission' }
+    if ($RemoveCodex -and $helper) { $plan += " and remove the Glass Codex helper and $($helper.Hooks)" }
+    if (!$Controller.ShouldProcess($Package.PackageFullName, $plan)) { return $false }
+    Lock-GlassDeployment
+    $active = Get-GlassRegistration
+    Assert-GlassRegistration $active $Release
+    if ($active.PackageFullName -cne $Package.PackageFullName -or $active.InstallLocation -ne $Package.InstallLocation) {
+        throw 'Glass registration changed during approval. Review the operation again.'
+    }
+    Stop-GlassDesktop $active $running
+    $true
+}
+
 function Start-GlassDesktop($Package) {
     Assert-GlassClosed $Package
     if (-not [Glass.Update.Desktop]::Ready(0)) { throw 'Explorer is not ready.' }
@@ -697,6 +773,126 @@ function Start-GlassDesktop($Package) {
     throw 'Glass did not complete the desktop handoff.'
 }
 
+function Send-GlassSetupPage($Package, $Child, [ValidateRange(1,5)][int]$Page) {
+    # Pin the verified process while directing an integer-only request to its primary bar.
+    $process = [Diagnostics.Process]::GetProcessById($Child.ProcessId)
+    try {
+        [void]$process.Handle
+        if ($process.MainModule.FileName -ne (Join-Path $Package.InstallLocation 'glass.exe')) {
+            throw 'Glass changed before the setup page could open.'
+        }
+        # The bar queues requests on its UI thread. Only the completed route returns success.
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        while (!$process.HasExited -and $watch.ElapsedMilliseconds -lt 1500) {
+            if ([Glass.Update.Desktop]::SetupPage($Child.ProcessId, $Page)) { return }
+            Start-Sleep -Milliseconds 150
+        }
+        throw 'Glass did not confirm the selected page. Open Settings > Accounts in Glass.'
+    } finally { $process.Dispose() }
+}
+
+function Open-GlassAfterSetup($Release, [ValidateRange(0,5)][int]$Page) {
+    $current = @{Data=$Release}
+    $package = Get-GlassRegistration
+    Assert-GlassRegistration $package $current
+    if ($Page -and [version]$Release.Version -lt [version]'0.1.35.0') {
+        throw 'Open Settings > Accounts in this version of Glass.'
+    }
+    Initialize-GlassDesktop
+    if (!(Get-GlassPair $package)) { Start-GlassDesktop $package }
+    $child = Get-GlassReadyDesktop $package
+    if ($Page) { Send-GlassSetupPage $package $child $Page }
+}
+
+function Get-GlassSignInPlan($Options, $Installed, $Release) {
+    $enable = $Options['EnableSignIn']
+    $disable = $Options['DisableSignIn']
+    if (!$enable -and !$disable) { return '' }
+    if ($Options['Action'] -ne 'Install' -or $Options['InAppUpdate'] -or $Options['WhenIdle'] -or
+        ($enable -and $disable) -or !$Release.PSObject.Properties['StartupTask'] -or
+        $Release.StartupTask -cne 'GlassDesktop') {
+        throw 'Choose one startup preference during a manual installation or update.'
+    }
+    if ($Installed) {
+        if ([version]$Release.Version -lt [version]'0.1.35.0') {
+            throw 'This update cannot change Windows startup.'
+        }
+    } elseif ($disable -or $Options['PreviousRelease'] -or $Options['Restart'] -or
+              [version]$Release.Version -lt [version]'0.1.33.0') {
+        throw 'A new installation can only request startup at sign-in.'
+    }
+    if ($enable) { return ' and request Glass startup at sign-in for this account' }
+    ' and turn off Glass startup at sign-in for this account'
+}
+
+function Initialize-GlassSignIn {
+    if ('Glass.Setup.SignIn' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace Glass.Setup {
+    public static class SignIn {
+        [ComImport, Guid("45BA127D-10A8-46EA-8AB7-56EA9078943C")]
+        private class ActivationManager { }
+
+        [ComImport, Guid("2E941141-7F97-4756-BA1D-9DECDE894A3D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IApplicationActivationManager {
+            [PreserveSig]
+            int ActivateApplication([MarshalAs(UnmanagedType.LPWStr)] string id,
+                                    [MarshalAs(UnmanagedType.LPWStr)] string arguments,
+                                    uint options, out uint processId);
+        }
+
+        public static bool Request(string family, bool enable) {
+            string token = Guid.NewGuid().ToString("N");
+            string prefix = @"Local\Glass.SignIn." + token;
+            string command = enable ? "--setup-sign-in " : "--setup-disable-sign-in ";
+            bool newResult, newUnavailable;
+            using (var confirmed = new EventWaitHandle(false, EventResetMode.ManualReset,
+                prefix + (enable ? ".Enabled" : ".Disabled"), out newResult))
+            using (var unavailable = new EventWaitHandle(false, EventResetMode.ManualReset, prefix + ".Unavailable", out newUnavailable)) {
+                if (!newResult || !newUnavailable) return false;
+                var manager = (IApplicationActivationManager)new ActivationManager();
+                try {
+                    uint pid;
+                    int hr = manager.ActivateApplication(family + "!Glass", command + token, 0, out pid);
+                    Marshal.ThrowExceptionForHR(hr);
+                    if (pid == 0) return false;
+                    int result = WaitHandle.WaitAny(new WaitHandle[] { confirmed, unavailable }, 20000);
+                    if (result == WaitHandle.WaitTimeout) return false;
+                    // Avoid counting the activation as a third desktop process on the next step.
+                    try {
+                        using (var request = System.Diagnostics.Process.GetProcessById((int)pid))
+                            request.WaitForExit(1000);
+                    } catch (ArgumentException) { } // Already exited.
+                    return result == 0;
+                } finally { Marshal.ReleaseComObject(manager); }
+            }
+        }
+    }
+}
+'@
+}
+
+function Set-GlassSignInAfterInstall($Package, [bool]$Enable) {
+    # Activate the registered package so StartupTask runs with this account's
+    # package identity. The signed, non-elevated setup mode has no desktop UI.
+    try {
+        Initialize-GlassSignIn
+        if ([Glass.Setup.SignIn]::Request($Package.PackageFamilyName, $Enable)) {
+            if ($Enable) { Write-Host 'Sign-in startup is enabled.' }
+            else { Write-Host 'Sign-in startup is disabled.' }
+            return
+        }
+    } catch {
+        # Registration is optional. Keep the verified installation and receipt.
+        Write-Warning "Windows startup registration failed. $($_.Exception.GetBaseException().Message)"
+    }
+    Write-Host 'Sign-in startup could not be confirmed. Check Settings > Apps > Startup > Glass in Windows.'
+}
+
 function Lock-GlassDeployment {
     Assert-GlassPath $recovery
     [void][IO.Directory]::CreateDirectory($recovery)
@@ -712,9 +908,16 @@ function Assert-GlassUpgrade($Old, $New) {
     if ([version]$New.Data.Version -le [version]$Old.Data.Version) { throw 'The update must increase the version.' }
 }
 
-function Test-GlassCheckpointRequired([string]$Operation, [bool]$Register, $PreviousKit) {
+function Assert-GlassCheckpointOptions([string]$Operation, $Package, [long]$Manual, [bool]$Skip) {
+    if ($Manual -and $Skip) { throw 'Choose either a manual restore point or SkipRestorePoint.' }
+    if (($Manual -or $Skip) -and ($Operation -ne 'Install' -or $Package)) {
+        throw 'A manual restore point or SkipRestorePoint applies only to a first installation.'
+    }
+}
+
+function Test-GlassCheckpointRequired([string]$Operation, [bool]$Register, $PreviousKit, [bool]$Skip = $false) {
     # The caller has validated the previous registration, signer and version.
-    $Register -and -not ($Operation -eq 'Install' -and $PreviousKit)
+    $Register -and -not ($Operation -eq 'Install' -and ($PreviousKit -or $Skip))
 }
 
 function Restore-GlassUpdate($Old, $New, $Baseline, $CanRevert) {
@@ -834,7 +1037,7 @@ function Test-GlassTransaction($Backup, $Command) {
     if ((Get-ItemPropertyValue -LiteralPath $shellKey -Name Shell) -cne $record.ExplorerShell) {
         throw 'The Windows shell setting no longer matches the recorded baseline.'
     }
-    $point = 'NotRequired'
+    $point = if ($record.PSObject.Properties['SkipRestorePoint'] -and $record.SkipRestorePoint) { 'Skipped' } else { 'NotRequired' }
     if ($record.RequiresPoint) {
         $point = 'Missing'
         if (Test-Path -LiteralPath $proof -PathType Leaf) {
@@ -850,7 +1053,7 @@ function Test-GlassTransaction($Backup, $Command) {
             }
         } elseif ($finished -or $stage -notin 'Backup','Checkpoint') { throw 'Missing pre-install restore-point record.' }
     }
-    if ($VerifyPoint -and $point -in 'NotRequired','Missing') { throw 'No recorded restore point to verify.' }
+    if ($VerifyPoint -and $point -in 'NotRequired','Skipped','Missing') { throw 'No recorded restore point to verify.' }
     $expected = $current
     if ($record.Operation -eq 'Rollback') {
         $origin = Join-Path $recovery (([guid]$record.Source).ToString('N'))
@@ -896,6 +1099,7 @@ $resume = $false
 $canRevert = $false
 $settings = $null
 try {
+    if ($CloseForRemoval -and $Action -ne 'Remove') { throw 'Only Remove accepts CloseForRemoval.' }
     if ($WhenIdle -and !$InAppUpdate) { throw 'WhenIdle requires an in-app update.' }
     if ($InAppUpdate -and ($Action -ne 'Install' -or !$Restart -or $EnableAdminClose -or
         !$PreviousRelease -or !$PreviousHash -or $TrialSettings -or $TrialSettingsHash -or $TrialPhotosHash)) {
@@ -907,6 +1111,8 @@ try {
     $current = Read-GlassRelease $PSScriptRoot $ReleaseHash
     Open-GlassInput $PSCommandPath $current.Data.Controller 128KB $current.Data.Signer
     $installed = Get-GlassRegistration
+    Assert-GlassCheckpointOptions $Action $installed $ManualPointRecord $SkipRestorePoint.IsPresent
+    $signInPlan = Get-GlassSignInPlan $PSBoundParameters $installed $current.Data
     if ($Action -in 'EnableClose','DisableClose') {
         Invoke-GlassClosePlan $installed $current $PSBoundParameters $PSCmdlet
         return
@@ -938,9 +1144,6 @@ try {
     $initialName = if ($installed) { $installed.PackageFullName }
     $shellKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
     if ($VerifyPoint -and $Action -ne 'Verify') { throw 'Only Verify accepts VerifyPoint.' }
-    if ($ManualPointRecord -and ($Action -ne 'Install' -or $installed)) {
-        throw 'An explicit manual restore point applies only to a first installation.'
-    }
     if ($Action -eq 'Verify') {
         if (-not $Snapshot -or -not $SnapshotHash) { throw 'Supply the recovery ID and trusted snapshot hash.' }
         Test-GlassTransaction (Read-GlassSnapshot $Snapshot $SnapshotHash) $PSCmdlet
@@ -952,7 +1155,7 @@ try {
         return
     }
 
-    if (-not $Restart) { Assert-GlassClosed $installed }
+    if (!$Restart -and !$CloseForRemoval) { Assert-GlassClosed $installed }
     if ($Action -ne 'Rollback' -and ($PSBoundParameters.ContainsKey('Snapshot') -or $SnapshotHash)) { throw 'Only rollback accepts a snapshot.' }
     if (($Action -ne 'Install' -or -not $installed) -and ($PreviousRelease -or $PreviousHash)) {
         throw 'Specify the previous release only when upgrading an installed version.'
@@ -969,6 +1172,7 @@ try {
         }
         'Remove' {
             if (-not $installed) {
+                if ($CloseForRemoval) { throw 'Glass is no longer installed for this account.' }
                 Write-Host 'The package is absent for this user.'
                 if ($RemoveCodex -and $helper -and $PSCmdlet.ShouldProcess($helper.Hooks, 'Remove Glass Codex hooks and helper')) {
                     Remove-GlassCodex $codexHome $CodexHash
@@ -1005,18 +1209,14 @@ try {
 
     if ($remove) { Assert-GlassRegistration $installed $previous }
     $retireClose = ($remove -or $install) -and (Test-GlassCloseSupport $previous)
-    $requiresPoint = Test-GlassCheckpointRequired $Action $install $previous
+    $requiresPoint = Test-GlassCheckpointRequired $Action $install $previous $SkipRestorePoint.IsPresent
     if ($Restart) {
         if (-not (Get-Command Add-AppxPackage).Parameters.ContainsKey('ForceUpdateFromAnyVersion')) {
             throw 'Windows does not support in-place recovery.'
         }
-        Initialize-GlassDesktop
-        $running = Get-GlassPair $installed
-        if (-not $running -or -not [Glass.Update.Desktop]::Ready($running.ProcessId) -or
-            (Get-Process -Name glass-close -ErrorAction SilentlyContinue)) {
-            throw 'Wait for both Glass bars and finish any pending window close request.'
-        }
+        [void](Get-GlassReadyDesktop $installed)
         $plan = "Back up, update to $($current.Data.Version) and restart Glass"
+        $plan += $signInPlan
         if ($retireClose) { $plan += ' and retire any previous administrator close permission' }
         if ($EnableAdminClose) { $plan += ' and request administrator close permission' }
         if (-not $PSCmdlet.ShouldProcess($initialName, $plan)) { return }
@@ -1026,6 +1226,8 @@ try {
         if ($WhenIdle -and ![Glass.Update.Desktop]::Idle()) { throw 'BUSY' }
         $resume = $true
         Stop-GlassDesktop $installed
+    } elseif ($CloseForRemoval) {
+        if (!(Invoke-GlassRemovalExit $installed $previous $PSCmdlet)) { return }
     }
     $settings = Get-GlassSettings $installed
     if (-not $installed) {
@@ -1047,11 +1249,13 @@ try {
     if ($remove) { $summary += " and remove $initialName" }
     if ($RemoveCodex -and $helper) { $summary += " and remove Glass Codex helper and $($helper.Hooks)" }
     if ($requiresPoint) { $summary += ' after a verified restore point' }
+    if ($SkipRestorePoint) { $summary += ' without a Windows restore point' }
+    $summary += $signInPlan
     if ($ManualPointRecord) { $summary += " from manual System Restore event $ManualPointRecord" }
     if ($trial) { $summary += " with a copy of $TrialSettings" }
     if ($retireClose) { $summary += ' and retire any previous administrator close permission' }
     if ($EnableAdminClose) { $summary += ' and request administrator close permission' }
-    if (-not $Restart) {
+    if (!$Restart -and !$CloseForRemoval) {
         if (-not $PSCmdlet.ShouldProcess($summary, 'Back up and apply changes')) { return }
         Lock-GlassDeployment
     }
@@ -1124,8 +1328,9 @@ try {
         Write-Host "Verified updated Glass $($final.Version) and desktop handoff."
     }
     "$Action complete" | Out-File -LiteralPath (Join-Path $destination 'Completed.txt') -Encoding UTF8 -NoClobber
+    if ($signInPlan) { Set-GlassSignInAfterInstall $final $EnableSignIn.IsPresent }
     if ($EnableAdminClose) { Enable-GlassCloseAfterInstall $target }
-    if (-not $Restart) { Write-Host "Verified $Action for this user. No launch was requested." }
+    if (-not $Restart) { Write-Host "Verified $Action for this user. The Glass desktop remains closed." }
 } catch {
     if ($resume) {
         try { Restore-GlassUpdate $previous $current $settings $canRevert }

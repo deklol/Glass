@@ -56,6 +56,78 @@ thread_local! { static PRIOR_WINDOW: Cell<Option<isize>> = const { Cell::new(Non
 thread_local! { static INPUT_OWNER: Cell<Option<HWND>> = const { Cell::new(None) }; }
 thread_local! { static EXIT_REQUESTED: Cell<bool> = const { Cell::new(false) }; }
 thread_local! { static CLOSE_GESTURE: Cell<Option<u32>> = const { Cell::new(None) }; }
+thread_local! { static SETUP_REQUEST: Cell<Option<SetupRequest>> = const { Cell::new(None) }; }
+
+/// Installer navigation only. Approval and account details stay in Glass.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SetupPage {
+    Accounts,
+    Spotify,
+    Discord,
+    Gmail,
+    SkipWelcome,
+}
+
+impl SetupPage {
+    fn decode(w: WPARAM, l: LPARAM) -> Option<Self> {
+        match (w.0, l.0) {
+            (1, 0) => Some(Self::Accounts),
+            (2, 0) => Some(Self::Spotify),
+            (3, 0) => Some(Self::Discord),
+            (4, 0) => Some(Self::Gmail),
+            (5, 0) => Some(Self::SkipWelcome),
+            _ => None,
+        }
+    }
+}
+
+// Setup retries the same integer request for up to 1.5 seconds. The window
+// procedure cannot borrow the host during a synchronous SendMessage callback.
+// Keep one short-lived request on the UI thread and acknowledge it once.
+#[derive(Clone, Copy)]
+struct SetupRequest {
+    target: HWND,
+    page: SetupPage,
+    started: Instant,
+    routed: Option<bool>,
+}
+
+impl SetupRequest {
+    fn current(self, now: Instant) -> bool {
+        now.duration_since(self.started) < Duration::from_millis(1500)
+    }
+}
+
+fn request_setup(
+    target: HWND,
+    page: SetupPage,
+    now: Instant,
+    wake: impl FnOnce() -> bool,
+) -> LRESULT {
+    if let Some(request) = SETUP_REQUEST.get().filter(|request| request.current(now)) {
+        if request.target == target && request.page == page {
+            if let Some(routed) = request.routed {
+                SETUP_REQUEST.set(None);
+                return LRESULT(isize::from(routed));
+            }
+            return LRESULT(2);
+        }
+        if request.routed.is_none() {
+            return LRESULT(0);
+        }
+    }
+    if !wake() {
+        return LRESULT(0);
+    }
+    SETUP_REQUEST.set(Some(SetupRequest {
+        target,
+        page,
+        started: now,
+        routed: None,
+    }));
+    PENDING.set(PENDING.get() | SETUP);
+    LRESULT(2)
+}
 
 /// One use, on the input thread and only while processing the triggering event.
 pub(crate) fn take_close_gesture() -> Option<u32> {
@@ -175,11 +247,13 @@ const SETTINGS: u8 = 8;
 const BLUR: u8 = 16;
 const ACCESS_LAYOUT: u8 = 32;
 const TOPOLOGY: u8 = 64;
+const SETUP: u8 = 128;
 
 const SAMPLE: usize = 1;
 const RETIRE: usize = 2;
 const AUDIO_PULSE: u32 = WM_APP + 18;
 pub(crate) const VOICE_CHANGE: u32 = WM_APP + 19;
+const OPEN_SETUP: u32 = WM_APP + 20;
 const CLASS: windows::core::PCWSTR = w!("Glass.Preview");
 
 pub fn run<A: Host>(app: impl FnOnce() -> A) -> Result<()> {
@@ -280,6 +354,7 @@ fn with_window(app: &mut impl Host) -> Result<()> {
     let mut placement = None;
     loop {
         PENDING.set(0);
+        SETUP_REQUEST.set(None);
         PRIOR_WINDOW.set(None);
         INPUT_OWNER.set(None);
         let mode = app.overlay();
@@ -425,6 +500,21 @@ unsafe extern "system" fn window_message(
     // notifications carry no addresses beyond the callback.
     unsafe {
         let flag = match message {
+            OPEN_SETUP => {
+                let Some(page) = SetupPage::decode(w, l) else {
+                    return LRESULT(0);
+                };
+                // The widget plane shares the class but must never gain focus.
+                if !crate::guardian::installed_desktop()
+                    || !IsWindowVisible(hwnd).as_bool()
+                    || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0
+                {
+                    return LRESULT(0);
+                }
+                return request_setup(hwnd, page, Instant::now(), || {
+                    PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)).is_ok()
+                });
+            }
             WM_MOUSEACTIVATE => {
                 // The widget plane shares the bar's input loop but must never
                 // rise above application windows when a widget is clicked.
@@ -844,6 +934,36 @@ fn pump(
                 }
                 update_peers |= pending & (RESIZE | SETTINGS | TOPOLOGY | ACCESS_LAYOUT) != 0;
                 dirty |= pending != ACCESS_LAYOUT || active.bridge.active() || !peers.is_empty();
+                if pending & SETUP != 0
+                    && let Some(mut request) = SETUP_REQUEST.get()
+                    && request.routed.is_none()
+                    && request.current(Instant::now())
+                {
+                    let skip = request.page == SetupPage::SkipWelcome;
+                    let target = request.target;
+                    let peer = peers.iter_mut().find(|p| p.hwnd() == target);
+                    let ready = (target == hwnd || peer.is_some())
+                        && held.is_none()
+                        && GetCapture().is_invalid()
+                        && app.can_open_setup();
+                    if ready {
+                        if !skip && let Some(peer) = peer {
+                            select_surface(active, peer, app, motion, system_light);
+                            cursor = (-1., -1.);
+                            tracking_leave = None;
+                            place_caret = None;
+                        }
+                        app.open_setup(request.page);
+                        // Focus is best effort. Never activate a bar for Skip.
+                        if !skip && GetForegroundWindow() != target {
+                            let _ = SetForegroundWindow(target);
+                        }
+                        update_peers = true;
+                    }
+                    request.routed = Some(ready || skip);
+                    SETUP_REQUEST.set(Some(request));
+                    continue;
+                }
             }
             // A fast tap may have finished before the first layout. Process
             // ordered edges before painting to avoid flashing the panel.
@@ -1464,6 +1584,60 @@ fn pump(
         }
     }
     Ok(Route::Quit)
+}
+
+#[test]
+fn setup_accepts_only_the_five_integer_navigation_messages() {
+    use SetupPage::*;
+
+    assert_eq!(OPEN_SETUP, 0x8014);
+    for (index, page) in [Accounts, Spotify, Discord, Gmail, SkipWelcome]
+        .into_iter()
+        .enumerate()
+    {
+        let value = WPARAM(index + 1);
+        assert_eq!(SetupPage::decode(value, LPARAM(0)), Some(page));
+        assert_eq!(SetupPage::decode(value, LPARAM(1)), None);
+        assert_eq!(SetupPage::decode(value, LPARAM(-1)), None);
+    }
+    for value in [0, 6, 257, usize::MAX] {
+        assert_eq!(SetupPage::decode(WPARAM(value), LPARAM(0)), None);
+    }
+}
+
+#[test]
+fn setup_retries_acknowledge_only_the_matching_routed_page_once() {
+    use SetupPage::*;
+
+    let now = Instant::now();
+    let send = |target, page| request_setup(target, page, now, || true).0;
+    let complete = |success| {
+        let mut request = SETUP_REQUEST.get().unwrap();
+        request.routed = Some(success);
+        SETUP_REQUEST.set(Some(request));
+        assert_eq!(PENDING.take(), SETUP);
+    };
+    assert_eq!(request_setup(HWND_TOP, Spotify, now, || false).0, 0);
+    assert!(SETUP_REQUEST.get().is_none());
+    assert_eq!(send(HWND_TOP, Spotify), 2);
+    assert_eq!(send(HWND_TOP, Spotify), 2);
+    assert_eq!(send(HWND_TOP, Discord), 0);
+    complete(true);
+    assert_eq!(send(HWND_BOTTOM, Spotify), 2);
+    complete(true);
+    assert_eq!(send(HWND_BOTTOM, Discord), 2);
+    complete(false);
+    assert_eq!(send(HWND_BOTTOM, Discord), 0);
+    assert_eq!(send(HWND_TOP, Accounts), 2);
+    complete(true);
+    assert_eq!(send(HWND_TOP, Accounts), 1);
+    assert_eq!(send(HWND_TOP, Accounts), 2);
+    complete(true);
+    let later = now + Duration::from_secs(2);
+    assert_eq!(request_setup(HWND_TOP, Accounts, later, || true).0, 2);
+    complete(true);
+    assert_eq!(request_setup(HWND_TOP, Accounts, later, || false).0, 1);
+    assert!(SETUP_REQUEST.get().is_none());
 }
 
 #[test]

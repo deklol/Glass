@@ -27,7 +27,7 @@ For installation, updates, removal and recovery, follow [Glass Setup](../../pack
 - **Stash → Snipping Tool** opens the Windows capture interface. Open **Clipboard history** to inspect available items, including supported local ShareX captures. Treat clipboard content and copied files as private.
 - Press **Ctrl + Alt + Shift + G** to exit. **Ctrl + Alt + Shift + R** asks the independent supervisor to restore the Windows bars in an emergency. Launch at sign-in is optional.
 - Use **Settings → About → View updates** to compare your installed version with the private GitHub releases. Keep the matching setup kit for recovery and follow the [update guide](../../docs/updates.md) to install a newer signed build.
-- To uninstall, turn off startup and search Settings for **Uninstall Glass → Review**. If Glass directs you to Setup, choose **Exit Glass**, then open the matching kit and choose **Review removal**. Setup checks and removes the close task before uninstalling.
+- To uninstall, search Settings for **Uninstall Glass → Review → Open setup**. Choose **Review uninstall** and confirm. Setup asks Glass to exit, checks the Windows taskbars and removes the optional administrator close task before uninstalling.
 
 ## Personalise the taskbar
 
@@ -48,7 +48,9 @@ To make a pill, select **Pills → Copy template**, paste the JSON into a plain 
 
 ## Connect accounts
 
-Choose which integrations to use under **Settings → Plugins**. Spotify, Discord and Codex start enabled. Gmail and Local pill data start disabled. Open **Settings → Accounts** and choose **Open guide** under Spotify, Discord voice or Gmail. Enter a public application ID and press **Enter** to save it locally. Never enter a password, token or client secret.
+Manual installation and upgrades offer Spotify, Discord and Gmail before Finish. Choose **Set up** to read the steps and open a service in Glass. **Continue** skips the remaining services. An ordinary first launch can also offer Accounts. Right-click the clock and choose **Settings → Accounts** to return. Use **Manage** to review an existing connection. Only **Connected** indicates an active session.
+
+Enable the plugin and choose a display if prompted. For an app that needs registration, select **Open guide**, follow the illustrated steps and save the public ID with **Enter**. A publisher-configured service can go straight to **Connect**. Approve only the access you want with that provider. Never enter a password, token or client secret in Glass. Spotify, Discord and Codex start enabled. Gmail and Local pill data start disabled.
 
 - [Spotify playlists](../../docs/accounts.html#spotify) → **Connect** asks for permission to read your playlists. Installed Glass tries to reconnect after restart without opening your browser. Windows media controls work without connecting. **Enable playback** requests separate permission to start tracks on the active Spotify device.
 - **Settings → Accounts → Spotify → Disconnect** stops automatic reconnection and clears the saved refresh token while keeping manually pinned playlists. Changing the Spotify client ID also clears the token.
@@ -79,7 +81,9 @@ The diagnostic runner keeps Windows Alt+Tab available throughout the trial unles
 - Hover over a running app for a live Windows thumbnail. Drag past the threshold and release to request movement of the real window. Press **Esc** before release to cancel. The frame can tilt while the live image remains upright. A protected, minimised or suspended source may be unavailable, blank or frozen.
 - In Settings, use the wheel over the sidebar or the controls to scroll them separately. With a sidebar tab focused, use the up and down arrows to change pages. **Page Up** and **Page Down** scroll panel content.
 - The Appearance gallery and wallpaper panel use the same four local presets. Ronda uses the Windows desktop picture. Other presets use stock Windows files where available. Browse, brightness and night tint only affect this preview. Device and radio links open Windows Settings.
-- Hold a widget for 470 ms to enter edit mode. Move it, resize it or use its controls to remove or configure it. Right-click a widget for its settings.
+- Right-click a supported desktop program in Start, search results, the taskbar or Quick launch. **Run as administrator** starts the executable through Windows, which may prompt for approval. **Properties** opens its file properties. Packaged apps and shortcuts with command arguments may lack these options. A Windows Terminal tab belongs to its host. Choose the separate Command Prompt or PowerShell entry in Start to launch that program.
+- Right-click the clock and choose **Date and time format** or open **Settings → Pills → Clock and status → Customise**. Pick Full, Short, a numeric format or Hidden. Select a 12- or 24-hour time with optional seconds, or follow General. These settings affect only the taskbar.
+- Hold a widget for 470 ms to edit. Drag freely by default or turn on **Snap to grid** to align subsequent moves and resizes in 16 logical pixel steps. **Done** saves your choice. **Arrange** resets positions. Right-click a widget to change its settings.
 - In Quick access, use **+** to choose an app by name, usage or file. Scroll or swipe to see more icons. Drag a pin to reorder it. A missing target shows its name and **Unavailable**. Use **+** to remove that pin or browse for its replacement.
 - Click the **speaker beside the clock → Mixer**. The former Cast tile and the button beside the master slider both open the mixer. Drag an app slider, use the wheel over its rail or tab to it and use arrows. Click the speaker on a row to mute it. Scroll on the labels or press Page Up or Page Down to see more. **Back** or **Esc** returns to Quick Settings.
 - The mixer lists identifiable sessions on the default multimedia output. Separate sessions for the same app are numbered. The system slider and wheel over the clock and status group change master volume. Audio changes, opening apps and activating or closing windows are real Windows actions. Outside the supervised desktop, **Power settings** opens Windows Settings.

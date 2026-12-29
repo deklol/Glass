@@ -110,6 +110,19 @@ impl Devices {
         Some((*EXAMPLES.get(value.parse::<usize>().ok()?)?, op == "open"))
     }
 
+    pub(crate) fn draw_side_tray(&self, v: &mut View, r: Rect) {
+        let top = (r.height - self.tray_count() as f32 * 30.) * 0.5;
+        for (i, &id) in self.pins.iter().take(self.tray_count()).enumerate() {
+            tray_icon(
+                self,
+                v,
+                r.at(0., top + 30. * i as f32, r.width, 30.),
+                id,
+                19.,
+            );
+        }
+    }
+
     pub(crate) fn draw_tray(&self, v: &mut View, r: Rect, scale: f32) {
         let start = (r.width - self.tray_count() as f32 * 30. * scale) * 0.5;
         for (i, &id) in self.pins.iter().take(self.tray_count()).enumerate() {

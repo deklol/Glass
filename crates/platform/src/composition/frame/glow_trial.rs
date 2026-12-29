@@ -43,7 +43,7 @@ fn sample(frame: &Direct3D11CaptureFrame) -> Result<(u8, u8)> {
 #[ignore = "GPU compositor test of an isolated synthetic pill, no visible window"]
 fn trial_glow_pixels_follow_interruptions() -> Result<()> {
     tests::with_renderer(|renderer| {
-        for intensity in [0.5, 0.8] {
+        for intensity in [0.5, 0.8, 1.0] {
             eprintln!("Testing brightness {intensity}");
             check_envelope(renderer, intensity)?;
         }
@@ -146,7 +146,7 @@ fn check_envelope(renderer: &Renderer, intensity: f32) -> Result<()> {
                 if dropped_at.is_none() && tick >= 650 {
                     dropped_at = Some(tick + 10);
                 } else if !(1660..2040).contains(&tick) && !(2300..2430).contains(&tick) {
-                    glow.update(level * style.intensity)?;
+                    glow.update(style.response(level))?;
                 }
             }
             tick += 10;

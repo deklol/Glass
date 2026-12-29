@@ -155,7 +155,9 @@ if ((Invoke-GlassAppUpdate 'AppStage' '' '') -cne 'CURRENT' -or $mock.Downloads)
 $mock.Duplicate = $false
 if ((Invoke-GlassAppUpdate 'AppCheck' '' '') -cne 'CURRENT') { throw 'Empty feed offered a version.' }
 Assert-Blocked { Invoke-GlassAppUpdate 'AppApply' '2.10.3' '' } 'CHANGED'
-Assert-Blocked { Get-GlassApplyOptions $hash $null $false } 'previous signed kit'
+foreach ($invalidBackup in $null, @{Hash='bad';Folder='old'}, @{Hash='C'*64;Folder=''}) {
+    Assert-Blocked { Get-GlassApplyOptions $hash $invalidBackup $false } 'could not verify a backup of the installed version'
+}
 $click = Get-GlassApplyOptions $hash @{Hash='C'*64;Folder='old'} $false
 if ($click.WhenIdle -or !$click.InAppUpdate -or !$click.Restart -or $click.Confirm) { throw 'Unexpected interactive options.' }
 Write-Output 'Passed metadata-only checks, no-release handling, stale version and missing rollback pin refusals.'

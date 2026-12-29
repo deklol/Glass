@@ -28,6 +28,16 @@ function Get-GlassManualIdentity($Event, [long]$Id, [datetime]$ReferenceUtc) {
     [pscustomobject]@{ Name = $name; Time = $time }
 }
 
+function Get-GlassCheckpointFailure([Exception]$Fault) {
+    # A fixed registry value name identifies the frequency warning across languages.
+    if ($Fault -is [Management.Automation.ActionPreferenceStopException] -and
+        $Fault.Message.Contains('SystemRestorePointCreationFrequency')) { return 0x46000003 }
+    $cause = $Fault.GetBaseException()
+    if ($cause.HResult -eq 0x80070422 -or
+        ($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 1058)) { return 0x46000002 }
+    return 0x46000001
+}
+
 try {
     $description = "Glass $($Transaction.ToString('N'))"
     if ($ManualPointRecord) {
@@ -57,16 +67,17 @@ try {
             (-not $ManualPointRecord -or
              [Management.ManagementDateTimeConverter]::ToDateTime($_.CreationTime).ToUniversalTime() -ge $started)
     })
-    if ($created.Count -ne 1) { exit 11 }
+    if ($created.Count -ne 1) { exit 0x46000001 }
 
     $time = [Management.ManagementDateTimeConverter]::ToDateTime($created[0].CreationTime).ToUniversalTime()
     $observed = [long]$created[0].SequenceNumber
     if ($time -lt $started -or $time -gt [DateTime]::UtcNow.AddSeconds(1) -or
         ($ManualPointRecord -and $time -gt $manual.Time.AddSeconds(2)) -or
         $observed -lt 1 -or $observed -gt 0xFFFFFF -or
-        ($Mode -eq 'Verify' -and $observed -ne $Sequence)) { exit 12 }
+        ($Mode -eq 'Verify' -and $observed -ne $Sequence)) { exit 0x46000001 }
     # Distinguish verified results from ordinary shell success, cancellation and startup errors.
     exit (0x47000000 + $observed)
 } catch {
-    exit 13
+    if ($_.FullyQualifiedErrorId -match '^(SystemRestoreServiceDisabled|ServiceDisabled),') { exit 0x46000002 }
+    exit (Get-GlassCheckpointFailure $_.Exception)
 }

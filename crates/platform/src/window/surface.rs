@@ -6,7 +6,7 @@ use crate::{
     accessibility::Bridge,
     thumbnails::{Flow, Thumbnails},
 };
-use glass_ui::view::LauncherLens;
+use glass_ui::view::{LauncherLens, RevealEdges};
 
 // Last field of Surface. Destroy only after composition, UIA and DWM release
 // their references, including on a failed initialisation or display removal.
@@ -204,8 +204,9 @@ impl Surface {
             let Some(lens) = input else { continue };
             if lens.stays_inside(x, y) {
                 if let Some(scene) = &mut self.scene {
-                    scene.launcher_pointer(strip, x);
-                    lens.pointer = Some(x);
+                    let position = lens.layout.axis(x, y);
+                    scene.launcher_pointer(strip, position);
+                    lens.pointer = Some(position);
                 }
             } else if lens.pointer.is_some() != lens.bounds.contains(x, y) {
                 return true;
@@ -235,7 +236,7 @@ impl Surface {
         if let Some(style) = self.view.media_glow
             && let Some(scene) = &mut self.scene
         {
-            scene.update_glow(level * style.intensity)?;
+            scene.update_glow(style.response(level))?;
         }
         Ok(())
     }
@@ -285,7 +286,7 @@ impl Surface {
         scene.sync_titles(longest)
     }
 
-    pub fn render(&mut self, edge: Option<bool>) -> Result<bool> {
+    pub fn render(&mut self, edge: Option<RevealEdges>) -> Result<bool> {
         let mut unavailable = false;
         if self.screen.is_some() && self.view.desktop_layers > 0 {
             if self.widgets.is_none() {
@@ -327,7 +328,7 @@ impl Surface {
         true
     }
 
-    fn paint(&mut self, edge: Option<bool>) -> Result<bool> {
+    fn paint(&mut self, edge: Option<RevealEdges>) -> Result<bool> {
         let hwnd = self.hwnd();
         let scale = self.dimensions.2;
         let flow = Flow::from_view(&self.view);

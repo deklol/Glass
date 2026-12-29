@@ -46,17 +46,44 @@ pub(crate) fn metadata(track: &Track) -> (&str, &str) {
     }
 }
 
-/// Use one source identity for the bar, Home and player. A missing cover
-/// never displaces a known application icon.
+fn prefer_cover(mode: &str, spotify: bool, compact: bool) -> bool {
+    mode == "Artwork" || (mode == "Automatic" && (spotify || compact))
+}
+
+// Draw the fallback at the allocated size, even if Spotify is on another device.
+fn spotify_mark(v: &mut View, r: Rect) {
+    let w = r.width;
+    v.rect(r, w * 0.5, 0xffffff, 1.);
+    if v.light_surface() {
+        v.outline(r.inset(0.5), w * 0.5, 0x15191f, 0.24, 1.);
+    }
+    for (i, weight) in [0.087, 0.074, 0.059].into_iter().enumerate() {
+        let k = i as f32;
+        let point = |t: f32| {
+            (
+                r.x + w * (0.19 + 0.044 * k + (0.63 - 0.087 * k) * t),
+                r.y + w * (0.35 + 0.28 * (t - 0.39).powi(2) + 0.15 * k - 0.035),
+            )
+        };
+        let mut a = point(0.);
+        for step in 1..=8 {
+            let b = point(step as f32 / 8.);
+            v.line(a.0, a.1, b.0, b.1, w * weight, 0x15191f);
+            a = b;
+        }
+    }
+}
+
 pub(crate) fn media_image(
     v: &mut View,
     rect: Rect,
     track: &Track,
     cfg: &crate::settings::Settings,
 ) {
-    let cover_only =
-        cfg.compact_layout() && cfg.text("mediaImage") == "Artwork" && track.artwork.is_some();
-    let app = if cover_only {
+    let spotify = is_spotify(&track.source);
+    let prefer = prefer_cover(cfg.text("mediaImage"), spotify, cfg.compact_layout());
+    let cover_only = prefer && (spotify || cfg.compact_layout()) && track.artwork.is_some();
+    let app = if cover_only || spotify {
         None
     } else {
         glass_platform::catalog::resolve_media_icon(&track.source)
@@ -64,7 +91,7 @@ pub(crate) fn media_image(
     if let Some(bytes) = track
         .artwork
         .as_ref()
-        .filter(|_| app.is_none() || cfg.text("mediaImage") == "Artwork")
+        .filter(|_| prefer || (!spotify && app.is_none()))
     {
         v.photo(
             rect,
@@ -79,6 +106,8 @@ pub(crate) fn media_image(
             v.rect(badge, side * 0.5, v.base, 0.96);
             v.app_icon(badge.inset(1.5), id, &track.source);
         }
+    } else if spotify {
+        spotify_mark(v, rect);
     } else if let Some(id) = app {
         v.app_icon(rect, id, &track.source);
     } else {
@@ -110,14 +139,26 @@ pub(crate) fn play_face(
 ) -> u32 {
     use glass_ui::style::{mix, readable};
     let radius = face.height * 0.5;
-    let plain = mix(v.ink, v.accent, hover * 0.2);
+    let spotify = is_spotify(&track.source);
+    let foreground = if spotify { 0x111317 } else { v.base };
+    let plain = if spotify {
+        0xffffff
+    } else {
+        mix(v.ink, v.accent, hover * 0.2)
+    };
     if !show_progress || track.duration == 0 {
         v.rect(face, radius, plain, 1.);
-        return v.base;
+        return foreground;
     }
     let fraction = media_position(track, preview) as f32 / track.duration as f32;
-    let empty = readable(mix(v.base, v.ink, 0.52 + 0.07 * hover), v.base);
-    let full = readable(mix(v.accent, v.ink, 0.16 + 0.14 * hover), v.base);
+    let (empty, full) = if spotify {
+        (mix(0x91969f, 0xbfc5cd, hover), 0xffffff)
+    } else {
+        (
+            readable(mix(v.base, v.ink, 0.52 + 0.07 * hover), v.base),
+            readable(mix(v.accent, v.ink, 0.16 + 0.14 * hover), v.base),
+        )
+    };
     v.rect(face, radius, empty, 1.);
     if fraction > 0. {
         let outer = v.current_clip();
@@ -127,7 +168,7 @@ pub(crate) fn play_face(
         v.rect(face, radius, full, 1.);
         v.clip(outer);
     }
-    v.base
+    foreground
 }
 
 pub(crate) fn transport(track: &Track) -> [(&'static str, char, f32, bool); 3] {
@@ -146,6 +187,8 @@ pub(crate) fn transport(track: &Track) -> [(&'static str, char, f32, bool); 3] {
         ("next", '\u{e893}', 12., track.can_next),
     ]
 }
+
+mod playback;
 
 #[derive(Default)]
 enum Page {
@@ -167,9 +210,19 @@ pub struct Player {
     pins: Vec<Playlist>,
     page: Page,
     results: library::Results,
+    playback_track: Option<(String, String)>,
 }
 
 impl Player {
+    pub(crate) fn start_sign_in(
+        &mut self,
+        cfg: &mut crate::settings::Settings,
+    ) -> Result<(), &'static str> {
+        self.spotify.connect(cfg.sign_in_client("spotifyApp"))?;
+        cfg.pin_client("spotifyApp");
+        Ok(())
+    }
+
     pub fn restore(data: Option<&Value>) -> Self {
         let mut player = Self::default();
         if let Some(pins) = data.and_then(Value::as_array) {
@@ -227,6 +280,7 @@ impl Player {
 
     pub fn leave(&mut self) {
         self.spotify.clear_tracks();
+        self.forget_playback();
         self.results = library::Results::default();
         self.page = Page::Auto;
     }
@@ -287,10 +341,14 @@ impl Desktop {
 
     pub(crate) fn poll_spotify(&mut self) -> bool {
         let loading_page = self.player.spotify.busy_loading();
+        let interacting = self.player.spotify.changing_mode() || self.player.spotify.authorizing();
         let changed = self.player.spotify.poll();
         if changed {
             self.remember_spotify(self.player.spotify.remembered());
             self.player.results.invalidate();
+            if interacting && self.panel == "player" && matches!(self.player.page, Page::Auto) {
+                self.banner(self.player.spotify.message());
+            }
             if self.player.browsing_tracks() && self.player.spotify.track_playlist().is_none() {
                 self.player.page = Page::Library;
                 self.query.clear();
@@ -320,7 +378,7 @@ impl Desktop {
                 spotify.resume(self.cfg.text("spotifyApp"));
             }
         }
-        changed
+        self.sync_playback(changed) || changed
     }
 }
 
@@ -339,6 +397,16 @@ pub fn command(d: &mut Desktop, action: &str) -> Result<(), &'static str> {
     }
     let player = &mut d.player;
     match verb {
+        "openSpotify" => return playback::open_app(d),
+        "state" => return player.spotify.read_playback(),
+        "shuffle" => return player.spotify.toggle_shuffle(),
+        "repeat" => return player.spotify.cycle_repeat(),
+        "allow"
+            if player.spotify.connected()
+                && (!player.spotify.can_read_playback() || !player.spotify.can_play()) =>
+        {
+            return player.spotify.connect_playback(d.cfg.text("spotifyApp"));
+        }
         "auto" | "only" => {
             player.leave();
             player.enter(verb == "only");
@@ -348,8 +416,7 @@ pub fn command(d: &mut Desktop, action: &str) -> Result<(), &'static str> {
             return Ok(());
         }
         "setup" if d.cfg.default_client("spotifyApp").is_some() => {
-            player.spotify.connect(d.cfg.sign_in_client("spotifyApp"))?;
-            d.cfg.pin_client("spotifyApp");
+            player.start_sign_in(&mut d.cfg)?;
             player.page = Page::Library;
             d.changed = true;
         }
@@ -370,6 +437,7 @@ pub fn command(d: &mut Desktop, action: &str) -> Result<(), &'static str> {
             d.changed = true;
         }
         "refresh" => player.spotify.refresh()?,
+        "cancel" => return player.spotify.cancel_sign_in(),
         "disconnect" => {
             d.query.clear();
             d.scroll = 0.;
@@ -401,19 +469,20 @@ pub fn command(d: &mut Desktop, action: &str) -> Result<(), &'static str> {
                 .then_some(())
                 .ok_or("Windows could not open Spotify.");
         }
-        "open" if matches!(player.page, Page::Library) => {
-            let name = player
-                .playlist(id)
-                .ok_or("Playlist unavailable. Refresh the list.")?
-                .name
-                .clone();
-            player.spotify.load_tracks(id)?;
-            player.page = Page::Songs {
-                id: id.into(),
-                name,
-                filter: std::mem::take(&mut d.query),
-                scroll: d.scroll,
-            };
+        "current" => {
+            let id = player
+                .current_playlist()
+                .ok_or("No active Spotify playlist.")?
+                .to_owned();
+            player.browse_playlist(id, &mut d.query, d.scroll)?;
+            if !d.media.spotify_only() {
+                d.media.select_spotify(true);
+                d.track = d.media.current();
+                d.home.seek_preview = None;
+            }
+        }
+        "open" if matches!(player.page, Page::Library) && player.playlist(id).is_some() => {
+            player.browse_playlist(id.to_owned(), &mut d.query, d.scroll)?;
         }
         "more" | "retry"
             if matches!(player.page, Page::Library)
@@ -422,7 +491,7 @@ pub fn command(d: &mut Desktop, action: &str) -> Result<(), &'static str> {
         {
             return player.spotify.load_more_playlists();
         }
-        "more" | "retry" | "allow" | "play" | "song"
+        "more" | "retry" | "play" | "song"
             if let Page::Songs { id: current, .. } = &player.page
                 && player.spotify.track_playlist() == Some(current.as_str()) =>
         {
@@ -430,9 +499,6 @@ pub fn command(d: &mut Desktop, action: &str) -> Result<(), &'static str> {
             return match verb {
                 "more" if spotify.has_more() => spotify.load_more(),
                 "retry" if spotify.track_error().is_some() => spotify.load_more(),
-                "allow" if !spotify.can_play() => {
-                    spotify.connect_playback(d.cfg.text("spotifyApp"))
-                }
                 "play" if current == id && spotify.can_play() => spotify.play(current, None),
                 "song" if spotify.can_play() && spotify.tracks().iter().any(|s| s.id == id) => {
                     spotify.play(current, Some(id))
@@ -452,7 +518,14 @@ pub fn command(d: &mut Desktop, action: &str) -> Result<(), &'static str> {
 }
 
 fn list_top(d: &Desktop) -> f32 {
-    CARD_TOP + Home::player_height(d.track.as_ref()) + if d.track.is_some() { 52. } else { 12. }
+    CARD_TOP
+        + Home::player_height(d.track.as_ref())
+        + if d.track.is_some() { 52. } else { 12. }
+        + if playback::visible(d) {
+            playback::HEIGHT
+        } else {
+            0.
+        }
 }
 
 pub(super) fn height(d: &Desktop) -> f32 {
@@ -525,6 +598,10 @@ pub fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
         let volume = card.at(0., card.height + 8., w, 32.);
         volume_control(v, volume, d.player_volume());
     }
+    if playback::visible(d) {
+        d.player
+            .playback_controls(v, body.at(0., top - playback::HEIGHT, w, 34.));
+    }
     let list = body.at(0., top, w, (body.height + lead - top).max(1.));
     d.max_scroll = lead
         + d.player
@@ -545,6 +622,58 @@ fn field(v: &mut View, rect: Rect, text: &str, hint: &str) {
 mod tests {
     use super::*;
     const ID: &str = "0123456789abcdefghijkl";
+
+    #[test]
+    fn automatic_artwork_follows_spotify_without_overriding_explicit_choices() {
+        for compact in [false, true] {
+            assert!(prefer_cover("Automatic", true, compact));
+            assert_eq!(prefer_cover("Automatic", false, compact), compact);
+            for spotify in [true, false] {
+                assert!(!prefer_cover("App icon", spotify, compact));
+                assert!(prefer_cover("Artwork", spotify, compact));
+            }
+        }
+    }
+
+    #[test]
+    fn spotify_cover_replaces_the_white_fallback_and_keeps_a_white_progress_fill() {
+        use glass_ui::view::Paint;
+        let mut t = Track {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            source: "Spotify.exe".into(),
+            playing: true,
+            position: 25,
+            duration: 100,
+            can_seek: true,
+            can_toggle: true,
+            can_previous: true,
+            can_next: true,
+            tint: None,
+            artwork: None,
+        };
+        let mut v = View::new(200., 80., (-1., -1.), false);
+        let cfg = crate::settings::Settings::default();
+        let area = Rect::new(0., 0., 32., 32.);
+        v.layer("fallback", area);
+        media_image(&mut v, area, &t, &cfg);
+        assert!(matches!(
+            v.layers[0].items[0].paint,
+            Paint::Fill(_, 0xffffff, 1.)
+        ));
+        t.artwork = Some(std::sync::Arc::from(
+            &include_bytes!("../../assets/author.png")[..],
+        ));
+        v.layer("cover", area);
+        media_image(&mut v, area, &t, &cfg);
+        assert_eq!(v.layers[1].items.len(), 1);
+        assert!(matches!(v.layers[1].items[0].paint, Paint::Photo { .. }));
+        v.layer("progress", area);
+        play_face(&mut v, area, &t, None, true, 0.);
+        let fill = &v.layers[2].items[1];
+        assert!(matches!(fill.paint, Paint::Fill(_, 0xffffff, 1.)));
+        assert_eq!(fill.clip, Some(Rect::new(0., 24., 32., 8.)));
+    }
 
     #[test]
     fn a_paused_track_seek_and_unknown_duration_use_the_same_clipped_button() {

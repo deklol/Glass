@@ -1,4 +1,5 @@
 use super::{Effect, Kind, Panel, Rect, Settings, View, Widgets, Window, expand};
+use glass_ui::view::{WIDGET_PADDING, WIDGET_TILT};
 
 const ACCENTS: [u32; 8] = [
     0xf4b489, 0xff8ca0, 0xc0a6ff, 0x87cbff, 0x61dfc2, 0xe4ce88, 0xffffff, 0x18181b,
@@ -229,7 +230,22 @@ impl Widgets {
             0.72,
             2.,
         );
-        // Keep the buttons in the same visual so they follow the widget's tilt.
+        // The desktop clips at the physical display edge even with an expanded
+        // window region. Move only the handles that could swing past that edge.
+        // Keep the same inset while grabbed so the resize handle stays put.
+        let margin = if view.motion {
+            1. + (bounds.width.max(bounds.height) * 0.5 + WIDGET_PADDING)
+                * WIDGET_TILT.to_radians().sin()
+        } else {
+            0.
+        };
+        let safe = |start: f32, limit: f32| {
+            if (0.0..=limit).contains(&(start + 15.)) {
+                start.clamp(margin, (limit - 30. - margin).max(margin))
+            } else {
+                start // An offscreen stack item must scroll back into view first.
+            }
+        };
         for (verb, icon, x, y) in [
             ("remove", '\u{e738}', -8., -8.),
             ("settings", '\u{e713}', bounds.width - 22., -8.),
@@ -240,7 +256,12 @@ impl Widgets {
                 bounds.height - 22.,
             ),
         ] {
-            let button = bounds.at(x, y, 30., 30.);
+            let button = Rect::new(
+                safe(bounds.x + x, view.width),
+                safe(bounds.y + y, view.height),
+                30.,
+                30.,
+            );
             view.rect(
                 button,
                 15.,
@@ -287,6 +308,7 @@ impl Widgets {
             })
             .collect::<Vec<_>>();
         actions.push(("Arrange".into(), "wd:arrange".into()));
+        actions.push(("Snap to grid".into(), "wd:snap".into()));
         actions.push(("Done".into(), "wd:done".into()));
         let content = 120. * actions.len() as f32;
         let width = (content + 10.).min(view.width * 0.98);
@@ -300,9 +322,14 @@ impl Widgets {
         view.layer("widget:tools", expand(r, 24.));
         view.glass(r, 21., 0.88, 0.5);
         view.clip(Some(r.inset(5.)));
+        if view.collect_access {
+            view.checked
+                .insert("wd:snap".into(), self.prefs.snap_to_grid);
+        }
         for (i, (title, action)) in actions.into_iter().enumerate() {
             let x = i as f32 * 120. + 5. - self.toolbar_scroll;
-            view.button(r.at(x, 5., 116., 36.), title, &action, action == "wd:done");
+            let selected = action == "wd:done" || action == "wd:snap" && self.prefs.snap_to_grid;
+            view.button(r.at(x, 5., 116., 36.), title, &action, selected);
         }
         view.clip(None);
     }
@@ -642,7 +669,7 @@ impl Widgets {
         let body = area.at(0., 0., area.width, available);
         view.clip(Some(body));
         let help = glass_ui::view::wrap(
-            "Hold a widget for half a second or choose Edit desktop. Drag to move it or use its lower-right corner to resize it.",
+            "Hold a widget for half a second or choose Edit desktop. Drag to move it or resize from the lower-right corner. Turn on Snap to grid to align edges, or leave it off to place widgets freely.",
             body.width - 22.,
             13.,
         );

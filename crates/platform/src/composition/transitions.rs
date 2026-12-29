@@ -729,14 +729,15 @@ impl Scene {
     }
 
     pub(super) fn rise(&self, layer: &Layer, wave: Wave, r: Rect) -> Result<()> {
-        let distance = (wave.origin - r.x - r.width * 0.5).abs();
+        let centre = wave.edge.axes(r.x + r.width * 0.5, r.y + r.height * 0.5).0;
+        let distance = (wave.origin - centre).abs();
         let delay = wave.delay(true) + (distance * 0.275).min(120.);
         let curve = arrival(distance, 400.).calm(self.curves.calm);
         // An early click can hop while the icon is still rising.
-        self.vertical(&layer.face, curve, delay, 20. * wave.side)
+        self.slide(&layer.face, curve, delay, wave.edge.offset(0., 20.))
     }
 
-    fn vertical(&self, v: &SpriteVisual, curve: Spring, delay: f32, start: f32) -> Result<()> {
+    fn slide(&self, v: &SpriteVisual, curve: Spring, delay: f32, start: (f32, f32)) -> Result<()> {
         let a = self.renderer.compositor.CreateVector3KeyFrameAnimation()?;
         let linear = self.renderer.compositor.CreateLinearEasingFunction()?;
         a.SetDelayTime(span(delay, self.curves.speed))?;
@@ -744,7 +745,10 @@ impl Scene {
             curve.duration().as_secs_f32() * 1000.,
             self.curves.speed,
         ))?;
-        let offset = |p: f32| Vector3::new(0., start * (1. - p) * self.scale, 0.);
+        let offset = |p: f32| {
+            let scale = (1. - p) * self.scale;
+            Vector3::new(start.0 * scale, start.1 * scale, 0.)
+        };
         v.SetOffset(offset(0.))?;
         for (i, t) in curve.samples().into_iter().enumerate() {
             a.InsertKeyFrameWithEasingFunction(i as f32 / STEPS as f32, offset(t), &linear)?;
@@ -752,14 +756,14 @@ impl Scene {
         v.StartAnimation(h!("Offset"), &a)
     }
 
-    pub(super) fn hop(&self, v: &SpriteVisual, mode: Hop, side: f32) -> Result<()> {
+    pub(super) fn hop(&self, v: &SpriteVisual, mode: Hop, edge: BarEdge) -> Result<()> {
         if self.curves.calm {
             return Ok(());
         }
         if mode == Hop::Minimize {
             v.StopAnimation(h!("Scale"))?;
             v.SetScale(zoom(1.))?;
-            return self.vertical(v, BOUNCE, 0., 7. * side);
+            return self.slide(v, BOUNCE, 0., edge.offset(0., 7.));
         }
         let height: f32 = if mode == Hop::Launch { 15. } else { 6. };
         let duration = span(520. * (height / 15.).sqrt(), self.curves.speed);
@@ -768,20 +772,18 @@ impl Scene {
             c.CreateCubicBezierEasingFunction(Vector2::new(0.2, 0.75), Vector2::new(0.45, 1.))?;
         let down =
             c.CreateCubicBezierEasingFunction(Vector2::new(0.55, 0.), Vector2::new(0.8, 0.25))?;
-        let move_y = c.CreateVector3KeyFrameAnimation()?;
+        let movement = c.CreateVector3KeyFrameAnimation()?;
         let scale = c.CreateVector3KeyFrameAnimation()?;
-        move_y.SetDuration(duration)?;
+        movement.SetDuration(duration)?;
         scale.SetDuration(duration)?;
         for (i, (at, p, x, y)) in HOP_POSES.into_iter().enumerate() {
             let ease = if matches!(i, 2 | 4) { &up } else { &down };
-            move_y.InsertKeyFrameWithEasingFunction(
-                at,
-                Vector3::new(0., -side * p * height * self.scale, 0.),
-                ease,
-            )?;
+            let (dx, dy) = edge.offset(0., -p * height * self.scale);
+            movement.InsertKeyFrameWithEasingFunction(at, Vector3::new(dx, dy, 0.), ease)?;
+            let (x, y) = edge.axes(x, y);
             scale.InsertKeyFrameWithEasingFunction(at, Vector3::new(x, y, 1.), ease)?;
         }
-        v.StartAnimation(h!("Offset"), &move_y)?;
+        v.StartAnimation(h!("Offset"), &movement)?;
         v.StartAnimation(h!("Scale"), &scale)
     }
 

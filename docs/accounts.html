@@ -224,7 +224,7 @@ figure .provider { font-size: .79rem; color: var(--accent) }
   <p class="intro">Browse playlists and search for songs from the taskbar. To use play and pause alone, start a track in Spotify desktop and skip setup.</p>
   <div class="info">
     <svg aria-hidden="true"><use href="#shield"/></svg>
-    <p><strong>Start in Settings → Accounts → Spotify.</strong> If you see <strong>Connect</strong> without an empty ID field, <a href="#spotify-connect">skip to Connect</a>. Glass already knows which app to use. You still approve access in Spotify.</p>
+    <p><strong>Open Settings → Accounts.</strong> If you see <strong>Spotify playlists → Connect</strong>, <a href="#spotify-connect">skip straight to sign-in</a>. Glass has the public app ID. You still review playlist access in Spotify. If you see <strong>Set up</strong>, open it and follow the manual steps only if the ID field is empty.</p>
   </div>
   <p class="hint">Steps 1–3 are for manual setup. Spotify limits Personal apps to non-commercial use and up to five additional approved accounts. Registration requires Spotify Premium. <strong>Never paste a password, token or client secret into Glass.</strong></p>
   <ol role="list">
@@ -277,7 +277,7 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     <li id="spotify-connect">
       <div>
         <h2>Connect in Glass</h2>
-        <p>Right-click the Glass clock and choose <strong>Settings</strong>. Check that Spotify is on in <strong>Plugins</strong>, then open <strong>Accounts → Spotify</strong>. Only if you see an empty <strong>Spotify client ID</strong> field, paste the public ID from step 3 and press <strong>Enter</strong>.</p>
+        <p>Right-click the Glass clock and choose <strong>Settings → Accounts</strong>. For manual setup, choose <strong>Set up</strong> beside Spotify and enable the plugin. If the <strong>Spotify client ID</strong> field is empty, paste the public ID from step 3 and press <strong>Enter</strong>.</p>
         <p>Choose <strong>Connect</strong> beside <strong>Spotify playlists</strong>. Glass opens your browser and waits up to two minutes for Spotify to respond.</p>
         <p>In installed Glass, connecting also turns on automatic reconnection for this Windows user. You can turn it off with <strong>Disconnect</strong>.</p>
       </div>
@@ -308,12 +308,14 @@ figure .provider { font-size: .79rem; color: var(--accent) }
       <div>
         <h2>Choose a playlist or a song</h2>
         <p>Open <strong>Now Playing → Spotify</strong>. Scroll or use <strong>Search playlists</strong>, then select a playlist. Scroll through the songs or type a title or artist. Use <strong>Load more</strong> for another page. Press <strong>Esc</strong> to clear a search, then again to return to your playlists.</p>
-        <p>To start music from Glass, choose <strong>Enable playback</strong> and review the extra permission in Spotify. This allows playback control. It doesn’t grant playlist editing. You can keep browsing without enabling it.</p>
-        <p>Check which device is active in Spotify. Choose <strong>Play playlist</strong> or select a song to start there. This requires Spotify Premium and an active device. If the device is asleep or a list is unavailable, choose <strong>Open in Spotify</strong>.</p>
+        <p>For more controls, choose <strong>Allow playback status &amp; controls</strong>. Spotify will ask to let Glass read playback state, including the current item, playlist and active device, and change playback. You can decline and keep browsing. Older connections can still play songs without granting the new read permission.</p>
+        <p>Choose <strong>Current playlist</strong> to scroll or search the songs in the active Spotify playlist. The current song is highlighted when Spotify supplies its ID. Use the refresh icon after switching devices or playlists. Albums and some radio sessions have no playlist.</p>
+        <p>Check which device is active in Spotify. Choose <strong>Play playlist</strong> or select a song to start there. Toggle shuffle or cycle repeat through all, one and off. Playback commands need Premium and a device that accepts them. <strong>Open Spotify</strong> launches the installed app. <strong>Open playlist</strong> opens a specific list there.</p>
       </div>
       <figure aria-hidden="true">
         <div class="panel">
           <div class="row"><span class="muted">Auto</span><span class="button">Spotify</span></div>
+          <div class="row"><span>Current playlist</span><span class="button">Open Spotify</span></div>
           <div class="row"><span>‹ Your playlist</span><span class="button">Play playlist</span></div>
           <div class="field">Search songs or artists</div>
           <div class="row"><svg><use href="#music"/></svg><span>Song · Artist</span><span class="provider">▶</span></div>
@@ -334,7 +336,7 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     </details>
     <details>
       <summary>Why can I see a playlist but no songs?</summary>
-      <p>Spotify can list a playlist in your library without making its contents available to apps. This can happen with Spotify editorial playlists, restricted playlists or unavailable tracks. Choose <strong>Open in Spotify</strong> to try the original.</p>
+      <p>Spotify can list a playlist in your library without making its contents available to apps. This can happen with Spotify editorial playlists, restricted playlists or unavailable tracks. Choose <strong>Open playlist</strong> to try the original.</p>
     </details>
     <details>
       <summary>Can I sign in from the player instead?</summary>
@@ -350,7 +352,7 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     </details>
     <details>
       <summary>How do I disconnect?</summary>
-      <p>In <strong>Settings → Accounts</strong>, select <strong>Disconnect</strong> beside Spotify. This clears the saved refresh token and stops automatic reconnection. Changing the Spotify client ID also clears the token. To revoke permission at Spotify too, visit <a href="https://www.spotify.com/account/apps/" target="_blank" rel="noopener">Manage apps</a> and choose <strong>Remove Access</strong> for the app you authorised. Pinned shortcuts are separate.</p>
+      <p>In <strong>Settings → Accounts</strong>, choose <strong>Manage</strong> beside Spotify and then <strong>Disconnect</strong>. This clears the saved refresh token and stops automatic reconnection. Changing the Spotify client ID also clears the token. To revoke permission at Spotify too, visit <a href="https://www.spotify.com/account/apps/" target="_blank" rel="noopener">Manage apps</a> and choose <strong>Remove Access</strong> for the app you authorised. Pinned shortcuts are separate.</p>
     </details>
     <p class="hint">Spotify documentation · <a href="https://developer.spotify.com/personal/documentation/web-api/concepts/apps" target="_blank" rel="noopener">App registration and limits</a> · <a href="https://developer.spotify.com/personal/documentation/web-api/concepts/redirect_uri" target="_blank" rel="noopener">Redirect addresses</a> · <a href="https://developer.spotify.com/personal/documentation/web-api/concepts/scopes" target="_blank" rel="noopener">Permissions</a> · <a href="https://developer.spotify.com/personal/documentation/web-api/reference/start-a-users-playback" target="_blank" rel="noopener">Playback requirements</a> · <a href="https://support.spotify.com/article/spotify-on-other-apps/" target="_blank" rel="noopener">Remove access</a></p>
   </section>
@@ -360,7 +362,7 @@ figure .provider { font-size: .79rem; color: var(--accent) }
   <p class="intro">See your current voice channel and the speaker on the Glass bar. Open the pill for the full roster, call timer and available controls. Keep the Discord desktop app running on this PC.</p>
   <div class="info">
     <svg aria-hidden="true"><use href="#shield"/></svg>
-    <p><strong>Start in Settings → Accounts → Discord voice.</strong> If you see <strong>Connect</strong> without an empty ID field, <a href="#discord-connect">skip to Connect</a>. Discord restricts desktop control (RPC). Access still depends on your account and Discord’s approval of the app.</p>
+    <p><strong>Open Settings → Accounts.</strong> If you see <strong>Discord desktop → Connect</strong>, <a href="#discord-connect">skip straight to sign-in</a>. If you see <strong>Set up</strong>, open it and follow the manual steps only if the ID field is empty. Discord restricts desktop control (RPC). Access still depends on your account and Discord’s approval of the app.</p>
   </div>
   <p class="hint">Steps 1–3 are for manual setup. You don’t need a bot or a server invite. <strong>Never paste a password, token or client secret into Glass.</strong></p>
   <ol role="list">
@@ -413,12 +415,12 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     <li id="discord-connect">
       <div>
         <h2>Connect in Glass</h2>
-        <p>Open Discord desktop and sign in. Right-click the Glass clock and choose <strong>Settings</strong>. Check that Discord is on in <strong>Plugins</strong>, then open <strong>Accounts → Discord voice</strong>. Only if you see an empty <strong>Discord application ID</strong> field, paste the public ID from step 3 and press <strong>Enter</strong>.</p>
+        <p>Open Discord desktop and sign in. Right-click the Glass clock and choose <strong>Settings → Accounts</strong>. For manual setup, choose <strong>Set up</strong> beside Discord, enable the plugin and choose a display for the voice pill. If the <strong>Discord application ID</strong> field is empty, paste the public ID from step 3 and press <strong>Enter</strong>.</p>
         <p>Choose <strong>Connect</strong> beside <strong>Discord desktop</strong>. Discord desktop checks your permission. If you already approved this app, it can skip the prompt.</p>
       </div>
       <figure aria-hidden="true">
         <div class="panel">
-          <div class="row"><svg><use href="#glass"/></svg><b>Accounts</b><span class="muted">Discord voice</span></div>
+          <div class="row"><svg><use href="#glass"/></svg><b>Accounts</b><span class="muted">Discord</span></div>
           <div class="row focus"><span>Discord desktop</span><span class="button">Connect</span></div>
           <svg class="pointer"><use href="#pointer"/></svg>
         </div>
@@ -480,7 +482,7 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     </details>
     <details>
       <summary>How do I disconnect without leaving the call?</summary>
-      <p>Choose <strong>Glass Settings → Accounts → Discord desktop → Unlink</strong>. This stops automatic reconnection and voice updates, clears the portraits and leaves your call running. To revoke access at Discord too, go to <strong>User Settings → Authorized Apps</strong>, choose the application you approved and select <strong>Deauthorize</strong>.</p>
+      <p>Choose <strong>Glass Settings → Accounts → Discord → Manage → Unlink</strong>. This stops automatic reconnection and voice updates, clears the portraits and leaves your call running. To revoke access at Discord too, go to <strong>User Settings → Authorized Apps</strong>, choose the application you approved and select <strong>Deauthorize</strong>.</p>
     </details>
     <p class="hint">Discord documentation · <a href="https://docs.discord.com/developers/topics/rpc" target="_blank" rel="noopener">Desktop access and testers</a> · <a href="https://docs.discord.com/developers/topics/oauth2" target="_blank" rel="noopener">Authorisation and permissions</a></p>
   </section>
@@ -499,7 +501,7 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     <li id="gmail-plugin">
       <div>
         <h2>Enable the Gmail plugin</h2>
-        <p>Right-click the Glass clock and open <strong>Settings → Plugins → Gmail</strong>. Turn Gmail on, then go to <strong>Settings → Accounts → Gmail</strong>.</p>
+        <p>Right-click the Glass clock and open <strong>Settings → Accounts</strong>. Choose <strong>Set up</strong> beside Gmail, then turn on <strong>Enable Gmail</strong>.</p>
         <p>Leave <strong>New email alerts</strong> off for the count alone, or switch it on for alerts. Already connected? Choose <strong>Disconnect</strong> first, change the setting, then <a href="#gmail-scope">update the permission</a> and sign in again.</p>
       </div>
       <figure aria-hidden="true">
@@ -714,7 +716,7 @@ Get-FileHash -LiteralPath $exe -Algorithm SHA256</code></pre>
 </main>
 <footer>
   <a href="#spotify">Spotify guide</a>　·　<a href="#discord">Discord guide</a>　·　<a href="#gmail">Gmail guide</a>　·　<a href="#codex">Codex guide</a>
-  <p>To use a different registration, disconnect the service first. Under <strong>Settings → Accounts</strong>, turn on <strong>Manual app setup</strong> if available. Enter your public app ID and press <strong>Enter</strong>. To restore the built-in registration, clear that field, press <strong>Enter</strong> and turn manual setup off.</p>
+  <p>To use a different registration, disconnect the service first. Under <strong>Settings → Accounts</strong>, turn on <strong>Manual app setup</strong> if available. Select <strong>Set up</strong> for the service. Enter your public app ID and press <strong>Enter</strong>. To restore the built-in registration, clear that field, press <strong>Enter</strong> and turn manual setup off.</p>
   <p>This guide works offline. Provider links open in your browser and require internet access. Enter account details only on the provider’s sign-in screen.</p>
 </footer>
 <script>
