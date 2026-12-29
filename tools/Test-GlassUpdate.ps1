@@ -27,6 +27,16 @@ $revision = @{ id=123; target_commitish=$sha; tag_name=$tag; draft=$true; prerel
 $mock = @{ Public=$false; Created=0; Uploaded=0; Published=0; Corrupt=$false; Duplicate=$false; BlankLines=$false }
 
 function Get-GlassHead { $sha }
+function Test-GlassPublishPreview {
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    if (!$WhatIfPreference) { throw 'Expected a publishing rehearsal.' }
+    Publish-GlassKit $Sample $hash $ExpectedSigner $PSCmdlet
+    if (!$WhatIfPreference -or $mock.Created -or $mock.Uploaded -or $mock.Published) {
+        throw 'A publishing rehearsal changed the release or disabled WhatIf.'
+    }
+}
+
 function Invoke-GlassGitHub {
     if ($args[0] -eq 'release') {
         if ($args -cnotcontains "github.com/$repo" -or $args -contains '--clobber') { throw 'Unexpected asset arguments.' }
@@ -71,6 +81,14 @@ function Invoke-GlassGitHub {
     }
 }
 
+$guidePath = Join-Path $root 'docs\accounts.html'
+$guideHash = Get-GlassFileHash $guidePath
+& {
+    $WhatIfPreference = $true
+    if ($guideHash -notmatch '^[a-f0-9]{64}$' -or (Get-GlassFileHash $guidePath) -cne $guideHash -or !$WhatIfPreference) {
+        throw 'An inherited WhatIf changed file verification.'
+    }
+}
 Assert-PrivateGlass
 $mock.Public = $true
 Assert-Blocked { Assert-PrivateGlass } 'private Glass repository'
@@ -137,7 +155,7 @@ try {
     $file = [IO.Path]::GetFileName($Sample)
     if ($file -cnotmatch '^Glass-([0-9.]+)-Windows-x64.zip$') { throw 'Expected the original exported ZIP name.' }
     $tag = "v$($Matches[1])"
-    $hash = (Get-FileHash -LiteralPath $Sample).Hash
+    $hash = Get-GlassFileHash $Sample
     $asset.name = $file
     $asset.size = [IO.FileInfo]::new($Sample).Length
     $revision.tag_name = $tag
@@ -154,6 +172,7 @@ try {
         $mock.Duplicate = $true
         Assert-Blocked { Publish-GlassKit $Sample $hash $ExpectedSigner $decision } 'already exists'
         $mock.Duplicate = $false
+        Test-GlassPublishPreview -WhatIf
         Publish-GlassKit $Sample $hash $ExpectedSigner $decision
         if ($mock.Created) { throw 'Cancellation created a draft.' }
         $decision.Approve = $true

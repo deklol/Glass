@@ -224,6 +224,15 @@ function Get-GlassHead {
     $head
 }
 
+function Get-GlassFileHash([string]$Path) {
+    # Windows PowerShell 5.1's path-based Get-FileHash skips ProviderPath
+    # resolution under inherited -WhatIf. Hash an explicit read-only stream.
+    Assert-GlassPath $Path
+    $stream = [IO.File]::OpenRead($Path)
+    try { (Get-FileHash -Algorithm SHA256 -InputStream $stream).Hash }
+    finally { $stream.Dispose() }
+}
+
 function Assert-GlassUpload($Release, $Id, $Tag, $Sha, $Hash, $Size, [bool]$Draft) {
     $asset = Get-GlassAsset $Release $Draft
     if ($Release.id -ne $Id -or $Release.target_commitish -cne $Sha -or $asset.Tag -cne $Tag -or
@@ -248,9 +257,9 @@ function Publish-GlassKit([string]$File, [string]$Hash, [string]$Signer, $Contro
         $manifest = [xml](Get-Content -Raw -LiteralPath (Join-Path $root 'packaging\AppxManifest.xml'))
         if ($version -ne (Get-GlassVersion $tag) -or $manifest.Package.Identity.Version -ne $record.Version -or
             [IO.Path]::GetFileName($File) -cne $expected -or
-            (Get-FileHash -LiteralPath (Join-Path $root 'target\release\glass.exe')).Hash -ne $record.SourceExecutable -or
-            (Get-FileHash -LiteralPath (Join-Path $root 'target\release\glass-close.exe')).Hash -ne $record.SourceCloseHelper -or
-            (Get-FileHash -LiteralPath (Join-Path $root 'docs\accounts.html')).Hash -ne (Get-FileHash -LiteralPath (Join-Path $scratch 'accounts.html')).Hash) {
+            (Get-GlassFileHash (Join-Path $root 'target\release\glass.exe')) -ne $record.SourceExecutable -or
+            (Get-GlassFileHash (Join-Path $root 'target\release\glass-close.exe')) -ne $record.SourceCloseHelper -or
+            (Get-GlassFileHash (Join-Path $root 'docs\accounts.html')) -ne (Get-GlassFileHash (Join-Path $scratch 'accounts.html'))) {
             throw 'The kit differs from the local version, guide, or reviewed release binaries.'
         }
         foreach ($existing in (Get-GlassTags)) {
