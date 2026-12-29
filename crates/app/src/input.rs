@@ -986,6 +986,13 @@ impl Desktop {
             "checkUpdate" | "stageUpdate" | "applyUpdate" if self.panel == "settings" => {
                 self.request_update(key);
             }
+            "author" if self.panel == "settings" => {
+                if glass_platform::public_web::open_author_profile(arg) {
+                    self.open("");
+                } else {
+                    self.banner("Could not open the author’s page in your browser.");
+                }
+            }
             "openReleases" if self.panel == "settings" => {
                 let releases = glass_platform::public_web::PublicUrl::parse(
                     "https://github.com/deklol/Glass/releases",

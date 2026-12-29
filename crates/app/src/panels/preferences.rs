@@ -10,6 +10,7 @@ use glass_ui::{
     style::mix,
     view::{Rect, View, wrap},
 };
+use std::sync::{Arc, LazyLock};
 
 const ICONS: [char; PAGES.len()] = [
     '\u{E713}', '\u{E790}', '\u{ECA5}', '\u{E8A9}', '\u{E8A5}', '\u{E80F}', '\u{E721}', '\u{EA8F}',
@@ -693,7 +694,7 @@ impl<'a> Line<'a> {
         let (w, h) = match row.kind {
             Kind::Heading => {
                 let height = if row.label == "Glass" {
-                    170.
+                    111.
                 } else {
                     42. + extra
                 };
@@ -828,19 +829,20 @@ fn caption_height(extra: f32, notes: &[String]) -> f32 {
 
 fn heading(v: &mut View, r: Rect, cfg: &Settings, title: &str) {
     if title == "Glass" {
-        mark(
-            v,
-            r.at((r.width - 46.) * 0.5, 24., 46., 46.),
-            cfg.text("startIcon"),
-        );
-        v.center(r.at(0., 80., r.width, 30.), title, 26., v.ink, true);
-        v.center(
-            r.at(0., 120., r.width, 20.),
-            concat!("Glass ", env!("CARGO_PKG_VERSION")),
+        static AVATAR: LazyLock<Arc<[u8]>> =
+            LazyLock::new(|| Arc::from(&include_bytes!("../../assets/author.png")[..]));
+        let portrait = r.at(r.width - 68., 12., 59., 87.);
+        let text = r.at(67., 28., r.width - 141., 31.);
+        mark(v, r.at(9., 33., 46., 46.), cfg.text("startIcon"));
+        v.text(text, title, 26., v.ink, true);
+        v.text(
+            text.at(0., 33., text.width, 20.),
+            concat!("v", env!("CARGO_PKG_VERSION")),
             13.,
             v.dim,
             false,
         );
+        v.photo(portrait, Arc::clone(&AVATAR), 0., 1., 0.5);
     } else {
         v.text(
             r.at(2., r.height - 26., r.width - 4., 18.),
@@ -1322,6 +1324,45 @@ mod tests {
     };
 
     #[test]
+    fn about_shows_the_bundled_avatar_and_separate_profile_actions() {
+        let cfg = Settings::default();
+        let about = PAGES.iter().position(|p| *p == "About").unwrap();
+        let rows = SESSION.rows(&cfg, about);
+        assert!(rows.iter().any(|row| row.label.contains("fursonek")));
+        for width in [205., 542.] {
+            let rect = Rect::new(0., 0., width, 1000.);
+            let mut v = View::new(width, rect.height, (-1., -1.), false);
+            v.layer("About", rect);
+            draw_rows(
+                &mut v,
+                rect,
+                &cfg,
+                &rows,
+                0.,
+                ("", &Draft::default()),
+                &walls::Pictures::default(),
+            );
+            let portrait = v.layers[0]
+                .items
+                .iter()
+                .find(|item| matches!(&item.paint, Paint::Photo { .. }))
+                .unwrap()
+                .rect;
+            assert_eq!((portrait.width, portrait.height), (59., 87.));
+            let bounds = |key: &str| v.hits.iter().find(|h| h.action == key).unwrap().rect;
+            let github = bounds("author:github");
+            let website = bounds("author:website");
+            let twitter = bounds("author:twitter");
+            assert!(portrait.y + portrait.height <= github.y);
+            assert!(github.x + github.width <= website.x);
+            assert!(website.x + website.width <= width);
+            assert!(website.y + website.height <= twitter.y);
+            assert!(twitter.x + twitter.width <= width);
+            assert!(bounds("openReleases").y > twitter.y);
+        }
+    }
+
+    #[test]
     fn update_controls_follow_the_verified_release_and_hide_in_preview() {
         let cfg = Settings::default();
         let about = PAGES.iter().position(|p| *p == "About").unwrap();
@@ -1520,6 +1561,9 @@ mod tests {
             ("desktop widgets calendar", "opacity:calendar"),
             ("ChatGPT", "island:chatgpt"),
             ("chatgpt secondary", "display.chatgpt"),
+            ("About GitHub deklol", "author:github"),
+            ("About dek.cx", "author:website"),
+            ("About Twitter", "author:twitter"),
             ("listening is off", "alertsOff"),
         ] {
             search.update(&cfg, query, SESSION);

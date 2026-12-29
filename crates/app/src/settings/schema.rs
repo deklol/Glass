@@ -566,6 +566,14 @@ const FORMS: [&[Field]; PAGES.len()] = [
     ],
     &[
         ("", "Glass", Heading),
+        ("author:github", "Created by deklol", Action("GitHub")),
+        ("author:website", "Website", Action("dek.cx")),
+        ("author:twitter", "Twitter / X", Action("@digitalm1nd")),
+        (
+            "",
+            "Thanks to fursonek for inspiring the idea and parts of the interface.",
+            Note,
+        ),
         ("", "Updates", Heading),
         (
             "updatePolicy",

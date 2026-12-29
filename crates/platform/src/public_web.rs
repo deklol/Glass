@@ -32,9 +32,20 @@ fn account_link(url: &str) -> bool {
 /// Only explicit account actions use these fixed destinations. No server or
 /// plugin supplies a link, browser arguments, or a working directory.
 pub(crate) fn open_account_link(url: &str) -> bool {
-    if !account_link(url) {
-        return false;
-    }
+    account_link(url) && open_browser(url)
+}
+
+pub fn open_author_profile(profile: &str) -> bool {
+    let url = match profile {
+        "github" => "https://github.com/deklol",
+        "website" => "https://dek.cx/",
+        "twitter" => "https://x.com/digitalm1nd",
+        _ => return false,
+    };
+    open_browser(url)
+}
+
+fn open_browser(url: &str) -> bool {
     // SAFETY: The validated HTTPS string lives through the call.
     let result = unsafe {
         ShellExecuteW(
