@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 384" width="1200" height="384" role="img" aria-labelledby="title desc">
+  <title id="title">Glass</title>
+  <desc id="desc">An illustration of the Glass taskbar floating above folded amber and violet glass. A live meter, apps, playback controls, voice chat and a clock share one row.</desc>
+  <defs>
+    <clipPath id="frame"><rect width="1200" height="384" rx="32"/></clipPath>
+    <linearGradient id="night" x2="0" y2="1">
+      <stop stop-color="#101116"/><stop offset=".68" stop-color="#252431"/><stop offset="1" stop-color="#101117"/>
+    </linearGradient>
+    <radialGradient id="amber">
+      <stop stop-color="#ffca93"/><stop offset=".31" stop-color="#fc9b65" stop-opacity=".82"/>
+      <stop offset=".65" stop-color="#e57453" stop-opacity=".36"/><stop offset="1" stop-color="#b76066" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="iris">
+      <stop stop-color="#e3d4ff"/><stop offset=".32" stop-color="#9b81f3" stop-opacity=".8"/>
+      <stop offset="1" stop-color="#6262ab" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fold" x1="0" y1="0" x2=".17" y2="1">
+      <stop stop-color="#ffe8cf" stop-opacity=".5"/><stop offset=".38" stop-color="#ffa97d" stop-opacity=".18"/>
+      <stop offset=".76" stop-color="#160f23" stop-opacity=".42"/><stop offset="1" stop-color="#0c0d14" stop-opacity=".85"/>
+    </linearGradient>
+    <linearGradient id="silk" x2=".34" y2=".9">
+      <stop stop-color="#e0d2ff" stop-opacity=".65"/><stop offset=".18" stop-color="#9e8ac9" stop-opacity=".36"/>
+      <stop offset=".7" stop-color="#211e31" stop-opacity=".6"/><stop offset="1" stop-color="#080910" stop-opacity=".89"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity=".5"/><stop offset=".44" stop-color="#fff" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".24"/>
+    </linearGradient>
+    <linearGradient id="cover" x2="1" y2="1">
+      <stop stop-color="#ffc09c"/><stop offset=".45" stop-color="#d97063"/><stop offset="1" stop-color="#473451"/>
+    </linearGradient>
+    <linearGradient id="sky" x2=".35" y2="1">
+      <stop stop-color="#7ae1ff"/><stop offset="1" stop-color="#2875ff"/>
+    </linearGradient>
+    <filter id="shade" x="-15%" y="-55%" width="130%" height="230%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+    <g id="pill">
+      <rect x="43" y="245" width="174" height="72" rx="36"/>
+      <rect x="229" y="245" width="258" height="72" rx="36"/>
+      <rect x="499" y="245" width="288" height="72" rx="36"/>
+      <rect x="799" y="245" width="192" height="72" rx="36"/>
+      <rect x="1003" y="245" width="154" height="72" rx="36"/>
+    </g>
+    <g id="user" stroke="#23232b" stroke-width="3">
+      <circle r="20"/>
+      <path d="M-13 11Q0 -4 13 11Q0 24 -13 11Z" fill="#252331" stroke="none"/>
+      <circle cy="-4" r="7" fill="#252331" stroke="none"/>
+    </g>
+    <path id="ridge" d="M-36 69C136 70 254 299 536 294S981 164 1240 70"/>
+    <path id="crest" d="M-12 370C294 123 496 411 805 245C967 158 1051 17 1228 46"/>
+  </defs>
+  <g clip-path="url(#frame)" font-family="Segoe UI, Arial, sans-serif" fill="#fbfbfc">
+    <rect width="1200" height="384" fill="url(#night)"/>
+    <ellipse cx="184" cy="253" rx="503" ry="278" fill="url(#amber)"/>
+    <ellipse cx="1060" cy="201" rx="425" ry="279" fill="url(#iris)"/>
+    <path d="M-60 36C169 39 356 444 818 241L1228 61V408H-60Z" fill="url(#fold)"/>
+    <path d="M-36 69C136 70 254 299 536 294S981 164 1240 70V407H-36Z" fill="url(#fold)"/>
+    <use xlink:href="#ridge" fill="none" stroke="#ffe7ca" stroke-width="2" opacity=".7"/>
+    <path d="M-18 385C314 80 627 491 916 140Q1103 -72 1260 60V406H-18Z" fill="url(#silk)"/>
+    <path d="M-12 370C294 123 496 411 805 245C967 158 1051 17 1228 46V430H-12Z" fill="url(#silk)"/>
+    <use xlink:href="#crest" stroke="#fff4eb" opacity=".7" stroke-width="1.6" fill="none"/>
+    <g fill="none" stroke="#fff7ed" opacity=".17">
+      <use xlink:href="#crest" y="6"/><use xlink:href="#crest" y="13"/><use xlink:href="#crest" y="21"/>
+      <use xlink:href="#ridge" y="8"/><use xlink:href="#ridge" y="14"/><use xlink:href="#ridge" y="23"/>
+    </g>
+    <g transform="translate(407 71) scale(2.67)">
+      <circle cx="21" cy="21" r="21" fill="#292b31" stroke="url(#rim)" stroke-width=".44"/>
+      <path d="M30 12A12.5 12.5 0 1 0 33.5 21H21" fill="none" stroke="#f4b489" stroke-width="3.2" stroke-linecap="round"/>
+    </g>
+    <text x="541" y="166" font-size="115" font-weight="600" letter-spacing="-5">Glass</text>
+    <use xlink:href="#pill" y="13" fill="#060811" opacity=".58" filter="url(#shade)"/>
+    <use xlink:href="#pill" fill="#161619" fill-opacity=".89" stroke="url(#rim)" stroke-width="1.6"/>
+    <g stroke="#ffbe8f" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <rect x="68" y="269" width="24" height="24" rx="5"/><path d="M75 265v4m10-4v4m-10 24v4m10-4v4m-21-21h4m-4 10h4m24-10h4m-4 10h4"/>
+      <rect x="76" y="277" width="8" height="8" rx="1"/>
+      <path d="M157 288l6-7 6 2 5-13 6 18 5-8 7 3"/>
+    </g>
+    <text x="106" y="289" font-size="22" font-weight="600">24%</text>
+    <g transform="translate(256 263)">
+      <path fill="url(#sky)" d="M0 0h17v17H0zm19 0h17v17H19zM0 19h17v17H0zm19 0h17v17H19z"/>
+      <path fill="#ffbe59" d="M59 5h13l5 5h17v25H57V7Z"/><rect x="57" y="13" width="37" height="22" rx="3" fill="#ffe095"/><path d="M68 31h15" stroke="#2791ed" stroke-width="4"/>
+      <circle cx="132" cy="17" r="21" fill="url(#sky)"/><circle cx="132" cy="17" r="16" stroke="#f5fcff" stroke-width="1.5" fill="none"/>
+      <path fill="#fff" d="M119 30l8-18 18-8-8 18Z"/><path fill="#f96652" d="M127 12l18-8-8 18Z"/>
+      <rect x="169" y="2" width="40" height="33" rx="5" fill="#484b54"/>
+      <path d="M176 10l7 7-7 7m11 1h10" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"/>
+      <rect x="116" y="45" width="33" height="4.5" rx="2.25" fill="#f4b489"/>
+      <circle cx="75" cy="47" r="2.5" fill="#dfdce3"/>
+    </g>
+    <rect x="519" y="259" width="44" height="44" rx="12" fill="url(#cover)"/>
+    <circle cx="541" cy="281" r="14" fill="#2b2336"/><circle cx="541" cy="281" r="5" fill="#ffd1b1"/>
+    <text x="576" y="279" font-size="18" font-weight="600">Now playing</text>
+    <text x="576" y="299" font-size="16" fill="#c8c6d2">Spotify</text>
+    <path d="M697 273v16h-3v-16zm0 8 11-8v16zm61-8v16h3v-16zm0 8-11-8v16Z"/>
+    <circle cx="727" cy="281" r="15"/><path fill="#312b33" d="M721 275h4v12h-4zm8 0h4v12h-4z"/>
+    <g transform="translate(832 281)" fill="none" stroke="#79eaca" stroke-width="4" stroke-linecap="round">
+      <path d="M-10 -4v8M-3 -12v24M4 -7V7m7-10v6"/>
+    </g>
+    <use xlink:href="#user" x="952" y="281" fill="#d2b4fd"/>
+    <use xlink:href="#user" x="921" y="281" fill="#ffbc8e"/>
+    <use xlink:href="#user" x="890" y="281" fill="#92dcc5"/>
+    <circle cx="890" cy="281" r="21" fill="none" stroke="#60f3b7" stroke-width="3"/>
+    <path d="M1028 277h5l7-6v20l-7-6h-5z"/><path d="M1045 276q5 5 0 10m4-15q10 10 0 20" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/>
+    <text x="1068" y="289" font-size="24" font-weight="600">10:24</text>
+  </g>
+</svg>

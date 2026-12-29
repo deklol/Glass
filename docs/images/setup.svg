@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 124" width="1000" height="124" role="img" aria-label="Set up Glass">
+  <defs>
+    <linearGradient id="pane"><stop stop-color="#15151b"/><stop offset=".53" stop-color="#1a222d"/><stop offset="1" stop-color="#1c4544"/></linearGradient>
+    <radialGradient id="sea"><stop stop-color="#79eaca" stop-opacity=".58"/><stop offset="1" stop-color="#429fbe" stop-opacity="0"/></radialGradient>
+    <clipPath id="frame"><rect width="1000" height="124" rx="18"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1000" height="124" fill="url(#pane)"/>
+    <ellipse cx="794" cy="111" rx="246" ry="164" fill="url(#sea)"/>
+    <g fill="none" stroke="#b7faec" stroke-opacity=".23" stroke-width="1.5">
+      <ellipse cx="799" cy="61" rx="245" ry="86"/>
+      <ellipse cx="799" cy="61" rx="209" ry="72"/>
+      <ellipse cx="799" cy="61" rx="171" ry="58"/>
+    </g>
+    <rect x="615" y="32" width="368" height="60" rx="30" fill="#191e26" stroke="#90c9c2" stroke-opacity=".65"/>
+    <g transform="translate(635 41)">
+      <circle cx="21" cy="21" r="21" fill="#33353c"/>
+      <path d="M30 12A12.5 12.5 0 1 0 33.5 21H21" fill="none" stroke="#f4b489" stroke-width="3.2" stroke-linecap="round"/>
+    </g>
+    <path d="M696 62H766M831 62H901" fill="none" stroke="#a5c6cf" stroke-dasharray="2 9" stroke-width="3" stroke-linecap="round"/>
+    <path d="M799 46v21m-9-8 9 9 9-9m-23 9v4q0 4 4 4h20q4 0 4-4v-4" stroke="#a5f6df" fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="940" cy="62" r="20" fill="#8fe5c9"/>
+    <path d="m931 62 6 6 12-13" fill="none" stroke="#15342e" stroke-linecap="round" stroke-linejoin="round" stroke-width="4"/>
+    <text x="41" y="78" font-family="Segoe UI,Arial,sans-serif" font-size="48" font-weight="600" letter-spacing="-1.5" fill="#fbfbfc">Set up Glass</text>
+  </g>
+</svg>

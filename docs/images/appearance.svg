@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 124" width="1000" height="124" role="img" aria-label="Make it yours">
+  <defs>
+    <linearGradient id="pane"><stop stop-color="#15151b"/><stop offset=".5" stop-color="#24212e"/><stop offset="1" stop-color="#473145"/></linearGradient>
+    <linearGradient id="glow" x2="0" y2="1"><stop stop-color="#fff" stop-opacity=".48"/><stop offset="1" stop-color="#fff" stop-opacity=".08"/></linearGradient>
+    <clipPath id="frame"><rect width="1000" height="124" rx="18"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1000" height="124" fill="url(#pane)"/>
+    <g transform="rotate(-14 772 64)" stroke="url(#glow)" stroke-width="2">
+      <rect x="467" y="1" width="260" height="54" rx="27" fill="#4e4356"/>
+      <path d="M499 28H696" stroke="#25202e" stroke-width="8" stroke-linecap="round"/>
+      <path d="M499 28H626" stroke="#f4b489" stroke-width="8" stroke-linecap="round"/>
+      <circle cx="627" cy="28" r="12" fill="#fff"/>
+      <rect x="739" y="1" width="295" height="54" rx="27" fill="#201f29"/>
+      <g stroke="none">
+        <circle cx="767" cy="28" r="15" fill="#f4b489"/><circle cx="810" cy="28" r="15" fill="#87cbff"/>
+        <circle cx="853" cy="28" r="15" fill="#61dfc2"/><circle cx="896" cy="28" r="15" fill="#c0a6ff"/>
+        <circle cx="939" cy="28" r="15" fill="#ff8ca0"/><circle cx="982" cy="28" r="15" fill="#e4ce88"/>
+      </g>
+      <path d="M759 28l6 6 11-13" fill="none" stroke="#402e26" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="582" y="66" width="233" height="54" rx="27" fill="#292734"/>
+      <path d="M614 93H782" stroke="#191821" stroke-width="8" stroke-linecap="round"/>
+      <path d="M614 93H680" stroke="#c0a6ff" stroke-width="8" stroke-linecap="round"/>
+      <circle cx="681" cy="93" r="12" fill="#fff"/>
+      <rect x="827" y="66" width="225" height="54" rx="27" fill="#6f5666"/>
+      <path d="M855 93H1022" stroke="#322633" stroke-width="8" stroke-linecap="round"/>
+      <path d="M855 93H938" stroke="#61dfc2" stroke-width="8" stroke-linecap="round"/>
+      <circle cx="938" cy="93" r="12" fill="#fff"/>
+    </g>
+    <text x="41" y="78" font-family="Segoe UI,Arial,sans-serif" font-size="48" font-weight="600" letter-spacing="-1.5" fill="#fbfbfc">Make it yours</text>
+  </g>
+</svg>
