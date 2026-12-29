@@ -1,0 +1,612 @@
+use super::{Control, ISLANDS, Settings, WIDGETS, control, island, valid_text};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    fs::{self, File},
+    io::{self, Error, ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::Ordering,
+        mpsc::{SyncSender, TrySendError, sync_channel},
+    },
+    thread::{self, JoinHandle},
+};
+
+const LIMIT: usize = 1024 * 1024;
+const VERSION: u8 = 1;
+
+#[derive(Default)]
+pub struct Writer {
+    worker: Option<Worker>,
+    failure: Option<(ErrorKind, String)>,
+}
+
+struct Worker {
+    pending: Arc<Pending>,
+    wake: SyncSender<()>,
+    thread: JoinHandle<io::Result<()>>,
+}
+
+#[derive(Default)]
+struct Pending(Mutex<Option<Settings>>);
+
+impl Pending {
+    // Keep cloning, disposal, serialization and I/O outside this exchange.
+    fn exchange(&self, next: Option<Settings>) -> io::Result<Option<Settings>> {
+        let mut slot = self
+            .0
+            .lock()
+            .map_err(|_| Error::other("Settings queue failed"))?;
+        Ok(std::mem::replace(&mut *slot, next))
+    }
+}
+
+impl Worker {
+    fn start() -> io::Result<Self> {
+        let pending = Arc::new(Pending::default());
+        let slot = pending.clone();
+        let (wake, signals) = sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("Glass preferences".into())
+            .spawn(move || {
+                while signals.recv().is_ok() {
+                    if let Some(settings) = slot.exchange(None)? {
+                        settings.save()?;
+                    }
+                }
+                Ok(())
+            })?;
+        Ok(Self {
+            pending,
+            wake,
+            thread,
+        })
+    }
+}
+
+impl Writer {
+    pub fn submit(&mut self, settings: &Settings) -> io::Result<()> {
+        self.check()?;
+        let worker = match &mut self.worker {
+            Some(worker) => worker,
+            slot @ None => slot.insert(Worker::start().inspect_err(|error| {
+                self.failure = Some((error.kind(), error.to_string()));
+            })?),
+        };
+        // A full signal channel already guarantees a wake-up for this slot.
+        drop(worker.pending.exchange(Some(settings.snapshot()))?);
+        match worker.wake.try_send(()) {
+            Ok(()) | Err(TrySendError::Full(())) => Ok(()),
+            Err(TrySendError::Disconnected(())) => self.finish(),
+        }
+    }
+
+    pub fn check(&mut self) -> io::Result<()> {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.thread.is_finished())
+        {
+            return self.finish();
+        }
+        self.status()
+    }
+
+    fn status(&self) -> io::Result<()> {
+        match &self.failure {
+            Some((kind, message)) => Err(Error::new(*kind, message.clone())),
+            None => Ok(()),
+        }
+    }
+
+    pub fn finish(&mut self) -> io::Result<()> {
+        if let Some(worker) = self.worker.take() {
+            // Disconnect only after publishing the final wake-up. The receiver
+            // drains that wake-up before returning its disconnection error.
+            drop(worker.wake);
+            let result = worker
+                .thread
+                .join()
+                .unwrap_or_else(|_| Err(Error::other("Settings writer panicked")));
+            if let Err(error) = result {
+                self.failure = Some((error.kind(), error.to_string()));
+            }
+        }
+        self.status()
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document<T> {
+    version: u8,
+    revision: u64,
+    settings: T,
+}
+
+fn path() -> io::Result<&'static PathBuf> {
+    // Load resolves the package folder on the STA. The writer needs no apartment.
+    static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| glass_platform::settings_folder().map(|dir| dir.join("settings.json")))
+        .as_ref()
+        .ok_or_else(|| Error::new(ErrorKind::NotFound, "Glass data folder unavailable"))
+}
+
+fn invalid() -> Error {
+    Error::new(
+        ErrorKind::InvalidData,
+        "Invalid or unsupported Glass settings",
+    )
+}
+
+// Each feature owns its internal format. Bound the tree before writing, and
+// check the shared fields that this module reads or edits directly.
+fn bounded(value: &Value, depth: u8, budget: &mut usize) -> bool {
+    // Charge for each node and string so a small set of very large strings
+    // cannot bypass the aggregate limit.
+    let cost = 16 + value.as_str().map_or(0, str::len);
+    if depth == 0 || *budget < cost {
+        return false;
+    }
+    *budget -= cost;
+    match value {
+        Value::Array(items) => items.iter().all(|v| bounded(v, depth - 1, budget)),
+        Value::Object(map) => map.iter().all(|(key, v)| {
+            if key.len() > 1024 || *budget < key.len() {
+                return false;
+            }
+            *budget -= key.len();
+            bounded(v, depth - 1, budget)
+        }),
+        Value::String(text) => text.len() <= 65536,
+        _ => true,
+    }
+}
+
+fn string_list(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().all(Value::is_string))
+}
+
+pub(super) fn valid_extra(key: &str, value: &Value) -> bool {
+    if key.is_empty()
+        || key.len() > 64
+        || key.contains(char::is_control)
+        || !bounded(value, 16, &mut (LIMIT / 2))
+    {
+        return false;
+    }
+    match key {
+        "hidden" | "tray" => string_list(value),
+        "hiddenCaptures" => value
+            .as_array()
+            .is_some_and(|items| items.len() <= 256 && items.iter().all(Value::is_i64)),
+        "news" => value.is_object(),
+        "localApps" => value.as_object().is_some_and(|items| {
+            items.len() <= 128
+                && items.values().all(|r| {
+                    r["source"]
+                        .as_str()
+                        .is_some_and(|s| s.len() <= 1024 && !s.contains(char::is_control))
+                        && r["target"]
+                            .as_array()
+                            .is_some_and(|id| id.len() == 4 && id.iter().all(Value::is_u64))
+                })
+        }),
+        "home" => {
+            value.is_object()
+                && value.get("todo").is_none_or(|tasks| {
+                    tasks.as_array().is_some_and(|items| {
+                        items
+                            .iter()
+                            .all(|task| task["text"].is_string() && task["done"].is_boolean())
+                    })
+                })
+                && value.get("launcher").is_none_or(|pins| {
+                    pins.is_object()
+                        && ["bar", "start", "recent", "hidden", "tray"]
+                            .iter()
+                            .all(|key| pins.get(*key).is_none_or(string_list))
+                })
+        }
+        "desktops" => {
+            value.is_object()
+                && value.get("agenda").is_none_or(|days| {
+                    days.as_object()
+                        .is_some_and(|dates| dates.values().all(string_list))
+                })
+                && WIDGETS.iter().all(|(id, _, _)| {
+                    value.get(*id).is_none_or(|widget| {
+                        widget.is_object()
+                            && widget
+                                .get("opacity")
+                                .is_none_or(|v| v.as_u64().is_some_and(|v| v <= 100))
+                            && widget.get("textOnly").is_none_or(Value::is_boolean)
+                    })
+                })
+        }
+        _ => true,
+    }
+}
+
+fn valid_setting(key: &str, value: &Value) -> bool {
+    match control(key) {
+        Some(Control::Range(min, max, _)) => value.as_i64().is_some_and(|v| {
+            (i64::from(min)..=i64::from(max)).contains(&v) && (key != "pillWidth" || v % 5 == 0)
+        }),
+        Some(Control::Toggle(_)) => value.is_boolean(),
+        _ => value.as_str().is_some_and(|text| valid_text(key, text)),
+    }
+}
+
+impl Settings {
+    fn validate(&self) -> io::Result<()> {
+        if self.rejected.is_some()
+            || self.order.len() > ISLANDS.len()
+            || self
+                .order
+                .iter()
+                .enumerate()
+                .any(|(i, id)| !island(id) || self.order[..i].contains(id))
+            || ["apps", "pill", "status"]
+                .iter()
+                .any(|id| !self.order.iter().any(|item| item == id))
+            || self.values.iter().any(|(k, v)| !valid_setting(k, v))
+            || self
+                .pill_opacity
+                .iter()
+                .any(|(id, &level)| !island(id) || level > 100)
+            || self.number("iconSize") > self.number("size") - 4
+            || self.extra.len() > 64
+            || self.extra.iter().any(|(k, v)| !valid_extra(k, v))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub fn load() -> io::Result<Self> {
+        let path = path()?;
+        if glass_platform::diagnostics::desktop_trial()
+            && let Ok(previous) = std::env::var("GLASS_PREVIOUS_TRIAL")
+            && !path.try_exists()?
+        {
+            return Self::carry_forward(path, &previous);
+        }
+        Self::read(path)
+    }
+
+    // A supervised reload can seed its new, private journal from one sibling.
+    // Keep the original immutable and start an independent revision sequence.
+    fn carry_forward(path: &Path, previous: &str) -> io::Result<Self> {
+        if !previous.starts_with("desktop-")
+            || previous.len() > 64
+            || !previous
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(invalid());
+        }
+        let root = path.ancestors().nth(3).ok_or_else(invalid)?;
+        let source = root
+            .join(previous)
+            .join("preferences")
+            .join("settings.json");
+        let (file, len) = glass_platform::files::edition(&source).map_err(|_| invalid())?;
+        if len > LIMIT as u64 {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() != len as usize {
+            return Err(invalid());
+        }
+        let settings = Self::decode(&bytes)?;
+        settings.revision.store(0, Ordering::Relaxed);
+        settings.write(path)?;
+        crate::widgets::carry_news_photos(&source, path);
+        Ok(settings)
+    }
+
+    fn read(path: &Path) -> io::Result<Self> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error),
+        };
+        let mut bytes = Vec::new();
+        file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > LIMIT {
+            return Err(invalid());
+        }
+        Self::decode(&bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let mut doc: Document<Self> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        if doc.version != VERSION || doc.revision == 0 {
+            return Err(invalid());
+        }
+        // DEV85 stored an independent opt-in for the retired Ctrl+Space pair.
+        // Keep the user's switcher preference and reject malformed legacy data.
+        if doc
+            .settings
+            .values
+            .remove("globalSwitch")
+            .is_some_and(|old| !old.is_boolean())
+        {
+            return Err(invalid());
+        }
+        doc.settings.validate()?;
+        // Earlier layouts predate the voice pill. An explicit removal stores discordLink=false.
+        if !doc.settings.values.contains_key("discordLink") {
+            doc.settings.include_discord();
+        }
+        // Old voice links used the developer's ID. Require the user's own ID.
+        if doc.settings.text("discordApp").is_empty() && doc.settings.enabled("discordLink") {
+            doc.settings.toggle("discordLink");
+        }
+        if doc.settings.text("spotifyApp").is_empty() && doc.settings.enabled("spotifyLink") {
+            doc.settings.toggle("spotifyLink");
+        }
+        doc.settings.revision.store(doc.revision, Ordering::Relaxed);
+        Ok(doc.settings)
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        self.write(path()?)
+    }
+
+    fn write(&self, path: &Path) -> io::Result<()> {
+        self.validate()?;
+        fs::create_dir_all(path.parent().ok_or_else(invalid)?)?;
+        // Hold the lock across validation and replacement. A second instance
+        // must reload before it can overwrite another instance's changes.
+        let lock = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))?;
+        lock.try_lock()
+            .map_err(|error| Error::new(ErrorKind::WouldBlock, error))?;
+        let current = Self::read(path)?.revision.load(Ordering::Relaxed);
+        if current != self.revision.load(Ordering::Relaxed) {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                "Glass settings changed since opening",
+            ));
+        }
+        let revision = current.checked_add(1).ok_or_else(invalid)?;
+        let document = Document {
+            version: VERSION,
+            revision,
+            settings: self,
+        };
+        let bytes = serde_json::to_vec(&document).map_err(Error::other)?;
+        if bytes.len() > LIMIT {
+            return Err(invalid());
+        }
+        atomic_write(path, |file| file.write_all(&bytes))?;
+        self.revision.store(revision, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+pub(crate) fn atomic_write(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let pending = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = File::create_new(&pending)?;
+    let result = write(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = result.and_then(|()| fs::rename(&pending, path)) {
+        let _ = fs::remove_file(&pending);
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn trial_reload_preserves_preferences_without_sharing_the_origin() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("glass-reload-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let first = root.join("desktop-first/preferences/settings.json");
+        let second = root.join("desktop-second/preferences/settings.json");
+        let mut cfg = Settings::default();
+        cfg.set_text("stripColor", "#1177ee");
+        cfg.set_number("mediaPulseStrength", 72);
+        cfg.write(&first)?;
+        assert!(Settings::carry_forward(&second, "desktop-../first").is_err());
+        let mut next = Settings::carry_forward(&second, "desktop-first")?;
+        assert_eq!(next.text("stripColor"), "#1177ee");
+        assert!(next.enabled("mediaFollowPlayer"));
+        next.toggle("mediaFollowPlayer");
+        next.set_number("mediaPulseStrength", 60);
+        next.write(&second)?;
+        assert!(!Settings::read(&second)?.enabled("mediaFollowPlayer"));
+        assert_eq!(Settings::read(&first)?.number("mediaPulseStrength"), 72);
+        assert_eq!(Settings::read(&second)?.number("mediaPulseStrength"), 60);
+        for path in [&first, &second] {
+            fs::remove_file(path.with_extension("lock"))?;
+            fs::remove_file(path)?;
+            fs::remove_dir(path.parent().unwrap())?;
+            fs::remove_dir(path.ancestors().nth(2).unwrap())?;
+        }
+        fs::remove_dir(root)
+    }
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn account_ids_round_trip_and_legacy_links_wait_for_the_users_id() {
+        let encode = |settings| {
+            serde_json::to_vec(&Document {
+                version: VERSION,
+                revision: 2,
+                settings,
+            })
+            .unwrap()
+        };
+        let mut old = Settings::default();
+        old.toggle("discordLink");
+        let mut cfg = Settings::decode(&encode(old)).unwrap();
+        assert!(!cfg.enabled("discordLink"));
+        let ids = [
+            ("discordApp", "123456789012345678"),
+            ("spotifyApp", "abcdef0123456789abcdef0123456789"),
+        ];
+        for (key, id) in ids {
+            assert!(cfg.text(key).is_empty());
+            cfg.set_text(key, id);
+            cfg.set_text(key, "not a public ID");
+            assert_eq!(cfg.text(key), id);
+        }
+        cfg.set_text("githubUser", &"a".repeat(39));
+        cfg.toggle("discordLink");
+        cfg.toggle("spotifyLink");
+        let cfg = Settings::decode(&encode(cfg)).unwrap();
+        assert!(cfg.enabled("discordLink"));
+        assert!(cfg.enabled("spotifyLink"));
+        assert_eq!(cfg.text("githubUser").len(), 39);
+        for (key, id) in ids {
+            assert_eq!(cfg.text(key), id);
+        }
+    }
+
+    #[test]
+    fn older_layouts_gain_voice_once_and_respect_removal() {
+        let encode = |settings| {
+            serde_json::to_vec(&Document {
+                version: VERSION,
+                revision: 2,
+                settings,
+            })
+            .unwrap()
+        };
+        let mut old = Settings::default();
+        old.order.retain(|id| id != "discord");
+        let mut cfg = Settings::decode(&encode(old)).unwrap();
+        assert!(cfg.enabled("island:discord"));
+        cfg.toggle("island:discord");
+        let cfg = Settings::decode(&encode(cfg)).unwrap();
+        assert!(!cfg.enabled("island:discord"));
+        assert!(!cfg.enabled("discordLink"));
+    }
+
+    #[test]
+    fn legacy_shortcut_migration_preserves_switcher_choice_and_revision() {
+        for old in [json!(true), json!(false), json!("invalid")] {
+            for enabled in [true, false] {
+                let mut settings = Settings::default();
+                settings.values.insert("globalSwitch".into(), old.clone());
+                settings.values.insert("altKey".into(), json!(enabled));
+                let bytes = serde_json::to_vec(&Document {
+                    version: VERSION,
+                    revision: 7,
+                    settings,
+                })
+                .unwrap();
+                let result = Settings::decode(&bytes);
+                if old.is_boolean() {
+                    let cfg = result.unwrap();
+                    assert_eq!(cfg.enabled("altKey"), enabled);
+                    assert!(!cfg.values.contains_key("globalSwitch"));
+                    assert_eq!(cfg.revision.load(Ordering::Relaxed), 7);
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_idle_writer_starts_no_worker_and_finishes_twice() -> io::Result<()> {
+        let mut writer = Writer::default();
+        writer.check()?;
+        writer.finish()?;
+        writer.finish()?;
+        assert!(writer.worker.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn coalescing_keeps_the_active_and_newest_snapshots_only() -> io::Result<()> {
+        let slot = Pending::default();
+        let mut source = Settings::default();
+        let independent = source.clone();
+        assert!(slot.exchange(Some(source.snapshot()))?.is_none());
+        let active = slot.exchange(None)?.unwrap();
+        source.set_number("tint", 40);
+        assert!(slot.exchange(Some(source.snapshot()))?.is_none());
+        source.set_number("tint", 49);
+        let superseded = slot.exchange(Some(source.snapshot()))?.unwrap();
+        source.set_number("tint", 60);
+        active.revision.store(1, Ordering::Relaxed);
+        let newest = slot.exchange(None)?.unwrap();
+        assert_eq!(active.number("tint"), 58);
+        assert_eq!(superseded.number("tint"), 40);
+        assert_eq!(newest.number("tint"), 49);
+        assert_eq!(newest.revision.load(Ordering::Relaxed), 1);
+        assert_eq!(source.revision.load(Ordering::Relaxed), 1);
+        assert_eq!(independent.revision.load(Ordering::Relaxed), 0);
+        assert!(slot.exchange(None)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_fields_and_oversized_extras_are_rejected() {
+        let mut s = Settings::default();
+        s.values.insert("size".into(), json!(99));
+        assert!(s.validate().is_err());
+        s.values.clear();
+        s.order.push("cpu".into());
+        assert!(s.validate().is_err());
+        assert!(!valid_extra("desktops", &json!({"clock": 0})));
+        assert!(!valid_extra(
+            "desktops",
+            &json!({"agenda": {"2028-01-01": 0}})
+        ));
+        assert!(!valid_extra("home", &json!({"todo": [42]})));
+        assert!(valid_extra("hiddenCaptures", &json!([1, 2, 3])));
+        assert!(!valid_extra("hiddenCaptures", &json!(["a.jpg"])));
+        assert!(!valid_extra("hiddenCaptures", &json!(vec![1; 257])));
+        assert!(!valid_extra("home", &json!({"launcher": {"bar": 0}})));
+        assert!(!valid_extra("home", &json!({"notes": "x".repeat(65537)})));
+    }
+
+    #[test]
+    fn save_preserves_stale_corrupt_and_oversized_files() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("glass-settings-test-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("settings.json");
+        let mut s = Settings::read(&path)?;
+        let stale = s.clone();
+        s.set_number("tint", 53);
+        s.write(&path)?;
+        assert!(stale.write(&path).is_err());
+        assert_eq!(Settings::read(&path)?.number("tint"), 53);
+        s.set_number("tint", 37);
+        s.write(&path)?;
+        assert_eq!(Settings::read(&path)?.number("tint"), 37);
+        for invalid in [b"{".to_vec(), vec![b' '; LIMIT + 1]] {
+            fs::write(&path, &invalid)?;
+            assert!(Settings::read(&path).is_err());
+            assert!(Settings::default().write(&path).is_err());
+            assert_eq!(fs::read(&path)?, invalid);
+        }
+        fs::remove_file(path.with_extension("lock"))?;
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)
+    }
+}

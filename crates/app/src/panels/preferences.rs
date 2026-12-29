@@ -1,0 +1,1647 @@
+use super::walls;
+use crate::{
+    bar::start_icon::draw as mark,
+    desktop::Desktop,
+    settings::{Draft, Kind, PAGES, Row, Settings},
+};
+use glass_platform::{alerts::Status, startup::Status as Startup};
+use glass_ui::{
+    style::mix,
+    view::{Rect, View, wrap},
+};
+
+const ICONS: [char; PAGES.len()] = [
+    '\u{E713}', '\u{E790}', '\u{ECA5}', '\u{E8A9}', '\u{E80F}', '\u{E721}', '\u{EA8F}', '\u{E765}',
+    '\u{E945}', '\u{E753}', '\u{EA18}', '\u{E946}',
+];
+const BRAND: f32 = 50.;
+const TAB: f32 = 40.;
+
+#[derive(Default)]
+pub(crate) struct Search {
+    query: String,
+    session: Option<Session>,
+    pub(crate) rows: Vec<Row>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct Session {
+    desktop: bool,
+    writable: bool,
+    reduced_motion: bool,
+    tray: bool,
+    samples: bool,
+    alerts: Status,
+    startup: Startup,
+}
+
+impl Session {
+    fn rows(self, cfg: &Settings, page: usize) -> Vec<Row> {
+        let mut rows = cfg.rows_with_tray(page, self.tray);
+        if self.desktop {
+            desktop_rows(&mut rows);
+            if page == 0 && self.startup != Startup::Portable {
+                let index = rows
+                    .iter()
+                    .position(|r| r.key == "quit")
+                    .unwrap_or(rows.len());
+                rows.splice(
+                    index..index,
+                    [
+                        startup_row(self.startup),
+                        action_row("uninstall", "Uninstall Glass"),
+                    ],
+                );
+            }
+        }
+        session_status(&mut rows, self.writable, self.reduced_motion);
+        for row in &mut rows {
+            match row.key.as_str() {
+                "clearWindows" if self.samples => row.unavailable = None,
+                "alertsOn" if self.alerts != Status::Off => {
+                    row.unavailable = Some(if self.alerts == Status::Pending {
+                        "Waiting for Windows permission"
+                    } else {
+                        "Listening for this session"
+                    });
+                }
+                "alertsOff" if self.alerts == Status::Off => {
+                    row.unavailable = Some("Listening is off")
+                }
+                _ => {}
+            }
+        }
+        rows
+    }
+}
+
+fn action_row(key: &str, label: &str) -> Row {
+    Row {
+        key: key.into(),
+        label: label.into(),
+        kind: Kind::Action,
+        unavailable: None,
+    }
+}
+
+fn startup_row(status: Startup) -> Row {
+    let mut row = action_row("system:startup", "Startup · Open Glass at sign-in");
+    match status {
+        Startup::On | Startup::Off => {
+            row.kind = Kind::Startup(status == Startup::On);
+            row.key = "changeStartup".into();
+        }
+        Startup::Pending => row.unavailable = Some("Waiting for Windows…"),
+        Startup::DisabledByUser => row.label.push_str(" · Disabled in Windows"),
+        Startup::Policy(on) => {
+            row.unavailable = Some(if on {
+                "Enabled by policy"
+            } else {
+                "Disabled by policy"
+            });
+            row.kind = Kind::Startup(on);
+        }
+        Startup::Unavailable => row.label.push_str(" · State unavailable"),
+        Startup::Portable => row.unavailable = Some("Requires an installed package"),
+    }
+    row
+}
+
+// The confirmation is deliberately absent from the searchable settings list.
+fn removal_rows() -> [Row; 4] {
+    [
+        Row {
+            kind: Kind::Heading,
+            ..action_row("", "Uninstall Glass?")
+        },
+        Row {
+            kind: Kind::Note,
+            ..action_row(
+                "",
+                "Glass will exit and restore the Windows taskbar. In Installed apps, select Glass and choose Uninstall. Windows may delete your settings and notes. The separate Codex helper is managed independently.",
+            )
+        },
+        action_row("cancelRemoval", "Keep Glass running"),
+        action_row("confirmRemoval", "Open Installed apps"),
+    ]
+}
+
+impl Search {
+    // Settings commands invalidate the cache. Live values still come from
+    // Settings at paint time, including while dragging a slider.
+    fn update(&mut self, cfg: &Settings, query: &str, session: Session) {
+        if self.query == query && self.session == Some(session) {
+            return;
+        }
+        query.clone_into(&mut self.query);
+        self.session = Some(session);
+        self.rows.clear();
+        let query = query.to_lowercase();
+        let mut terms: Vec<_> = query
+            .split(|c: char| c.is_whitespace() || matches!(c, '+' | '-'))
+            .filter(|piece| !piece.is_empty())
+            .collect();
+        if terms.is_empty() {
+            terms.push(&query);
+        }
+        let mut actions = std::collections::HashSet::new();
+        for (i, page) in PAGES.iter().enumerate() {
+            let mut group = page.to_string();
+            let mut shown = false;
+            for mut row in session.rows(cfg, i) {
+                if row.kind == Kind::Heading {
+                    group = format!("{page} · {}", row.label);
+                    shown = false;
+                }
+                let mut text = format!("{group} {} {}", row.label, hint(&row).unwrap_or(""));
+                match row.kind {
+                    Kind::Choice(options) => {
+                        for option in options {
+                            text.push(' ');
+                            text.push_str(option);
+                        }
+                    }
+                    Kind::Action => {
+                        text.push(' ');
+                        text.push_str(row.button());
+                    }
+                    _ if row.key.starts_with("opacity:") => text.push_str(" opacity reset"),
+                    _ => {}
+                }
+                let text = text.to_lowercase();
+                if !terms.iter().all(|term| text.contains(term)) {
+                    continue;
+                }
+                if wallpaper(&row) {
+                    row.label = format!("{page} · Wallpaper");
+                    self.rows.push(row);
+                    continue;
+                }
+                if row.kind == Kind::Action && !actions.insert(row.key.clone()) {
+                    continue;
+                }
+                if !shown {
+                    self.rows.push(Row {
+                        kind: Kind::Heading,
+                        key: String::new(),
+                        label: group.clone(),
+                        unavailable: None,
+                    });
+                    shown = true;
+                }
+                if row.kind != Kind::Heading {
+                    self.rows.push(row);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn sidebar(width: f32) -> f32 {
+    if width <= 680. { 124. } else { 216. }
+}
+
+pub(crate) fn nav_limit(height: f32) -> f32 {
+    (BRAND + TAB * PAGES.len() as f32 - (height - 28.)).max(0.)
+}
+
+pub(crate) fn reveal_page(page: usize, height: f32, scroll: f32) -> f32 {
+    if page == 0 {
+        return 0.;
+    }
+    let top = BRAND + page.min(PAGES.len() - 1) as f32 * TAB;
+    let bottom = top + TAB - (height - 28.);
+    scroll
+        .clamp(bottom.min(top), top)
+        .clamp(0., nav_limit(height))
+}
+
+fn reveal_control(rect: Rect, height: f32, scroll: f32, limit: f32) -> f32 {
+    let top = rect.y - 62.;
+    let bottom = top + rect.height - (height - 78.);
+    scroll.clamp(bottom.min(top), top).clamp(0., limit)
+}
+
+/// Only Tab needs the complete traversal order. Measure the same form at its
+/// current width, including clipped actions, without retaining a second tree.
+pub(crate) fn tab_target(d: &mut Desktop, reverse: bool) -> Option<String> {
+    let frame = d.panel_bounds?;
+    let (width, height) = (frame.width / d.panel_zoom, frame.height / d.panel_zoom);
+    let mut measure = View::new(d.size.0, d.size.1, (-1., -1.), false);
+    let full = Rect::new(0., 0., width, height + d.max_scroll + nav_limit(height));
+    let (nav, scroll, limit) = (d.nav_scroll, d.scroll, d.max_scroll);
+    d.nav_scroll = 0.;
+    d.scroll = 0.;
+    draw(d, &mut measure, full);
+    (d.nav_scroll, d.scroll, d.max_scroll) = (nav, scroll, limit);
+    let focused = d
+        .focus
+        .and_then(|i| d.actions.get(i))
+        .map_or(d.field.as_str(), |old| old.action.as_str());
+    let current = measure.hits.iter().position(|h| h.action == focused);
+    let i = crate::input::next_focus(&measure.hits, current, reverse)?;
+    let hit = &measure.hits[i];
+    if let Some(page) = hit
+        .action
+        .strip_prefix("page:")
+        .and_then(|s| s.parse().ok())
+    {
+        d.nav_scroll = reveal_page(page, height, nav);
+    } else if !matches!(hit.action.as_str(), "close" | "clear" | "query") {
+        d.scroll = reveal_control(hit.rect, height, scroll, limit);
+    }
+    Some(hit.action.clone())
+}
+
+fn scrollbar(v: &mut View, viewport: Rect, scroll: f32, limit: f32) {
+    if limit <= 0. {
+        return;
+    }
+    let h = (viewport.height.powi(2) / (viewport.height + limit)).max(20.);
+    let y = (viewport.height - h) * scroll / limit;
+    v.rect(viewport.at(viewport.width - 4., y, 3., h), 1.5, v.dim, 0.52);
+}
+
+fn navigation(v: &mut View, r: Rect, page: usize, scroll: f32, icon: &str) {
+    let narrow = v.width <= 680.;
+    let width = sidebar(v.width);
+    let pad = if narrow { 4. } else { 12. };
+    let side = r.at(0., 14., width - 1., r.height - 28.);
+    let limit = nav_limit(r.height);
+    let inner = side.width - 2. * pad - if limit > 0. { 4. } else { 0. };
+    v.rect(side.at(side.width, 0., 1., side.height), 0., v.ink, 0.15);
+    v.clip(Some(side));
+    let brand = side.at(pad + 9., -scroll, inner - 9., BRAND);
+    mark(v, brand.at(0., 15.5, 19., 19.), icon);
+    v.text(
+        brand.at(27., 0., brand.width - 27., BRAND),
+        "Glass",
+        if narrow { 13. } else { 15. },
+        v.ink,
+        true,
+    );
+    for (i, (&name, glyph)) in PAGES.iter().zip(ICONS).enumerate() {
+        let tab = side.at(pad, BRAND + i as f32 * TAB + 1. - scroll, inner, TAB - 2.);
+        if tab.y + tab.height <= side.y || tab.y >= side.y + side.height {
+            continue;
+        }
+        let key = format!("page:{i}");
+        let chosen = page == i;
+        let t = v.fade(&key, chosen);
+        let face = v.button_face(tab, &key, chosen);
+        let left = if narrow { 6. } else { 11. };
+        let start = left + 15. + if narrow { 5. } else { 11. };
+        v.icon(
+            face.at(left, 0., 15., face.height),
+            glyph,
+            15.,
+            mix(v.ink, v.accent_text(), t),
+        );
+        let label = face.at(start, 0., face.width - start - 3., face.height);
+        if narrow
+            && let Some((first, last)) = name.rsplit_once(' ')
+            && name.len() > 13
+        {
+            v.text(label.at(0., 3., label.width, 16.), first, 12., v.ink, false);
+            v.text(label.at(0., 19., label.width, 16.), last, 12., v.ink, false);
+        } else {
+            v.text(label, name, if narrow { 12. } else { 13. }, v.ink, false);
+        }
+        v.button_hit(tab, key, 11.);
+    }
+    scrollbar(v, side, scroll, limit);
+    v.clip(None);
+}
+
+fn header(v: &mut View, head: Rect, title: &str, query: &str) {
+    let room = head.width - 44.;
+    let title_width = text_width(title, 19.) + 14.;
+    let width = if room >= title_width + 170. {
+        v.text(head.at(0., 0., title_width, 40.), title, 19., v.ink, true);
+        (room - title_width).min(280.)
+    } else {
+        room
+    };
+    let field = head.at(room - width, 3., width, 34.);
+    v.tool(head.at(head.width - 37., 4., 32., 32.), '\u{E711}', "close");
+    v.rect(field, 12., v.ink, 0.06);
+    v.outline(field.inset(0.5), 11.5, v.ink, 0.15, 1.);
+    v.icon(
+        field.at(10., 0., 15., 34.),
+        '\u{E721}',
+        14.,
+        v.accent_text(),
+    );
+    let clear = if query.is_empty() {
+        0.
+    } else {
+        v.tool(field.at(width - 31., 3., 28., 28.), '\u{E711}', "clear");
+        32.
+    };
+    v.hit(field.at(0., 0., width - clear, 34.), "query");
+    v.entry_text(
+        "query",
+        field.at(32., 0., width - clear - 38., 34.),
+        query,
+        "Search settings",
+        13.,
+    );
+    if v.collect_access {
+        v.labels.insert("close".into(), "Close settings".into());
+        v.labels
+            .insert("clear".into(), "Clear settings search".into());
+    }
+}
+
+pub fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
+    d.nav_scroll = d.nav_scroll.clamp(0., nav_limit(r.height));
+    let query = d.query.trim();
+    let browsing = query.is_empty();
+    navigation(
+        v,
+        r,
+        if browsing { d.page } else { PAGES.len() },
+        d.nav_scroll,
+        d.cfg.text("startIcon"),
+    );
+    let (left, right) = if v.width <= 680. {
+        (6., 6.)
+    } else {
+        (24., 18.)
+    };
+    let start = sidebar(v.width) + left;
+    let head = r.at(start, 14., r.width - start - right, 40.);
+    header(
+        v,
+        head,
+        if browsing { PAGES[d.page] } else { "Results" },
+        &d.query,
+    );
+    let viewport = head.at(0., 48., head.width - 10., r.height - 78.);
+    let session = Session {
+        desktop: glass_platform::guardian::supervised_desktop(),
+        writable: d.writable,
+        reduced_motion: d.reduced_motion,
+        tray: d.tray_count() > 0,
+        samples: !d.samples.is_empty(),
+        alerts: d.alerts.status(),
+        startup: d.sign_in.status(),
+    };
+    let page;
+    let review;
+    let rows: &[Row] = if d.review_removal {
+        review = removal_rows();
+        &review
+    } else if browsing {
+        page = session.rows(&d.cfg, d.page);
+        &page
+    } else {
+        d.settings_search.update(&d.cfg, query, session);
+        &d.settings_search.rows
+    };
+    if rows.is_empty() {
+        v.center(
+            viewport.at(0., 0., viewport.width, 56.),
+            "No matching settings",
+            14.,
+            v.dim,
+            false,
+        );
+    }
+    let pictures = if rows.iter().any(wallpaper) {
+        walls::Pictures::new(d)
+    } else {
+        walls::Pictures::default()
+    };
+    d.max_scroll = draw_rows(
+        v,
+        viewport,
+        &d.cfg,
+        rows,
+        d.scroll,
+        (&d.edit, &d.draft),
+        &pictures,
+    );
+    d.scroll = d.scroll.clamp(0., d.max_scroll);
+}
+
+fn desktop_rows(rows: &mut Vec<Row>) {
+    let has_exit = rows.iter().any(|row| row.key == "quit");
+    rows.retain_mut(|row| match row.key.as_str() {
+        "suspend" if has_exit => false,
+        "suspend" => {
+            row.key = "quit".into();
+            row.label = "Exit Glass".into();
+            true
+        }
+        "showTools" | "clearWindows" | "sampleShot" => false,
+        "game" if row.kind == Kind::Action => false,
+        "" if row.label == "Preview" => {
+            row.label = "Desktop".into();
+            true
+        }
+        _ => true,
+    });
+}
+
+fn session_status(rows: &mut Vec<Row>, writable: bool, reduced_motion: bool) {
+    rows.retain_mut(|row| match row.key.as_str() {
+        "reducedMotion" => reduced_motion,
+        "storage" if !writable => {
+            row.label = "Settings and lists · This session".into();
+            true
+        }
+        _ => true,
+    });
+}
+
+fn hint(row: &Row) -> Option<&'static str> {
+    if let Some(reason) = row.unavailable {
+        return Some(reason);
+    }
+    Some(match row.key.as_str() {
+        "scale" => "Applies to the bar and menus",
+        "discordApp" => "Public numeric ID only. Press Enter to save.",
+        "spotifyApp" => "Public ID only. Never paste a secret. Press Enter to save.",
+        "changeStartup" => "Start automatically when you sign in to Windows.",
+        "system:startup" => "Manage startup in Windows Settings, then reopen Glass settings.",
+        "uninstall" => "Restore Windows and open Installed apps to remove Glass.",
+        "showTools" => "F1 brings them back",
+        "game" if row.kind == Kind::Toggle => {
+            "Hide selected items until the full-screen app exits."
+        }
+        "suspend" => "Reopen Glass from the top right.",
+        "quit" if glass_platform::guardian::supervised_desktop() => {
+            "Restore the Windows taskbar and Alt + Tab."
+        }
+        "quit" => "Your Windows taskbar stays unchanged.",
+        "reset" => "Keeps your notes and pins.",
+        "unifiedOpacity" => "Turn off to restore individual settings.",
+        "floating" => "Keep icons still when panels open",
+        "equal" => "Keep every group at the same height",
+        "pillWidth" => "Zero fits the contents",
+        "mediaPulseStrength" => "Beat response on the Now Playing pill. Zero turns off the glow.",
+        "mediaBands" => {
+            "Local playback analysis while visible. No microphone or saved audio. Off uses the output meter."
+        }
+        "mediaFollowPlayer" => {
+            "Band analysis follows the playing app, including its tabs. When idle or off, all output counts, including calls."
+        }
+        "stripEnabled" => "Blur and tint only on screens with a maximised or full-screen app.",
+        "switchBlur" | "switchTint" => "Relative to the theme on the live window switcher.",
+        "slot" => "Centre to centre",
+        "reserve" => {
+            "Centre the bar in the available Windows strip. Turn off for manual edge spacing."
+        }
+        "both" => "Filter open apps by display. Single displays always show all apps.",
+        "role" => "Windowed simulation only. Desktop bars use the actual screen.",
+        "spotify" => "Hover over the speaker for volume when the player supports it.",
+        "loadAudio" => "Choose local tracks for this session.",
+        "start" => "Right-click an app to pin it or remove it from Start.",
+        "quiet" => "Alerts still appear as banners and in Home.",
+        "sampleShot" => "Uses the preview wallpaper without taking a screen capture.",
+        "alertsOn" => {
+            "Requires a packaged build and Windows permission. No message bodies are shown or saved."
+        }
+        "alertsOff" => "Removes alerts from Glass only.",
+        "history" => {
+            "Read local captures and clipboard items on demand. Only hidden ShareX IDs are saved."
+        }
+        "startKey" => "Ctrl + /",
+        "altKey" => "Hold Alt and tap Tab. Release Alt to select.",
+        "quickKey" => "Ctrl + .",
+        "clipsKey" => "Ctrl + Shift + Y",
+        _ => return None,
+    })
+}
+
+// The native label painter is single line. Reserve extra room for wide glyphs
+// before fitting a control or wrapping it below its label.
+fn text_width(text: &str, size: f32) -> f32 {
+    text.chars()
+        .map(|c| match c {
+            'i' | 'l' | 'I' | ' ' | '.' | ',' | 't' | 'r' => 0.38,
+            'm' | 'M' | 'W' | 'w' | '…' => 0.96,
+            c if c.is_ascii_uppercase() => 0.74,
+            _ => 0.59,
+        })
+        .sum::<f32>()
+        * size
+}
+
+fn segment_width(s: &str, compact: bool, swatch: bool) -> f32 {
+    if swatch {
+        25.
+    } else {
+        text_width(s, 12.5).ceil() + if compact { 14. } else { 24. }
+    }
+}
+
+fn action_width(row: &Row) -> f32 {
+    text_width(row.button(), 12.5).ceil() + 24.
+}
+
+struct Line<'a> {
+    row: &'a Row,
+    next: Option<&'a Row>,
+    height: f32,
+    controls: Rect,
+    stacked: bool,
+    pad: f32,
+    options: Vec<Rect>,
+    wrapped: Vec<String>,
+    notes: Vec<String>,
+}
+
+impl<'a> Line<'a> {
+    fn new(row: &'a Row, next: Option<&'a Row>, width: f32, compact: bool) -> Self {
+        let pad = if compact { 9. } else { 14. };
+        let gap = if compact { 6. } else { 10. };
+        let room = (width - 2. * pad).max(1.);
+        let note = hint(row);
+        let section = matches!(row.kind, Kind::Heading | Kind::Note);
+        let label_width = if section { width - 4. } else { room };
+        let wrapped = if text_width(&row.label, 13.5) > label_width {
+            wrap(&row.label, label_width, 13.5)
+        } else {
+            Vec::new()
+        };
+        let extra = wrapped.len().saturating_sub(1) as f32 * 18.;
+        let mut options = Vec::new();
+        let (w, h) = match row.kind {
+            Kind::Heading => {
+                let height = if row.label == "Glass" {
+                    170.
+                } else {
+                    42. + extra
+                };
+                (0., height)
+            }
+            Kind::Note => (0., 34. + extra),
+            Kind::Toggle | Kind::Startup(_) => (39., 22.),
+            Kind::Text => ((room * 0.43).max(120.), 32.),
+            Kind::Range(..) => (
+                if compact {
+                    room
+                } else {
+                    (room * 0.48).min(234.)
+                },
+                32.,
+            ),
+            Kind::Action => {
+                let width = action_width(row) + next.map_or(0., |n| action_width(n) + gap);
+                (width, 30.)
+            }
+            Kind::Choice(items) => {
+                let swatches = row.key == "accent";
+                let icons = row.key == "startIcon";
+                let columns = if room >= 364. { 10 } else { 5 };
+                let step = ((room - 4.) / columns as f32).floor().min(40.);
+                let height = if icons { 34. } else { 27. };
+                let between = if swatches { 8. } else { 2. };
+                let mut x = 3.;
+                let mut y = 3.;
+                let mut widest = 0_f32;
+                for (index, item) in items.iter().enumerate() {
+                    let w = if icons {
+                        if index < 5 && columns == 10 {
+                            2. * step - 2.
+                        } else {
+                            step - 2.
+                        }
+                    } else {
+                        segment_width(item, compact, swatches).min(room - 6.)
+                    };
+                    let new_row = icons && index >= 5 && (index - 5).is_multiple_of(columns);
+                    if x > 3. && (x + w + 3. > room || new_row) {
+                        x = 3.;
+                        y += height + 2.;
+                    }
+                    options.push(Rect::new(x, y, w, height));
+                    widest = widest.max(x + w + 3.);
+                    x += w + between;
+                }
+                (widest, y + height + 3.)
+            }
+        };
+        let w = w.min(room);
+        let label = text_width(&row.label, 13.).max(note.map_or(0., |s| text_width(s, 11.8)));
+        let stacked = !section && (w + gap + label > room);
+        let notes = note.map_or_else(Vec::new, |s| {
+            let available = if stacked { room } else { room - w - gap };
+            wrap(s, available, 11.8)
+        });
+        let caption = caption_height(extra, &notes);
+        let (height, controls) = if section {
+            (h, Rect::new(0., 0., 0., 0.))
+        } else if stacked {
+            let top = 9. + caption + 6.;
+            (top + h + 9., Rect::new(pad, top, w, h))
+        } else {
+            let height = (h.max(caption) + 18.).max(52.);
+            (height, Rect::new(width - pad - w, (height - h) / 2., w, h))
+        };
+        Self {
+            row,
+            next,
+            height,
+            controls,
+            stacked,
+            pad,
+            options,
+            wrapped,
+            notes,
+        }
+    }
+
+    fn labels(&self) -> &[String] {
+        if self.wrapped.is_empty() {
+            std::slice::from_ref(&self.row.label)
+        } else {
+            &self.wrapped
+        }
+    }
+
+    fn section(&self) -> bool {
+        matches!(self.row.kind, Kind::Heading | Kind::Note)
+    }
+
+    fn caption(&self, v: &mut View, rect: Rect) {
+        let width = if self.stacked {
+            rect.width - 2. * self.pad
+        } else {
+            self.controls.x - self.pad - 6.
+        };
+        let extra = (self.labels().len() - 1) as f32 * 18.;
+        let mut y = if self.stacked {
+            9.
+        } else {
+            (rect.height - caption_height(extra, &self.notes)) * 0.5
+        };
+        for text in self.labels() {
+            v.text(rect.at(self.pad, y, width, 18.), text, 13., v.ink, false);
+            y += 18.;
+        }
+        y += 3.;
+        for text in &self.notes {
+            v.text(rect.at(self.pad, y, width, 16.), text, 11.8, v.dim, false);
+            y += 16.;
+        }
+    }
+}
+
+fn caption_height(extra: f32, notes: &[String]) -> f32 {
+    18. + extra
+        + if notes.is_empty() {
+            0.
+        } else {
+            3. + 16. * notes.len() as f32
+        }
+}
+
+fn heading(v: &mut View, r: Rect, cfg: &Settings, title: &str) {
+    if title == "Glass" {
+        mark(
+            v,
+            r.at((r.width - 46.) * 0.5, 24., 46., 46.),
+            cfg.text("startIcon"),
+        );
+        v.center(r.at(0., 80., r.width, 30.), title, 26., v.ink, true);
+        v.center(
+            r.at(0., 120., r.width, 20.),
+            concat!("Glass ", env!("CARGO_PKG_VERSION")),
+            13.,
+            v.dim,
+            false,
+        );
+    } else {
+        v.text(
+            r.at(2., r.height - 26., r.width - 4., 18.),
+            title,
+            13.5,
+            v.ink,
+            true,
+        );
+    }
+}
+
+fn range_label(key: &str, value: i32) -> String {
+    if key == "pillWidth" && value == 0 {
+        return "Auto".into();
+    }
+    let unit = match key {
+        "scale" | "tint" | "shadow" | "zoom" | "sharedOpacity" | "stripBlur" | "stripTint"
+        | "switchBlur" | "switchTint" | "mediaPulseStrength" => "%",
+        "seconds" => " sec",
+        "scrollSpeed" => " DIP/s",
+        "focus" => " min",
+        _ if key.starts_with("opacity:") => "%",
+        _ => "px",
+    };
+    format!("{value}{unit}")
+}
+
+fn range(v: &mut View, r: Rect, cfg: &Settings, row: &Row, min: i32, max: i32) {
+    let key = row.key.as_str();
+    let value = cfg.number(key);
+    let local = key.strip_prefix("opacity:");
+    let enabled = row.unavailable.is_none() && (local.is_none() || !cfg.enabled("unifiedOpacity"));
+    let amount = if enabled { 1. } else { 0.35 };
+    let space = if local.is_some() { 102. } else { 62. };
+    let track = r.at(0., 14., (r.width - space).max(5.), 4.);
+    let fill = track.width * ((value - min) as f32 / (max - min) as f32).clamp(0., 1.);
+    v.rect(track, 2., v.ink, 0.16);
+    v.rect(
+        Rect {
+            width: fill,
+            ..track
+        },
+        2.,
+        v.accent,
+        amount,
+    );
+    v.rect(track.at(fill - 7.5, -5.5, 15., 15.), 7.5, v.ink, amount);
+    v.rect(track.at(fill - 4.5, -2.5, 9., 9.), 4.5, v.accent, amount);
+    if enabled {
+        v.hit(
+            r.at(0., 0., track.width, 32.),
+            format!("range:{min}:{max}:{key}"),
+        );
+    }
+    v.center(
+        r.at(track.width + 8., 0., 54., 32.),
+        range_label(key, value),
+        12.,
+        v.dim,
+        false,
+    );
+    if let Some(id) = local {
+        let reset = r.at(r.width - 32., 0., 32., 32.);
+        if enabled {
+            let action = format!("resetOpacity:{id}");
+            if v.collect_access {
+                let verb = if crate::settings::WIDGETS.iter().any(|entry| entry.0 == id) {
+                    "Restore default opacity"
+                } else {
+                    "Use theme opacity"
+                };
+                v.labels
+                    .insert(action.clone(), format!("{verb} for {}", row.label));
+            }
+            v.tool(reset, '\u{E777}', action);
+        } else {
+            v.icon(reset, '\u{E777}', 13., mix(v.base, v.ink, 0.35));
+        }
+    }
+}
+
+fn choice(v: &mut View, r: Rect, line: &Line<'_>, cfg: &Settings, items: &[&str], available: bool) {
+    let key = line.row.key.as_str();
+    let swatches = key == "accent";
+    if !swatches {
+        v.rect(r, 11., 0, 0.133);
+    }
+    let ink = if available { v.ink } else { v.dim };
+    for (item, pos) in items.iter().zip(&line.options) {
+        let button = r.at(pos.x, pos.y, pos.width, pos.height);
+        let cmd = format!("set:{key}:{item}");
+        let selected = cfg.choice_selected(key, item);
+        let t = v.fade(&cmd, selected);
+        let face = if available {
+            let face = v.button_face(button, &cmd, false);
+            v.button_hit(button, cmd, if swatches { 12.5 } else { 9. });
+            face
+        } else {
+            button
+        };
+        if swatches {
+            let color = u32::from_str_radix(item.trim_start_matches('#'), 16).unwrap_or(v.accent);
+            let disk = face.at(
+                (face.width - 20.) * 0.5,
+                (face.height - 20.) * 0.5,
+                20.,
+                20.,
+            );
+            v.rect(disk, 10., color, 1.);
+            if t > 0. {
+                v.outline(disk.inset(-3.), 13., ink, t, 2.);
+            }
+        } else {
+            segment_face(v, face, t, available);
+            if key == "startIcon" {
+                let size = (face.width - 4.).clamp(1., 19.);
+                let x = ((face.width - size) * 0.5).floor();
+                let y = ((face.height - size) * 0.5).floor();
+                mark(v, face.at(x, y, size, size), item);
+            } else {
+                v.center(face, *item, 12.5, ink, false);
+            }
+        }
+    }
+}
+
+pub(super) fn segment_face(v: &mut View, face: Rect, t: f32, available: bool) {
+    if t > 0. {
+        let hi = if v.base > 0x808080 { 0.56 } else { 0.11 };
+        v.rect(face, 9., 0xffffff, t * hi);
+        v.outline(face.inset(0.5), 8.5, v.ink, t * 0.15, 1.);
+        v.rect(
+            face.at((face.width - 18.) * 0.5, face.height - 2., 18., 2.),
+            1.,
+            if available { v.accent_text() } else { v.dim },
+            t,
+        );
+    }
+}
+
+fn field(v: &mut View, r: Rect, cfg: &Settings, key: &str, edit: (&str, &Draft), available: bool) {
+    let editing = available && edit.0 == key;
+    let value = if editing {
+        edit.1.value.as_str()
+    } else {
+        cfg.text(key)
+    };
+    let placeholder = value.is_empty() && key == "name";
+    v.rect(
+        r,
+        9.,
+        0xffffff,
+        if v.base > 0x808080 { 0.267 } else { 0.051 },
+    );
+    v.outline(r.inset(0.5), 8.5, v.ink, 0.15, 1.);
+    if editing {
+        v.rect(
+            r.at(6., r.height - 2., r.width - 12., 2.),
+            1.,
+            v.accent_text(),
+            1.,
+        );
+    }
+    let mut input = r;
+    let mut label = r.at(13., 0., r.width - 26., r.height);
+    if matches!(key, "accent" | "stripColor") {
+        let (action, name) = if key == "accent" {
+            ("pickColor", "Pick custom colour")
+        } else {
+            ("pickStripColor", "Pick taskbar tint colour")
+        };
+        let pick = r.at(2., 0., 32., 32.);
+        let face = if available {
+            if v.collect_access {
+                v.labels.insert(action.into(), name.into());
+            }
+            let face = v.button_face(pick, action, false);
+            v.button_hit(pick, action, 9.);
+            face
+        } else {
+            pick
+        };
+        let color = u32::from_str_radix(value.trim_start_matches('#'), 16).unwrap_or(v.accent);
+        v.rect(face.inset(6.), 5., color, 1.);
+        input = r.at(34., 0., r.width - 34., r.height);
+        label = r.at(34., 0., r.width - 40., r.height);
+    }
+    if !editing || placeholder {
+        v.text(
+            label,
+            if placeholder { "Your name" } else { value },
+            13.,
+            if available && !placeholder {
+                v.ink
+            } else {
+                v.dim
+            },
+            false,
+        );
+    }
+    if editing {
+        v.field(label, value, edit.1.utf16_offsets());
+    }
+    if available {
+        v.hit(input, format!("edit:{key}"));
+    }
+}
+
+fn action(v: &mut View, r: Rect, row: &Row) {
+    let available = row.unavailable.is_none();
+    if v.collect_access
+        && let Some(reason) = row.unavailable
+    {
+        use glass_ui::view::{Accessible, Hit, Role};
+        let rect = v.current_clip().map_or(r, |clip| r.intersection(clip));
+        if rect.width > 0. && rect.height > 0. {
+            v.accessible.push(Accessible {
+                hit: Hit {
+                    rect,
+                    action: String::new(),
+                },
+                name: format!("{} · {reason}", row.label),
+                role: Role::Button,
+                focused: false,
+                disabled: true,
+                checked: None,
+                value: None,
+                range: None,
+            });
+        }
+    }
+    let face = if available {
+        if v.collect_access {
+            v.labels
+                .insert(row.key.clone(), format!("{} · {}", row.label, row.button()));
+        }
+        let face = v.button_face(r, &row.key, false);
+        v.button_hit(r, &row.key, 10.);
+        face
+    } else {
+        r
+    };
+    let light = v.base > 0x808080;
+    v.rect(face, 10., 0xffffff, if light { 0.56 } else { 0.11 });
+    v.center(
+        face,
+        row.button(),
+        12.5,
+        if available { v.ink } else { v.dim },
+        false,
+    );
+}
+
+fn draw_line(v: &mut View, line: &Line<'_>, r: Rect, cfg: &Settings, edit: (&str, &Draft)) {
+    let row = line.row;
+    let key = row.key.as_str();
+    let available = row.unavailable.is_none();
+    let pos = line.controls;
+    let control = r.at(pos.x, pos.y, pos.width, pos.height);
+    if !line.section() {
+        line.caption(v, r);
+    }
+    match row.kind {
+        Kind::Heading if line.labels().len() == 1 => heading(v, r, cfg, &row.label),
+        Kind::Heading | Kind::Note => {
+            let bold = row.kind == Kind::Heading;
+            let mut y = r.height - 8. - line.labels().len() as f32 * 18.;
+            for label in line.labels() {
+                let area = r.at(2., y, r.width - 4., 18.);
+                v.text(
+                    area,
+                    label,
+                    if bold { 13.5 } else { 12.5 },
+                    if bold { v.ink } else { v.dim },
+                    bold,
+                );
+                y += 18.;
+            }
+        }
+        Kind::Toggle | Kind::Startup(_) => {
+            let (cmd, checked) = if let Kind::Startup(on) = row.kind {
+                if available && v.collect_access {
+                    v.labels.insert(key.into(), row.label.clone());
+                    v.checked.insert(key.into(), on);
+                }
+                (key.to_owned(), on)
+            } else {
+                (format!("toggle:{key}"), cfg.enabled(key))
+            };
+            let rail = if available {
+                let rail = v.press_rect(control, &cmd, 0.968);
+                v.button_hit(control, cmd, 11.);
+                rail
+            } else {
+                control
+            };
+            v.toggle(rail, key, checked, available);
+        }
+        Kind::Range(min, max) => range(v, control, cfg, row, min, max),
+        Kind::Choice(items) => choice(v, control, line, cfg, items, available),
+        Kind::Text => field(v, control, cfg, key, edit, available),
+        Kind::Action => {
+            if let Some(next) = line.next {
+                let right = action_width(next);
+                let gap = if line.pad == 9. { 6. } else { 10. };
+                let left = control.width - right - gap;
+                action(v, control.at(0., 0., left, 30.), row);
+                action(v, control.at(left + gap, 0., right, 30.), next);
+            } else {
+                action(v, control, row);
+            }
+        }
+    }
+}
+
+fn wallpaper(row: &Row) -> bool {
+    matches!(row.key.as_str(), "wallpaper" | "customWall")
+}
+
+fn draw_rows(
+    v: &mut View,
+    viewport: Rect,
+    cfg: &Settings,
+    rows: &[Row],
+    scroll: f32,
+    edit: (&str, &Draft),
+    pictures: &walls::Pictures<'_>,
+) -> f32 {
+    let compact = v.width <= 680. || viewport.width < 460.;
+    // These actions form a single grid below the Motion group.
+    let gallery = rows.iter().find(|row| wallpaper(row));
+    let mut lines = Vec::with_capacity(rows.len());
+    let mut iter = rows.iter().filter(|r| !wallpaper(r)).peekable();
+    while let Some(row) = iter.next() {
+        let next = iter.next_if(|other| {
+            row.kind == Kind::Action && other.kind == Kind::Action && row.label == other.label
+        });
+        let mut line = Line::new(row, next, viewport.width, compact);
+        if lines.is_empty() && row.kind == Kind::Heading && row.label != "Glass" {
+            line.height -= 13.;
+        }
+        lines.push(line);
+    }
+    let form_height = lines.iter().map(|line| line.height).sum::<f32>();
+    let gallery_height = if gallery.is_some() {
+        42. + walls::height(viewport.width)
+    } else {
+        0.
+    };
+    let total = form_height + gallery_height + 8.;
+    let limit = (total - viewport.height).max(0.);
+    let scroll = scroll.clamp(0., limit);
+    let mut y = -scroll;
+    let faint = if v.base > 0x808080 { 0.267 } else { 0.051 };
+    v.clip(Some(viewport));
+    for (i, line) in lines.iter().enumerate() {
+        if y >= viewport.height {
+            break;
+        }
+        if !line.section() {
+            if i == 0 || lines[i - 1].section() {
+                let group_height = lines[i..]
+                    .iter()
+                    .take_while(|line| !line.section())
+                    .map(|line| line.height)
+                    .sum();
+                v.rect(
+                    viewport.at(0., y, viewport.width, group_height),
+                    15.,
+                    0xffffff,
+                    faint,
+                );
+            } else {
+                v.rect(viewport.at(0., y, viewport.width, 1.), 0., 0xffffff, faint);
+            }
+        }
+        let rect = viewport.at(0., y, viewport.width, line.height);
+        y += line.height;
+        if y > 0. {
+            draw_line(v, line, rect, cfg, edit);
+        }
+    }
+    if let Some(gallery) = gallery
+        && form_height - scroll < viewport.height
+    {
+        let title = viewport.at(0., form_height - scroll, viewport.width, 42.);
+        heading(v, title, cfg, &gallery.label);
+        pictures.draw(
+            v,
+            title.at(0., title.height, title.width, gallery_height - title.height),
+            walls::Target::Appearance,
+        );
+    }
+    v.clip(None);
+    scrollbar(
+        v,
+        Rect {
+            width: viewport.width + 8.,
+            ..viewport
+        },
+        scroll,
+        limit,
+    );
+    limit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glass_ui::view::Paint;
+
+    const SESSION: Session = Session {
+        desktop: true,
+        writable: true,
+        reduced_motion: false,
+        tray: false,
+        samples: false,
+        alerts: Status::Off,
+        startup: Startup::Portable,
+    };
+
+    #[test]
+    fn startup_uses_windows_state_and_remove_requires_separate_review() {
+        let cfg = Settings::default();
+        let mut search = Search::default();
+        search.update(&cfg, "startup", SESSION);
+        assert!(!search.rows.iter().any(|r| r.key == "changeStartup"));
+        for status in [
+            Startup::On,
+            Startup::Off,
+            Startup::DisabledByUser,
+            Startup::Policy(false),
+            Startup::Policy(true),
+            Startup::Pending,
+            Startup::Unavailable,
+        ] {
+            let session = Session {
+                startup: status,
+                ..SESSION
+            };
+            search.update(&cfg, "startup", session);
+            let mut view = View::new(390., 520., (-1., -1.), false);
+            let viewport = Rect::new(0., 0., 205., 480.);
+            view.collect_access = true;
+            view.layer("panel:settings", viewport);
+            draw_rows(
+                &mut view,
+                viewport,
+                &cfg,
+                &search.rows,
+                0.,
+                ("", &Draft::default()),
+                &walls::Pictures::default(),
+            );
+            let has = |key| view.hits.iter().any(|hit| hit.action == key);
+            assert!(!has("toggle:changeStartup"));
+            assert_eq!(
+                has("changeStartup"),
+                matches!(status, Startup::On | Startup::Off)
+            );
+            assert_eq!(
+                has("system:startup"),
+                matches!(status, Startup::DisabledByUser | Startup::Unavailable)
+            );
+            if has("changeStartup") {
+                assert_eq!(view.checked["changeStartup"], status == Startup::On);
+            }
+            search.update(&cfg, "uninstall", session);
+            assert!(search.rows.iter().any(|r| r.key == "uninstall"));
+            assert!(!search.rows.iter().any(|r| r.key == "confirmRemoval"));
+        }
+        let rows = removal_rows();
+        assert_eq!(rows[2].button(), "Cancel");
+        assert_eq!(rows[3].button(), "Exit and open");
+    }
+
+    #[test]
+    fn settings_search_matches_page_section_choice_action_hint_and_live_rows() {
+        let cfg = Settings::default();
+        let mut search = Search::default();
+        for (query, key) in [
+            ("gEnErAl monday", "monday"),
+            ("motion Snappy", "speed"),
+            ("shortcuts Alt+Tab", "altKey"),
+            ("zero fits", "pillWidth"),
+            ("choose modules", "gaming"),
+            ("desktop widgets calendar", "opacity:calendar"),
+            ("ChatGPT", "island:chatgpt"),
+            ("chatgpt secondary", "display.chatgpt"),
+            ("listening is off", "alertsOff"),
+        ] {
+            search.update(&cfg, query, SESSION);
+            assert!(search.rows.iter().any(|row| row.key == key), "{query}");
+            assert_eq!(search.rows[0].kind, Kind::Heading);
+        }
+        search.update(
+            &cfg,
+            "listening is off",
+            Session {
+                alerts: Status::Listening,
+                ..SESSION
+            },
+        );
+        assert!(search.rows.is_empty());
+        search.update(&cfg, "Exit Glass", SESSION);
+        assert_eq!(
+            search.rows.iter().filter(|row| row.key == "quit").count(),
+            1
+        );
+        search.update(&cfg, "capture border", SESSION);
+        assert!(search.rows.iter().any(|row| row.kind == Kind::Note));
+    }
+
+    #[test]
+    fn search_keeps_real_actions_and_separate_clear_close_and_editor_targets() {
+        let cfg = Settings::default();
+        let mut search = Search::default();
+        for (query, action) in [
+            ("chatgpt", "toggle:island:chatgpt"),
+            ("chatgpt", "set:display.chatgpt:Secondary"),
+            ("opacity chatgpt", "range:0:100:opacity:chatgpt"),
+            ("Browse", "customWall"),
+            ("Bloom", "set:wallpaper:Bloom"),
+            ("Town", "edit:themeCity"),
+            ("Exit Glass", "quit"),
+        ] {
+            search.update(&cfg, query, SESSION);
+            let mut v = View::new(390., 520., (-1., -1.), false);
+            v.collect_access = true;
+            let r = Rect::new(0., 0., 205., 5000.);
+            v.layer("panel:settings", r);
+            header(&mut v, r.at(0., 0., r.width, 40.), "Results", query);
+            draw_rows(
+                &mut v,
+                r.at(0., 48., r.width, 4900.),
+                &cfg,
+                &search.rows,
+                0.,
+                ("", &Draft::default()),
+                &walls::Pictures::default(),
+            );
+            let bounds = |key: &str| v.hits.iter().find(|h| h.action == key).unwrap().rect;
+            assert!(bounds("query").x + bounds("query").width <= bounds("clear").x);
+            assert!(bounds("clear").x + bounds("clear").width <= bounds("close").x);
+            assert_eq!(v.labels["clear"], "Clear settings search");
+            assert!(v.hits.iter().any(|h| h.action == action), "{action}");
+        }
+    }
+
+    #[test]
+    fn desktop_settings_offer_one_real_exit_instead_of_preview_actions() {
+        let cfg = Settings::default();
+        for page in [0, PAGES.len() - 1] {
+            let mut rows = cfg.rows(page);
+            desktop_rows(&mut rows);
+            let mut exits = rows.iter().filter(|row| row.key == "quit");
+            assert_eq!(exits.next().unwrap().button(), "Quit");
+            assert!(exits.next().is_none());
+            assert!(
+                !rows
+                    .iter()
+                    .any(|row| matches!(row.key.as_str(), "suspend" | "showTools"))
+            );
+            if page == 0 {
+                assert!(
+                    rows.iter()
+                        .any(|row| row.key == "game" && row.kind == Kind::Toggle)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tab_reveals_clipped_settings_without_resetting_visible_rows() {
+        let row = |y| Rect::new(150., y, 110., 32.);
+        assert_eq!(reveal_control(row(260.), 250., 0., 400.), 58.);
+        assert_eq!(reveal_control(row(260.), 250., 100., 400.), 100.);
+        assert_eq!(reveal_control(row(70.), 250., 100., 400.), 8.);
+        assert_eq!(reveal_control(row(900.), 250., 100., 400.), 400.);
+    }
+
+    #[test]
+    fn storage_and_motion_notices_report_the_current_session() {
+        let cfg = Settings::default();
+        for writable in [true, false] {
+            for reduced in [true, false] {
+                let mut rows = cfg.rows(10);
+                session_status(&mut rows, writable, reduced);
+                let storage = rows.iter().find(|row| row.key == "storage").unwrap();
+                assert_eq!(storage.label.ends_with("This session"), !writable);
+                assert_eq!(storage.label.ends_with("Local settings file"), writable);
+                let mut rows = cfg.rows(1);
+                session_status(&mut rows, writable, reduced);
+                assert_eq!(rows.iter().any(|r| r.key == "reducedMotion"), reduced);
+                assert!(cfg.enabled("animate"));
+            }
+        }
+    }
+
+    #[test]
+    fn settings_expose_separate_colour_and_exit_actions_and_named_resets() {
+        let cfg = Settings::default();
+        let area = Rect::new(0., 0., 205., 5000.);
+        let mut v = View::new(390., 520., (0., 0.), false);
+        v.collect_access = true;
+        for page in [1, 2, 11] {
+            v.layer(PAGES[page], area);
+            draw_rows(
+                &mut v,
+                area,
+                &cfg,
+                &cfg.rows(page),
+                0.,
+                ("", &Draft::default()),
+                &walls::Pictures::default(),
+            );
+        }
+        let bounds = |key: &str| v.hits.iter().find(|h| h.action == key).unwrap().rect;
+        let pick = bounds("pickColor");
+        assert!(pick.x + pick.width <= bounds("edit:accent").x);
+        assert!(bounds("suspend").y < bounds("quit").y);
+        assert_eq!(
+            v.labels["resetOpacity:apps"],
+            "Use theme opacity for App launcher"
+        );
+        assert_eq!(
+            v.labels["resetOpacity:paper"],
+            "Restore default opacity for News"
+        );
+        let mut rows = cfg.rows(10);
+        session_status(&mut rows, false, false);
+        let disclosure = rows.iter().find(|row| row.kind == Kind::Note).unwrap();
+        let line = Line::new(disclosure, None, area.width, true);
+        assert!(line.labels().len() > 1);
+        assert_eq!(line.labels().join(" "), disclosure.label);
+        assert!(line.height >= line.labels().len() as f32 * 18.);
+    }
+
+    #[test]
+    fn unavailable_controls_keep_labels_but_register_no_input_targets() {
+        let cfg = Settings::default();
+        for width in [205., 619.] {
+            let viewport = Rect::new(0., 0., width, 5000.);
+            let mut view = View::new(width, viewport.height, (-1., -1.), false);
+            for (page, title) in PAGES.iter().enumerate() {
+                view.layer(*title, viewport);
+                draw_rows(
+                    &mut view,
+                    viewport,
+                    &cfg,
+                    &cfg.rows(page),
+                    0.,
+                    ("", &Draft::default()),
+                    &walls::Pictures::default(),
+                );
+            }
+            let visible = |label: &str| {
+                view.layers
+                    .iter()
+                    .flat_map(|layer| &layer.items)
+                    .any(|item| matches!(&item.paint, Paint::Text { value, .. } if value == label))
+            };
+            assert!(view.hits.iter().any(|hit| hit.action == "range:0:54:blur"));
+            assert!(visible("Codex usage"));
+            assert!(visible("Weather"));
+            assert!(!visible("Example data only · Offline"));
+            assert!(!visible("68% left"));
+            {
+                let key = "clearWindows";
+                let row = (0..PAGES.len())
+                    .flat_map(|i| cfg.rows(i))
+                    .find(|r| r.key == key)
+                    .unwrap();
+                assert!(visible(&row.label), "{key}");
+                assert!(visible(row.unavailable.unwrap()), "{key}");
+                assert!(
+                    !view
+                        .hits
+                        .iter()
+                        .any(|hit| hit.action.split(':').any(|part| part == key)),
+                    "{key}"
+                );
+            }
+            for action in [
+                "widget:ai",
+                "widget:github",
+                "widget:weather",
+                "edit:githubUser",
+                "edit:discordApp",
+                "edit:spotifyApp",
+                "accounts:discord",
+                "accounts:spotify",
+                "accounts:library",
+                "toggle:floating",
+                "toggle:reserve",
+                "set:aiNumber:Used",
+                "set:aiDetail:Text",
+                "edit:themeCity",
+                "set:temp:°F",
+                "toggle:both",
+                "set:role:Second screen",
+                "set:screenMode:Only its own",
+            ] {
+                assert!(view.hits.iter().any(|hit| hit.action == action), "{action}");
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_handles_compact_limits_and_links_to_the_last_page() {
+        assert_eq!(sidebar(680.), 124.);
+        assert_eq!(sidebar(681.), 216.);
+        assert_eq!(nav_limit(620.), 0.);
+        let height = 330.;
+        let last = PAGES.len() - 1;
+        let scroll = reveal_page(last, height, 0.);
+        assert_eq!(scroll, nav_limit(height));
+        assert_eq!(reveal_page(0, height, scroll), 0.);
+        assert_eq!(reveal_page(last - 1, height, scroll), scroll);
+        let mut v = View::new(390., 520., (0., 0.), false);
+        let r = Rect::new(8., 10., 374., height);
+        v.layer("panel:settings", r);
+        navigation(&mut v, r, last, scroll, "Windows");
+        assert!(v.hits.iter().any(|h| h.action == "page:11"));
+        assert!(!v.hits.iter().any(|h| h.action == "page:0"));
+        for h in &v.hits {
+            assert!(h.rect.x + h.rect.width <= r.x + sidebar(v.width));
+            assert!(h.rect.y >= r.y + 14.);
+            assert!(h.rect.y + h.rect.height <= r.y + height - 14.);
+        }
+    }
+
+    #[test]
+    fn start_picker_keeps_every_mark_clickable_at_both_widths() {
+        let cfg = Settings::default();
+        let page = PAGES.iter().position(|name| *name == "Bar").unwrap();
+        for width in [205., 320., 590.] {
+            let r = Rect::new(0., 0., width, 5000.);
+            let mut v = View::new(width, r.height, (0., 0.), false);
+            v.layer("settings", r);
+            draw_rows(
+                &mut v,
+                r,
+                &cfg,
+                &cfg.rows(page),
+                0.,
+                ("", &Draft::default()),
+                &walls::Pictures::default(),
+            );
+            let marks: Vec<_> = v
+                .hits
+                .iter()
+                .filter(|h| h.action.starts_with("set:startIcon:"))
+                .collect();
+            assert_eq!(marks.len(), 25);
+            let columns = if width == 590. { 10 } else { 5 };
+            assert!(marks[..5].iter().all(|hit| hit.rect.y == marks[0].rect.y));
+            for row in marks[5..].chunks_exact(columns) {
+                assert!(row.iter().all(|hit| hit.rect.y == row[0].rect.y));
+                assert_eq!(row[0].rect.x, marks[0].rect.x);
+            }
+            for (i, hit) in marks.iter().enumerate() {
+                let a = hit.rect;
+                assert!(a.x >= 0. && a.x + a.width <= width && a.width >= 28.);
+                for other in &marks[..i] {
+                    let overlap = a.intersection(other.rect);
+                    assert!(overlap.width <= 0. || overlap.height <= 0.);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn brand_uses_the_same_windows_or_four_dots_mark_as_start() {
+        let mut v = View::new(1200., 880., (0., 0.), false);
+        let r = Rect::new(0., 0., 880., 620.);
+        v.layer("windows", r);
+        navigation(&mut v, r, 0, 0., "Windows");
+        let glyph = &v.layers[0].items[1];
+        assert!(matches!(glyph.paint, Paint::WindowsMark));
+        assert_eq!(glyph.rect.width, 19.);
+        assert_eq!(v.hits.len(), PAGES.len());
+        v.layer("dots", r);
+        mark(&mut v, Rect::new(12., 15., 19., 19.), "Four dots");
+        assert_eq!(v.layers[1].items.len(), 4);
+    }
+
+    #[test]
+    fn compact_ranges_use_the_row_and_protect_the_units_and_reset_button() {
+        let mut cfg = Settings::default();
+        let viewport = Rect::new(12., 8., 205., 5000.);
+        let mut v = View::new(390., 520., (0., 0.), false);
+        v.layer("settings", viewport);
+        draw_rows(
+            &mut v,
+            viewport,
+            &cfg,
+            &cfg.rows(2),
+            0.,
+            ("", &Draft::default()),
+            &walls::Pictures::default(),
+        );
+        let range = v
+            .hits
+            .iter()
+            .find(|h| h.action == "range:0:100:opacity:memory")
+            .unwrap();
+        let reset = v
+            .hits
+            .iter()
+            .find(|h| h.action == "resetOpacity:memory")
+            .unwrap();
+        assert_eq!(range.rect.x, viewport.x + 9.);
+        assert!(range.rect.width >= 80.);
+        assert!(range.rect.x + range.rect.width + 54. < reset.rect.x);
+        cfg.toggle("unifiedOpacity");
+        v.hits.clear();
+        draw_rows(
+            &mut v,
+            viewport,
+            &cfg,
+            &cfg.rows(2),
+            0.,
+            ("", &Draft::default()),
+            &walls::Pictures::default(),
+        );
+        assert!(
+            v.hits
+                .iter()
+                .any(|h| h.action == "range:0:100:sharedOpacity")
+        );
+        assert!(
+            !v.hits
+                .iter()
+                .any(|h| h.action.contains("opacity:") || h.action.starts_with("resetOpacity:"))
+        );
+        assert_eq!(range_label("pillWidth", 0), "Auto");
+        assert_eq!(range_label("seconds", 6), "6 sec");
+        assert_eq!(range_label("scrollSpeed", 24), "24 DIP/s");
+        assert_eq!(range_label("zoom", 130), "130%");
+    }
+
+    #[test]
+    fn long_segment_labels_wrap_without_losing_targets_or_overlapping_neighbours() {
+        let viewport = Rect::new(10., 12., 205., 5000.);
+        let mut v = View::new(390., 520., (0., 0.), false);
+        v.layer("settings", viewport);
+        draw_rows(
+            &mut v,
+            viewport,
+            &Settings::default(),
+            &Settings::default().rows(3),
+            0.,
+            ("", &Draft::default()),
+            &walls::Pictures::default(),
+        );
+        let choices = v
+            .hits
+            .iter()
+            .filter(|h| h.action.starts_with("set:hide:"))
+            .collect::<Vec<_>>();
+        assert_eq!(choices.len(), 3);
+        assert!(choices[0].rect.y < choices[2].rect.y);
+        for h in &v.hits {
+            assert!(h.rect.x >= viewport.x);
+            assert!(h.rect.x + h.rect.width <= viewport.x + viewport.width);
+        }
+        let presets = v
+            .hits
+            .iter()
+            .filter(|h| h.action.starts_with("preset:"))
+            .collect::<Vec<_>>();
+        assert_eq!(presets.len(), 2);
+        assert_eq!(presets[0].rect.y, presets[1].rect.y);
+        assert!(presets[0].rect.x + presets[0].rect.width < presets[1].rect.x);
+    }
+
+    #[test]
+    fn appearance_shows_one_wallpaper_grid_after_the_motion_controls() {
+        let cfg = Settings::default();
+        let area = Rect::new(18., 40., 340., 5000.);
+        let mut v = View::new(390., 520., (-1., -1.), false);
+        v.layer("settings", area);
+        draw_rows(
+            &mut v,
+            area,
+            &cfg,
+            &cfg.rows(1),
+            0.,
+            ("", &Draft::default()),
+            &walls::Pictures::default(),
+        );
+        let replay = v.hits.iter().find(|h| h.action == "reveal").unwrap();
+        let presets = v
+            .hits
+            .iter()
+            .filter(|h| h.action.starts_with("set:wallpaper:"))
+            .collect::<Vec<_>>();
+        assert_eq!(presets.len(), crate::settings::WALLPAPERS.len());
+        assert_eq!(
+            v.hits.iter().filter(|h| h.action == "customWall").count(),
+            1
+        );
+        assert!(presets[0].rect.y > replay.rect.y + replay.rect.height);
+        assert_eq!(presets[0].rect.y, presets[2].rect.y);
+        assert!(presets[3].rect.y > presets[0].rect.y);
+    }
+
+    #[test]
+    fn content_clamps_stale_scroll_before_drawing_changed_rows() {
+        let cfg = Settings::default();
+        let area = Rect::new(16., 60., 340., 180.);
+        let mut v = View::new(390., 520., (0., 0.), false);
+        v.layer("settings", area);
+        let limit = draw_rows(
+            &mut v,
+            area,
+            &cfg,
+            &cfg.rows(0),
+            10000.,
+            ("", &Draft::default()),
+            &walls::Pictures::default(),
+        );
+        assert!(limit > 0.);
+        assert!(v.hits.iter().any(|h| h.action == "reset"));
+        assert!(!v.hits.iter().any(|h| h.action == "edit:name"));
+        for h in &v.hits {
+            assert!(h.rect.y >= area.y && h.rect.y + h.rect.height <= area.y + area.height);
+        }
+    }
+}

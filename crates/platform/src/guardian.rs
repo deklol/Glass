@@ -1,0 +1,726 @@
+//! Packaged launches and portable trials share a desktop supervisor.
+//! Only the supervisor hides taskbars. It outlives a failed UI process.
+pub mod tray;
+use std::{
+    env,
+    ffi::OsString,
+    io,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    path::PathBuf,
+    process::{Child, Command, ExitCode},
+    sync::OnceLock,
+    thread::sleep,
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::{
+            ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, WAIT_FAILED, WAIT_TIMEOUT,
+            WPARAM,
+        },
+        Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow},
+        System::Threading::{
+            CreateMutexW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            WaitForSingleObject,
+        },
+        UI::{
+            Input::KeyboardAndMouse::{
+                MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
+                VK_R,
+            },
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{HSTRING, PCWSTR, w},
+};
+
+const PRIMARY: PCWSTR = w!("Shell_TrayWnd");
+const SECONDARY: PCWSTR = w!("Shell_SecondaryTrayWnd");
+const GLASS: PCWSTR = w!("Glass.Preview");
+const STEP: Duration = Duration::from_millis(100);
+// A failed save or dispatcher teardown after an explicit quit is an error,
+// but must never launch another desktop over the user's restored taskbar.
+const QUIT_FAILED: u8 = 70;
+
+// The packaged supervisor owns Ctrl+Alt+Shift+R. The UI's existing G chord
+// can still request an ordinary exit, but this one survives a frozen UI.
+struct Emergency;
+
+impl Emergency {
+    const ID: i32 = 0x4752;
+
+    fn register() -> io::Result<Self> {
+        // SAFETY: Register only on this supervisor thread, without a target HWND.
+        unsafe {
+            RegisterHotKey(
+                None,
+                Self::ID,
+                MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+                u32::from(VK_R.0),
+            )?;
+        }
+        Ok(Self)
+    }
+
+    fn requested(&self) -> bool {
+        let mut msg = MSG::default();
+        // SAFETY: Only this supervisor pumps its own thread hotkey. Also
+        // honour WM_QUIT, which Windows delivers regardless of the filter.
+        unsafe {
+            PeekMessageW(&mut msg, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE).as_bool()
+                && (msg.message == WM_QUIT || msg.wParam.0 == Self::ID as usize)
+        }
+    }
+}
+
+impl Drop for Emergency {
+    fn drop(&mut self) {
+        // SAFETY: Only constructed after registration on this thread.
+        if let Err(error) = unsafe { UnregisterHotKey(None, Self::ID) } {
+            crate::diagnostics::failure("guardian.shortcut_release", i64::from(error.code().0));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    hwnd: HWND,
+    pid: u32,
+    class: PCWSTR,
+}
+
+fn owner(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    // SAFETY: Read-only desktop query. Windows fills a local process ID.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+fn windows(class: PCWSTR, pid: u32) -> Vec<Window> {
+    let mut result = Vec::new();
+    let mut after = None;
+    for _ in 0..64 {
+        // SAFETY: Static, terminated class strings. Borrow top-level handles only.
+        let Ok(hwnd) = (unsafe { FindWindowExW(None, after, class, None) }) else {
+            break;
+        };
+        if pid != 0 && owner(hwnd) == pid {
+            result.push(Window { hwnd, pid, class });
+        }
+        after = Some(hwnd);
+    }
+    result
+}
+
+fn taskbars() -> Vec<Window> {
+    // SAFETY: The shell desktop HWND is borrowed. Ignore any unrelated lookalikes.
+    let shell = owner(unsafe { GetShellWindow() });
+    let mut bars = windows(PRIMARY, shell);
+    if bars.len() != 1 {
+        return Vec::new();
+    }
+    bars.extend(windows(SECONDARY, shell));
+    bars
+}
+
+impl Window {
+    fn current(self) -> bool {
+        let mut actual = [0u16; 64];
+        // SAFETY: Class is a static string and the result is bounded by the buffer.
+        unsafe {
+            let n = GetClassNameW(self.hwnd, &mut actual);
+            n > 0 && actual[..n as usize] == *self.class.as_wide() && owner(self.hwnd) == self.pid
+        }
+    }
+
+    fn visible(self) -> bool {
+        // SAFETY: Borrowed HWND, no retained pointers.
+        unsafe { IsWindowVisible(self.hwnd).as_bool() }
+    }
+
+    fn display(self) -> isize {
+        // SAFETY: MonitorFromWindow borrows the HWND. Null means no coverage.
+        unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONULL).0 as isize }
+    }
+
+    fn ready(self) -> bool {
+        // SAFETY: Read-only queries for the child UI, never the shell.
+        unsafe {
+            self.current()
+                && self.visible()
+                && GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0
+                && !IsHungAppWindow(self.hwnd).as_bool()
+        }
+    }
+
+    fn set_visible(self, visible: bool) {
+        if self.current() && self.visible() != visible {
+            // SAFETY: Rechecked Explorer taskbar. Change only visibility,
+            // preserving placement, activation and the original z-order.
+            unsafe {
+                let change = if visible {
+                    SWP_SHOWWINDOW
+                } else {
+                    SWP_HIDEWINDOW
+                };
+                if let Err(error) = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    change
+                        | SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOACTIVATE
+                        | SWP_NOZORDER
+                        | SWP_NOOWNERZORDER,
+                ) {
+                    eprintln!("Visibility request failed: {:?}", error.code());
+                    if visible {
+                        let _ = ShowWindowAsync(self.hwnd, SW_SHOWNOACTIVATE);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn covers(bars: &[Window], overlays: &[Window]) -> bool {
+    !bars.is_empty()
+        && bars.iter().all(|bar| {
+            let id = bar.display();
+            bar.current() && id != 0 && overlays.iter().any(|o| o.display() == id && o.ready())
+        })
+}
+
+fn restore(bars: &[Window]) -> bool {
+    for _ in 0..20 {
+        if bars.iter().all(|b| !b.current() || b.visible()) {
+            return true;
+        }
+        for bar in bars {
+            bar.set_visible(true);
+        }
+        sleep(STEP);
+    }
+    bars.iter().all(|b| !b.current() || b.visible())
+}
+
+struct Hidden(Vec<Window>);
+
+impl Hidden {
+    fn release(&mut self) -> io::Result<()> {
+        if !restore(&self.0) {
+            crate::diagnostics::failure("guardian.restore", self.0.len() as i64);
+            return Err(io::Error::other("Taskbar restoration failed"));
+        }
+        self.0.clear();
+        Ok(())
+    }
+}
+
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        if !self.0.is_empty() && !restore(&self.0) {
+            crate::diagnostics::failure("guardian.restore_retry", self.0.len() as i64);
+            eprintln!("Taskbar restoration was not confirmed.");
+        }
+    }
+}
+
+fn close_glass(pid: u32) {
+    for window in windows(GLASS, pid) {
+        if window.current() {
+            // SAFETY: Both requests are asynchronous and address only the
+            // verified child. Never block on or forcibly terminate a stuck UI.
+            unsafe {
+                let _ = ShowWindowAsync(window.hwnd, SW_HIDE);
+                if let Err(error) = PostMessageW(Some(window.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))
+                {
+                    crate::diagnostics::failure("guardian.close", i64::from(error.code().0));
+                }
+            }
+        }
+    }
+}
+
+enum End {
+    Restored,
+    Emergency,
+}
+
+fn supervise(
+    child: &mut Child,
+    mut bars: Vec<Window>,
+    emergency: Option<&Emergency>,
+) -> io::Result<End> {
+    let mut hidden = Hidden(Vec::new());
+    let started = Instant::now();
+    let mut overlays = Vec::new();
+    let mut attempts = 0;
+    let mut next_check = started;
+    let mut handed_off = false;
+    while child.try_wait()?.is_none() {
+        if emergency.is_some_and(Emergency::requested) {
+            hidden.release()?;
+            return Ok(End::Emergency);
+        }
+        // Secondary taskbars can appear later during sign-in. Never adopt a
+        // hidden bar or one on a display the child cannot cover.
+        if Instant::now() >= next_check {
+            for bar in taskbars() {
+                if bar.visible() && !bars.iter().any(|b| b.hwnd == bar.hwnd) {
+                    bars.push(bar);
+                }
+            }
+            next_check = Instant::now() + Duration::from_secs(2);
+        }
+        if !covers(&bars, &overlays) {
+            overlays = windows(GLASS, child.id());
+            if !covers(&bars, &overlays) {
+                if !hidden.0.is_empty() {
+                    // Closing the last window precedes saving settings and
+                    // shutting down composition. Restore first, then distinguish
+                    // orderly teardown from a running but broken desktop.
+                    hidden.release()?;
+                    for _ in 0..20 {
+                        if child.try_wait()?.is_some() {
+                            return handoff_result(handed_off);
+                        }
+                        sleep(STEP);
+                    }
+                    return Err(io::Error::other("Glass lost desktop coverage"));
+                }
+                if started.elapsed() > Duration::from_secs(20) {
+                    return Err(io::Error::other("Desktop did not become ready"));
+                }
+                sleep(READINESS);
+                continue;
+            }
+        }
+        if hidden.0.len() < bars.len() {
+            if !bars[hidden.0.len()..].iter().all(|b| b.visible()) {
+                return Err(io::Error::other("Original taskbar visibility changed"));
+            }
+            hidden.0.clone_from(&bars);
+        }
+        // Explorer can re-show a taskbar during the initial foreground change.
+        // Require a stable handoff and never fight an ongoing refusal.
+        if hidden.0.iter().any(|b| b.visible()) {
+            if attempts >= 6 {
+                return Err(io::Error::other("Windows refused the visibility change"));
+            }
+            for bar in &hidden.0 {
+                bar.set_visible(false);
+            }
+            attempts += 1;
+            sleep(STEP);
+        } else {
+            handed_off = true;
+            attempts = 0;
+            // Wake immediately on child exit or emergency without a polling thread.
+            let process = HANDLE(child.as_raw_handle());
+            // SAFETY: Child owns the process handle through this synchronous wait.
+            let status = unsafe {
+                if emergency.is_some() {
+                    MsgWaitForMultipleObjectsEx(
+                        Some(&[process]),
+                        300,
+                        QS_HOTKEY,
+                        MWMO_INPUTAVAILABLE,
+                    )
+                } else {
+                    WaitForSingleObject(process, 300)
+                }
+            };
+            if status == WAIT_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    hidden.release()?;
+    handoff_result(handed_off)
+}
+
+fn handoff_result(confirmed: bool) -> io::Result<End> {
+    confirmed
+        .then_some(End::Restored)
+        .ok_or_else(|| io::Error::other("Glass exited before handoff"))
+}
+
+pub fn trial_main() -> io::Result<ExitCode> {
+    let bars = taskbars();
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == "--status" {
+        println!(
+            "Explorer taskbars: {}, visible: {}",
+            bars.len(),
+            bars.iter().filter(|b| b.visible()).count()
+        );
+        for b in bars {
+            println!("display {} visible {}", b.display(), b.visible());
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if args.len() == 1 && args[0] == "--restore" {
+        return Ok(if !bars.is_empty() && restore(&bars) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
+    let [dir, pins] = args.as_slice() else {
+        return Err(io::Error::other("Expected trial directory and pin layout"));
+    };
+    let dir = PathBuf::from(dir);
+    let pins = PathBuf::from(pins);
+    if bars.is_empty()
+        || !bars.iter().all(|b| b.visible() && b.current())
+        || !dir.is_absolute()
+        || !pins.is_absolute()
+        || dir.exists()
+    {
+        return Err(io::Error::other("Unsafe starting state"));
+    }
+    let exe = env::current_exe()?;
+    let root = exe
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or_else(|| io::Error::other("Unknown build location"))?;
+    let mut command = Command::new(root.join("glass.exe"));
+    command
+        .current_dir(root)
+        .arg("--trial")
+        .arg(dir)
+        .arg("--desktop")
+        .arg("--alt-tab")
+        .arg("--pins")
+        .arg(pins);
+    launch(command, bars, None)
+}
+
+fn launch(
+    mut command: Command,
+    bars: Vec<Window>,
+    emergency: Option<&Emergency>,
+) -> io::Result<ExitCode> {
+    let code = run_session(
+        &mut command,
+        bars,
+        |child, bars| supervise(child, bars, emergency),
+        || {
+            let emergency = emergency?;
+            let bars = taskbars();
+            // SAFETY: Read-only check. Never relaunch during sign-out or shutdown.
+            let closing = unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0;
+            (!closing
+                && !bars.is_empty()
+                && bars
+                    .iter()
+                    .all(|bar| bar.current() && bar.visible() && bar.display() != 0)
+                && !emergency.requested())
+            .then_some(bars)
+        },
+    )?;
+    Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+}
+
+// Reuse the original executable and arguments. A second failure always
+// returns to Windows. Refused startup, restoration failure and hangs never retry.
+fn run_session(
+    command: &mut Command,
+    bars: Vec<Window>,
+    mut watch: impl FnMut(&mut Child, Vec<Window>) -> io::Result<End>,
+    retry_bars: impl FnOnce() -> Option<Vec<Window>>,
+) -> io::Result<i32> {
+    let mut run = |bars| {
+        let mut child = command.spawn()?;
+        let outcome = watch(&mut child, bars);
+        if !matches!(outcome, Ok(End::Restored)) && child.try_wait()?.is_none() {
+            close_glass(child.id());
+            // Explorer has already been restored. Leave the supervisor alive
+            // briefly so an orderly close does not look like a lost parent.
+            // SAFETY: The process handle remains owned by this child.
+            match unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 2000) } {
+                WAIT_FAILED => return Err(io::Error::last_os_error()),
+                WAIT_TIMEOUT => crate::diagnostics::failure("guardian.close_timeout", 2000),
+                _ => {}
+            }
+        }
+        if matches!(outcome?, End::Emergency) {
+            return Ok(0);
+        }
+        let code = child.wait()?.code().unwrap_or(1);
+        if code != 0 {
+            crate::diagnostics::failure("guardian.child_exit", i64::from(code));
+        }
+        Ok::<_, io::Error>(code)
+    };
+    let code = run(bars)?;
+    if code != 0
+        && code != i32::from(QUIT_FAILED)
+        && let Some(restored) = retry_bars()
+    {
+        return run(restored);
+    }
+    Ok(code)
+}
+
+const READINESS: Duration = Duration::from_millis(32);
+static PARENT: OnceLock<OwnedHandle> = OnceLock::new();
+
+pub fn supervised_desktop() -> bool {
+    crate::diagnostics::desktop_trial() || PARENT.get().is_some()
+}
+
+pub(crate) fn parent_handle() -> Option<HANDLE> {
+    PARENT.get().map(|parent| HANDLE(parent.as_raw_handle()))
+}
+
+pub(crate) fn lost_parent() -> bool {
+    // SAFETY: The retained process handle cannot be recycled during this wait.
+    parent_handle().is_some_and(|parent| unsafe { WaitForSingleObject(parent, 0) != WAIT_TIMEOUT })
+}
+
+fn watch_parent(pid: u32) -> io::Result<()> {
+    let exe = env::current_exe()?;
+    // SAFETY: Read-only, non-inheritable process handle. Immediately transfer
+    // ownership so all errors close the handle.
+    let parent = unsafe {
+        let raw = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )?;
+        OwnedHandle::from_raw_handle(raw.0)
+    };
+    let path = crate::sources::process_image(HANDLE(parent.as_raw_handle()));
+    if path.as_deref().map(std::path::Path::new) != Some(exe.as_path()) {
+        return Err(io::Error::other("Unexpected desktop supervisor"));
+    }
+    PARENT
+        .set(parent)
+        .map_err(|_| io::Error::other("Already supervised"))?;
+    Ok(())
+}
+
+fn single_instance(name: &HSTRING) -> io::Result<Option<OwnedHandle>> {
+    // SAFETY: Keep the session-local mutex alive through taskbar restoration.
+    // Its existence serializes launches. No ownership or blocking wait is needed.
+    unsafe {
+        let handle = CreateMutexW(None, false, name)?;
+        let duplicate = GetLastError() == ERROR_ALREADY_EXISTS;
+        let handle = OwnedHandle::from_raw_handle(handle.0);
+        Ok((!duplicate).then_some(handle))
+    }
+}
+
+fn sign_in() -> io::Result<ExitCode> {
+    let Some(_single) = single_instance(&HSTRING::from("Local\\Glass.Desktop.Supervisor"))? else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    let started = Instant::now();
+    let bars = loop {
+        let bars = taskbars();
+        if !bars.is_empty() && bars.iter().all(|b| b.visible() && b.current()) {
+            break bars;
+        }
+        if started.elapsed() >= Duration::from_secs(30) {
+            return Err(io::Error::other("Explorer taskbar unavailable"));
+        }
+        sleep(READINESS);
+    };
+    let emergency = Emergency::register().inspect_err(|_| {
+        crate::diagnostics::failure("guardian.shortcut_denied", i64::from(VK_R.0));
+    })?;
+    let mut command = Command::new(env::current_exe()?);
+    command
+        .arg("--supervised")
+        .arg(std::process::id().to_string());
+    launch(command, bars, Some(&emergency))
+}
+
+fn supervisor_id(args: &[OsString]) -> io::Result<Option<u32>> {
+    match args {
+        [] => Ok(None),
+        [flag, pid] if flag == "--supervised" => pid
+            .to_str()
+            .and_then(|s| s.parse().ok())
+            .filter(|&id| id != 0 && id != std::process::id())
+            .map(Some)
+            .ok_or_else(|| io::Error::other("Invalid supervisor ID")),
+        _ => Err(io::Error::other("Unexpected packaged arguments")),
+    }
+}
+
+pub(crate) fn packaged<A: crate::Host>(app: impl FnOnce() -> A) -> io::Result<ExitCode> {
+    // Only the separate one-window helper may run elevated. Refuse before
+    // starting the launcher, processing settings or hiding Explorer.
+    // SAFETY: This pseudo-handle is always valid and must not be closed.
+    let process = unsafe { windows::Win32::System::Threading::GetCurrentProcess() };
+    if crate::sources::is_elevated(process) != Some(false) {
+        return Err(io::Error::other("Glass requires a normal user token"));
+    }
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let Some(pid) = supervisor_id(&args)? else {
+        return sign_in();
+    };
+    watch_parent(pid)?;
+    let result = crate::window::run(app);
+    if lost_parent() {
+        crate::diagnostics::failure("guardian.parent_lost", i64::from(pid));
+        // The parent normally handles this. Recover even on an early UI error.
+        if !restore(&taskbars()) {
+            return Err(io::Error::other("Taskbar restoration failed"));
+        }
+    }
+    if let Err(error) = &result
+        && crate::window::requested_exit()
+    {
+        crate::diagnostics::failure("guardian.quit_failed", i64::from(error.code().0));
+        return Ok(ExitCode::from(QUIT_FAILED));
+    }
+    result?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[test]
+fn duplicate_start_is_ignored_until_the_supervisor_exits() {
+    let name = HSTRING::from(format!("Local\\Glass.Test.{}", std::process::id()));
+    let start = || single_instance(&name).unwrap();
+    let first = start().unwrap();
+    assert!(start().is_none());
+    drop(first);
+    assert!(start().is_some());
+}
+
+#[test]
+fn packaged_launch_rejects_trial_flags_and_invalid_parents() {
+    assert_eq!(supervisor_id(&[]).unwrap(), None);
+    let parse = |id: &str| supervisor_id(&["--supervised".into(), id.into()]);
+    assert_eq!(parse("321").unwrap(), Some(321));
+    for bad in ["0", "bad", "4294967296", &std::process::id().to_string()] {
+        assert!(parse(bad).is_err());
+    }
+    assert!(supervisor_id(&["--trial".into(), "dir".into()]).is_err());
+    assert!(supervisor_id(&["--supervised".into()]).is_err());
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Read},
+        process::Stdio,
+    };
+
+    // Only this test is ever started as a child. An inherited pipe models
+    // normal exit by EOF and prevents an orphan if the test runner stops.
+    #[test]
+    fn disposable_ui() {
+        if let Ok(mode) = env::var("GLASS_DISPOSABLE_CHILD") {
+            println!("ready");
+            let _ = io::stdin().read(&mut [0]);
+            if mode == "failed-quit" {
+                std::process::exit(i32::from(QUIT_FAILED));
+            }
+        }
+    }
+
+    fn child_command() -> Command {
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "guardian::recovery_tests::disposable_ui",
+                "--nocapture",
+            ])
+            .env("GLASS_DISPOSABLE_CHILD", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        command
+    }
+
+    fn stop(child: &mut Child, crash: bool) {
+        let mut messages = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(messages.any(|line| line.unwrap().ends_with("ready")));
+        if crash {
+            child.kill().unwrap();
+        }
+        assert_eq!(child.wait().unwrap().success(), !crash);
+    }
+
+    #[test]
+    fn forced_child_failure_restarts_once_only_after_restoration() {
+        for failures in 0..=2 {
+            let mut runs = 0;
+            let restored = std::cell::Cell::new(false);
+            let result = run_session(
+                &mut child_command(),
+                vec![],
+                |child, _| {
+                    if runs > 0 {
+                        assert!(restored.get());
+                    }
+                    runs += 1;
+                    stop(child, runs <= failures);
+                    restored.set(true);
+                    handoff_result(true)
+                },
+                || {
+                    assert!(restored.get());
+                    Some(vec![])
+                },
+            )
+            .unwrap();
+            assert_eq!(runs, if failures == 0 { 1 } else { 2 });
+            assert_eq!(result == 0, failures < 2);
+        }
+    }
+
+    #[test]
+    fn failed_save_after_quit_reports_failure_without_retry() {
+        let code = run_session(
+            child_command().env("GLASS_DISPOSABLE_CHILD", "failed-quit"),
+            vec![],
+            |child, _| {
+                child.wait()?;
+                handoff_result(true)
+            },
+            || panic!("explicit quit must not relaunch"),
+        )
+        .unwrap();
+        assert_eq!(code, i32::from(QUIT_FAILED));
+    }
+
+    #[test]
+    fn emergency_failed_handoff_and_unsafe_desktop_never_restart() {
+        for outcome in [
+            Ok(End::Emergency),
+            handoff_result(false),
+            handoff_result(true),
+        ] {
+            let refused = outcome.is_err();
+            let emergency = matches!(outcome, Ok(End::Emergency));
+            let mut once = Some(outcome);
+            let result = run_session(
+                &mut child_command(),
+                vec![],
+                |child, _| {
+                    stop(child, true);
+                    once.take().unwrap()
+                },
+                || {
+                    assert!(!refused && !emergency);
+                    None
+                },
+            );
+            assert_eq!(result.is_err(), refused);
+            assert_eq!(matches!(result, Ok(0)), emergency);
+        }
+    }
+}

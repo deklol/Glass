@@ -1,0 +1,399 @@
+#Requires -Version 5.1
+#Requires -PSEdition Desktop
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ReleaseHash,
+    [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{40}$')][string]$Signer
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+function Assert-SetupSignature([string]$Path, [string]$Publisher) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $Publisher) {
+        throw "Windows could not verify the Glass publisher for $([IO.Path]::GetFileName($Path)). Use a trusted release. Private test builds require independent certificate verification. Setup never changes certificate trust."
+    }
+}
+
+function Get-SetupPin([string]$Launcher, [string]$Publisher) {
+    if ([IO.Path]::GetFileName($Launcher) -ine 'GlassSetup.exe' -or
+        ([IO.File]::GetAttributes($Launcher) -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Use the original GlassSetup.exe from the signed release.'
+    }
+    Assert-SetupSignature $Launcher $Publisher
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($Launcher)
+    if ($info.ProductName -cne 'Glass' -or $info.FileDescription -cne 'Glass Setup' -or
+        $info.Comments -cnotmatch '^Glass\.Desktop SHA256 ([A-F0-9]{64})$') {
+        throw 'This launcher has no signed Glass release record.'
+    }
+    $Matches[1]
+}
+
+function Assert-SetupFolder([string]$Folder) {
+    if ($Folder -notmatch '^[A-Za-z]:\\' -or [Management.Automation.WildcardPattern]::ContainsWildcardCharacters($Folder) -or
+        [IO.DriveInfo]::new([IO.Path]::GetPathRoot($Folder)).DriveType -ne 'Fixed') {
+        throw 'Extract the complete setup kit to a regular folder on a local fixed drive.'
+    }
+    for ($path = $Folder; $path; $path = [IO.Path]::GetDirectoryName($path)) {
+        if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Use a local folder without links or cloud redirection.'
+        }
+    }
+}
+
+function Get-PreviousSetup([string]$File, [string]$Publisher, [string]$Version) {
+    $folder = [IO.Path]::GetDirectoryName($File)
+    Assert-SetupFolder $folder
+    $record = Get-Item -LiteralPath $File
+    if ($record.Name -ine 'Release.json' -or $record.PSIsContainer -or $record.Length -gt 16KB -or
+        ($record.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Select the original Release.json.' }
+    $old = Get-Content -LiteralPath $File -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($old.Name -cne 'Glass.Desktop' -or $old.Signer -ne $Publisher -or $old.Version -ne $Version) {
+        throw "Choose the signed Glass $Version kit from the same publisher."
+    }
+    $pin = ''
+    if ($old.PSObject.Properties['Setup']) {
+        $pin = Get-SetupPin (Join-Path $folder 'GlassSetup.exe') $Publisher
+        if ($pin -ne (Get-FileHash -LiteralPath $File).Hash) { throw 'The previous launcher and release record do not match.' }
+    }
+    @{ Folder = $folder; Hash = $pin }
+}
+
+function Open-SetupKit([string]$Folder, [string]$Hash, [string]$Publisher, $Locks) {
+    Assert-SetupFolder $Folder
+    $launcher = Join-Path $Folder 'GlassSetup.exe'
+    if ((Get-SetupPin $launcher $Publisher) -ne $Hash) { throw 'The setup launcher belongs to another kit.' }
+    $files = [ordered]@{
+        'Release.json' = $Hash
+        'Setup-Glass.ps1' = 'Setup'
+        'Manage-Glass.ps1' = 'Controller'
+        'New-GlassRestorePoint.ps1' = 'RestorePoint'
+        'Glass.msix' = 'Package'
+    }
+    foreach ($file in $files.Keys) {
+        $path = Join-Path $Folder $file
+        if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing a linked file $file." }
+        $inputFile = [IO.File]::OpenRead($path)
+        $Locks.Add($inputFile)
+        $index = $file -eq 'Release.json'
+        $limit = if ($index) { 16KB } elseif ($file -eq 'Glass.msix') { 64MB } else { 128KB }
+        $digest = if ($index) { $Hash } else { $release.($files[$file]) }
+        if ($inputFile.Length -gt $limit -or $digest -notmatch '^[0-9a-f]{64}$' -or
+            (Get-FileHash -InputStream $inputFile).Hash -ne $digest) {
+            throw "The contents of $file differ from the signed kit. Extract a fresh copy."
+        }
+        if ($index) {
+            $release = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($release.Signer -ne $Publisher -or $release.Name -cne 'Glass.Desktop' -or
+                $release.Version -ne [Diagnostics.FileVersionInfo]::GetVersionInfo($launcher).FileVersion -or
+                $release.Architecture -cne 'x64' -or $release.Version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+                throw 'Unexpected release identity.'
+            }
+        } else { Assert-SetupSignature $path $Publisher }
+    }
+    $release
+}
+
+function Get-SetupMode($Release, $Installed) {
+    if (!$Installed) { return 'Install' }
+    if (@($Installed).Count -ne 1 -or $Installed.Publisher -cne $Release.Publisher -or
+        $Installed.IsDevelopmentMode -or $Installed.Status -ne 'Ok') {
+        throw 'A different or unhealthy Glass installation was found. Keep its files and use the matching recovery kit.'
+    }
+    if ([version]$Installed.Version -gt [version]$Release.Version) {
+        throw 'A newer Glass is installed. Open the setup kit for the installed version.'
+    }
+    if ([version]$Installed.Version -eq [version]$Release.Version) { return 'Remove' }
+    'Update'
+}
+
+function Get-SetupArguments([string]$Mode, [string]$Hash, $Old, [bool]$Running, [long]$Manual) {
+    $options = @{ ReleaseHash = $Hash; Action = 'Install' }
+    switch ($Mode) {
+        'Install' {
+            if ($Manual -gt 0) { $options.ManualPointRecord = $Manual }
+        }
+        'Remove' {
+            if ($Running) { throw 'Press Ctrl + Alt + Shift + G to exit Glass. Check that the Windows taskbar has returned, then try again.' }
+            $options.Action = 'Remove'
+        }
+        'Update' {
+            if (!$Old -or $Old.Hash -notmatch '^[a-f0-9]{64}$' -or !$Old.Folder) {
+                throw 'Choose the previous signed kit so Glass can restore it if the update fails.'
+            }
+            $options.PreviousRelease = $Old.Folder
+            $options.PreviousHash = $Old.Hash
+            if ($Running) { $options.Restart = $true }
+        }
+        default { throw 'Unknown setup action.' }
+    }
+    $options
+}
+
+function Get-ManualCheckpoint {
+    $query = @{LogName='Application';ProviderName='System Restore';Id=8194;StartTime=(Get-Date).AddHours(-1)}
+    $tool = Join-Path ([Environment]::SystemDirectory) 'SystemPropertiesProtection.exe'
+    $point = Get-WinEvent -FilterHashtable $query -ErrorAction SilentlyContinue |
+        Where-Object { $_.Properties.Count -ge 2 -and $_.Properties[0].Value.Trim().Trim('"') -eq $tool } |
+        Select-Object -First 1
+    if (!$point) { throw 'No manual checkpoint was found from the last hour. Open Create a restore point in Windows, create one, then try again.' }
+    $point.RecordId
+}
+
+function New-SetupWindow {
+    [Windows.Markup.XamlReader]::Parse(@'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        Title="Glass Setup" Width="560" SizeToContent="Height" MaxHeight="680" ResizeMode="CanMinimize"
+        WindowStartupLocation="CenterScreen" Background="#16171B" Foreground="#FAFAFB"
+        FontFamily="Segoe UI" FontSize="14" UseLayoutRounding="True">
+  <Window.Resources>
+    <Style TargetType="TextBlock">
+      <Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+    <Style TargetType="Button">
+      <Setter Property="MinHeight" Value="38"/>
+      <Setter Property="Padding" Value="18,8"/>
+      <Setter Property="Background" Value="#32343C"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border Name="Frame" CornerRadius="9" Background="{TemplateBinding Background}"
+                    BorderThickness="2" BorderBrush="Transparent" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="White"/></Trigger>
+              <Trigger Property="IsMouseOver" Value="True"><Setter Property="Opacity" Value="0.88"/></Trigger>
+              <Trigger Property="IsPressed" Value="True"><Setter Property="Opacity" Value="0.72"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.62"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+  <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <StackPanel Margin="28,25">
+      <DockPanel>
+        <Border Background="#292B31" Width="42" Height="42" CornerRadius="21" DockPanel.Dock="Left" Margin="0,0,14,0">
+          <Path Stroke="#F4B489" StrokeThickness="3.2" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                Data="M30,12 A12.5,12.5 0 1 0 33.5,21 H21"/>
+        </Border>
+        <TextBlock Text="Glass" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Center" DockPanel.Dock="Left"/>
+        <TextBlock Name="Version" Foreground="#C4C7D0" VerticalAlignment="Center" HorizontalAlignment="Right"/>
+      </DockPanel>
+      <TextBlock Name="TitleText" FontSize="26" FontWeight="SemiBold" Margin="0,24,0,8"/>
+      <TextBlock Name="Intro" Foreground="#D5D7DE" LineHeight="21"/>
+      <Border Name="Options" Background="#24262D" CornerRadius="13" Margin="0,18,0,0" Padding="17,15">
+        <StackPanel>
+          <TextBlock Name="Caption" FontWeight="SemiBold" Foreground="#F4B489"/>
+          <TextBlock Name="Details" Margin="0,6,0,0" Foreground="#DFE0E6" LineHeight="21"/>
+          <CheckBox Name="Manual" Margin="0,13,0,0" Foreground="White" Visibility="Collapsed"
+                    Content="Use the restore point I created in the last hour"/>
+          <StackPanel Name="OldKit" Visibility="Collapsed">
+            <Button Name="Choose" HorizontalAlignment="Left" Content="Choose previous kit" Margin="0,12,0,6"/>
+            <TextBlock Name="KitName" Foreground="#D5D7DE"/>
+            <StackPanel Name="Legacy" Visibility="Collapsed">
+              <TextBlock Text="Paste the previous release SHA-256 from its trusted recovery guide." Margin="0,8"/>
+              <TextBox Name="Digest" AutomationProperties.Name="Previous release SHA-256"
+                       MaxLength="64" Padding="6" FontFamily="Consolas" FontSize="13"/>
+            </StackPanel>
+          </StackPanel>
+        </StackPanel>
+      </Border>
+      <ProgressBar Name="Progress" Height="3" Foreground="#F4B489" Background="#373942" Visibility="Collapsed" Margin="0,16,0,0"/>
+      <TextBlock Name="Status" Foreground="#C4C7D0" LineHeight="20" Margin="0,16,0,0" AutomationProperties.LiveSetting="Polite"/>
+      <TextBox Name="Receipt" Visibility="Collapsed" TextWrapping="Wrap" Margin="0,12,0,0" Padding="10"
+               AutomationProperties.Name="Private recovery receipt" FontSize="13" IsReadOnly="True"
+               Background="#24262D" Foreground="#DFE0E6" BorderThickness="0"/>
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
+        <Button Name="Cancel" Content="Cancel" IsCancel="True" MinWidth="92" Margin="0,0,10,0"/>
+        <Button Name="Review" Background="#F4B489" Foreground="#241B18"/>
+      </StackPanel>
+    </StackPanel>
+  </ScrollViewer>
+</Window>
+'@)
+}
+
+function Show-SetupPlan($Ui, [string]$Mode, [string]$Version, [string]$Previous) {
+    $Ui.Version.Text = "Version $Version   /   Windows 11 x64"
+    $Ui.Review.Content = "Review $($Mode.ToLowerInvariant())"
+    $Ui.Status.Text = 'Review checks your PC first. You can cancel before anything changes.'
+    switch ($Mode) {
+        'Install' {
+            $Ui.TitleText.Text = 'Install Glass for this account'
+            $Ui.Intro.Text = 'Glass takes over the taskbar while running. Windows Explorer stays installed. Open Glass from Start when you are ready. Launch at sign-in starts off.'
+            $Ui.Caption.Text = 'A restore point first'
+            $Ui.Details.Text = 'Windows asks for administrator approval to create or verify a restore point. If that fails, setup stops before installing. Glass itself runs as you.'
+            $Ui.Manual.Visibility = 'Visible'
+        }
+        'Update' {
+            $Ui.TitleText.Text = "Update Glass from $Previous"
+            $Ui.Intro.Text = 'Keep your preferences and update this account. If Glass is open, it will close and restart. Unsaved timers reset. Other applications stay open.'
+            $Ui.Caption.Text = 'Keep a way back'
+            $Ui.Details.Text = "Choose Release.json from your extracted $Previous kit so setup can back up the current package before updating."
+            $Ui.OldKit.Visibility = 'Visible'
+        }
+        'Remove' {
+            $Ui.TitleText.Text = 'Uninstall Glass'
+            $Ui.Intro.Text = 'To disconnect accounts, unlink them in Glass first. Turn off launch at sign-in, then press Ctrl + Alt + Shift + G. Check that the Windows taskbar is back.'
+            $Ui.Caption.Text = 'Keep a private recovery copy'
+            $Ui.Details.Text = 'Remove Glass from this account. Setup saves the package, preferences and supported caches. Account sessions may be lost. Separate Codex hooks and Windows certificate trust stay unchanged.'
+            $Ui.Review.Content = 'Review removal'
+        }
+    }
+}
+
+function Get-SetupReceipt($Messages, [string]$Root, [string]$Action) {
+    $id = $hash = $null
+    foreach ($line in $Messages) {
+        if ($line -match '^Recovery ID ([a-f0-9]{32}) in ') { $id = $Matches[1] }
+        if ($line -match '^Record SHA256 ([a-f0-9]{64})$') { $hash = $Matches[1] }
+    }
+    if (!$id -or !$hash) { throw "Could not verify the receipt. Inspect registration and retain $Root." }
+    $folder = Join-Path $Root $id
+    if ((Get-FileHash -LiteralPath (Join-Path $folder 'Snapshot.json')).Hash -ne $hash -or
+        (Get-Content -LiteralPath (Join-Path $folder 'Completed.txt') -Raw).Trim() -ne "$Action complete") {
+        throw "Could not verify the final transaction. Keep $folder for recovery."
+    }
+    "Recovery ID  $id" + [Environment]::NewLine + "Snapshot SHA-256  $hash"
+}
+
+function Start-SetupCheck($State, [bool]$Commit) {
+    $options = $State.Arguments.Clone()
+    if ($Commit) { $options.Confirm = $false }
+    else { $options.WhatIf = $true }
+    # Use typed arguments. Neither file names nor GUI input are evaluated as commands.
+    $job = [PowerShell]::Create()
+    try {
+        [void]$job.AddCommand($State.Controller).AddParameters($options)
+        $State.Pending = $job.BeginInvoke()
+        $State.Job = $job
+        $State.Commit = $Commit
+    } catch {
+        $job.Dispose()
+        throw
+    }
+}
+
+function Set-SetupBusy([bool]$Busy, [string]$Text) {
+    $ui.Progress.IsIndeterminate = $Busy
+    $ui.Progress.Visibility = if ($Busy) { 'Visible' } else { 'Collapsed' }
+    $ui.Options.IsEnabled = $ui.Review.IsEnabled = $ui.Cancel.IsEnabled = !$Busy
+    $ui.Status.Text = $Text
+    if ($Busy) { $timer.Start() } else { $timer.Stop() }
+}
+
+function Confirm-SetupPlan {
+    $summary = "$($ui.TitleText.Text)?"+[Environment]::NewLine+[Environment]::NewLine+
+               $ui.Intro.Text+[Environment]::NewLine+[Environment]::NewLine+$ui.Details.Text
+    [Windows.MessageBox]::Show($window,$summary,'Confirm Glass Setup','YesNo','Question','No') -eq 'Yes'
+}
+
+function Complete-SetupStep {
+    if (!$state.Pending.IsCompleted) { return }
+    $timer.Stop()
+    $job = $state.Job
+    try {
+        [void]$job.EndInvoke($state.Pending)
+        if ($job.HadErrors) { throw $job.Streams.Error[0] }
+        $messages = @($job.Streams.Information | ForEach-Object { $_.MessageData.ToString() })
+    } finally {
+        $job.Dispose()
+        $state.Job = $null
+    }
+    if (!$state.Commit) {
+        if (!(Confirm-SetupPlan)) {
+            Set-SetupBusy $false 'Cancelled. No changes were made.'
+            return
+        }
+        Start-SetupCheck $state $true
+        Set-SetupBusy $true 'Applying the verified plan. Keep setup open until the final checks finish.'
+        return
+    }
+    $ui.Receipt.Text = Get-SetupReceipt $messages $recovery $state.Arguments.Action
+    $ui.Receipt.Visibility = 'Visible'
+    $ui.Options.Visibility = $ui.Review.Visibility = 'Collapsed'
+    $ui.Cancel.Content = 'Close'
+    if ($mode -eq 'Remove') {
+        $ui.TitleText.Text = 'Glass was removed'
+        $ui.Intro.Text = 'The package was removed from this Windows account. Keep the signed setup kit with your private receipt for recovery.'
+    } else {
+        $ui.TitleText.Text = 'Glass is ready'
+        $ui.Intro.Text = 'Open Glass from Start. In Glass Settings, go to Weather and accounts and select Step-by-step guide for Spotify and Discord. Press Ctrl + Alt + Shift + G to exit Glass.'
+    }
+    Set-SetupBusy $false "Save this receipt privately. Keep the extracted kit and the backup in $recovery."
+}
+
+Add-Type -AssemblyName PresentationFramework
+$locks = [Collections.Generic.List[IDisposable]]::new()
+$state = @{ Job = $null; Previous = $null; Controller = Join-Path $PSScriptRoot 'Manage-Glass.ps1' }
+$recovery = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Glass.Recovery'
+try {
+    $release = Open-SetupKit $PSScriptRoot $ReleaseHash $Signer $locks
+    $installed = Get-AppxPackage -Name 'Glass.Desktop'
+    $mode = Get-SetupMode $release $installed
+    $previous = if ($installed) { $installed.Version }
+    $window = New-SetupWindow
+    $window.MaxHeight = [Math]::Min(680, [Windows.SystemParameters]::WorkArea.Height)
+    $ui = @{}
+    foreach ($name in 'TitleText','Version','Intro','Options','Caption','Details','Manual','OldKit','Choose',
+             'KitName','Legacy','Digest','Progress','Status','Receipt','Cancel','Review') {
+        $ui[$name] = $window.FindName($name)
+    }
+    Show-SetupPlan $ui $mode $release.Version $previous
+    $timer = [Windows.Threading.DispatcherTimer]::new()
+    $timer.Interval = [TimeSpan]::FromMilliseconds(140)
+    $timer.Add_Tick({
+        try { Complete-SetupStep }
+        catch {
+            Set-SetupBusy $false $_.Exception.GetBaseException().Message
+            if ($state.Commit) {
+                $ui.Review.Visibility = 'Collapsed'
+                $ui.Cancel.Content = 'Close'
+                $ui.Status.Text += " Setup stopped. Check Installed apps and keep any receipt in $recovery before retrying."
+            }
+        }
+    })
+    $window.Add_Closing({ param($sender,$eventArgs) $eventArgs.Cancel = $null -ne $state.Job -or $timer.IsEnabled })
+    $ui.Choose.Add_Click({
+        $file = [Microsoft.Win32.OpenFileDialog]::new()
+        $file.Title = "Choose Release.json from Glass $previous"
+        $file.Filter = 'Glass release record|Release.json'
+        if (!$file.ShowDialog($window)) { return }
+        $state.Previous = $null
+        $ui.Digest.Clear()
+        $ui.KitName.Text = ''
+        $ui.Legacy.Visibility = 'Collapsed'
+        try {
+            $old = Get-PreviousSetup $file.FileName $Signer $previous
+            if (!$old.Hash) { $ui.Legacy.Visibility = 'Visible' }
+            $ui.Digest.Text = $old.Hash
+            $state.Previous = $old.Folder
+            $ui.KitName.Text = $old.Folder
+        } catch { $ui.Status.Text = $_.Exception.Message }
+    })
+    $ui.Review.Add_Click({
+        try {
+            $running = $false
+            if ($installed) {
+                $exe = Join-Path $installed.InstallLocation 'glass.exe'
+                $running = [bool](Get-Process -Name glass -ErrorAction SilentlyContinue | Where-Object Path -eq $exe)
+            }
+            $old = if ($state.Previous) { @{ Folder = $state.Previous; Hash = $ui.Digest.Text.Trim() } }
+            $manual = if ($ui.Manual.IsChecked) { Get-ManualCheckpoint } else { 0 }
+            $state.Arguments = Get-SetupArguments $mode $ReleaseHash $old $running $manual
+            Start-SetupCheck $state $false
+            Set-SetupBusy $true 'Checking the signed files, Windows and your current installation.'
+        } catch { $ui.Status.Text = $_.Exception.GetBaseException().Message }
+    })
+    [void]$window.ShowDialog()
+} catch {
+    [void][Windows.MessageBox]::Show($_.Exception.GetBaseException().Message,'Glass Setup','OK','Warning')
+} finally {
+    foreach ($stream in $locks) { $stream.Dispose() }
+}

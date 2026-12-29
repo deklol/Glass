@@ -1,0 +1,550 @@
+//! Context menus follow the pointer, outside the zoomed panel coordinate space.
+use crate::desktop::{Desktop, Pins};
+use glass_platform::{
+    session::{self, Action},
+    sources,
+};
+use glass_ui::view::{Effect, Rect, View};
+
+enum Row<'a> {
+    App(&'a str, isize),
+    Action(&'static str, char, String),
+    Divider,
+    Note(&'static str),
+}
+
+impl Row<'_> {
+    fn height(&self) -> f32 {
+        match self {
+            Self::App(..) => 39.,
+            Self::Action(..) => 34.,
+            Self::Divider => 11.,
+            Self::Note(..) => 26.,
+        }
+    }
+}
+
+fn action(label: &'static str, glyph: char, command: impl Into<String>) -> Row<'static> {
+    Row::Action(label, glyph, command.into())
+}
+
+fn pin(start: bool, pinned: bool, command: String) -> Row<'static> {
+    let label = match (start, pinned) {
+        (true, true) => "Unpin from Start",
+        (true, false) => "Pin to Start",
+        (false, true) => "Unpin from the bar",
+        (false, false) => "Pin to the bar",
+    };
+    action(label, if pinned { '\u{E77A}' } else { '\u{E718}' }, command)
+}
+
+fn bar() -> Vec<Row<'static>> {
+    vec![
+        action("Settings", '\u{E713}', "settings:General"),
+        action("What is on the bar", '\u{E8A9}', "settings:Bar"),
+        action("Appearance", '\u{E790}', "settings:Appearance"),
+        Row::Divider,
+        action("Switch windows", '\u{E7C4}', "switch"),
+        action("Stash", '\u{E77F}', "clips"),
+        action("Clipboard history", '\u{E8C8}', "history"),
+        action("Task Manager", '\u{EEA1}', "taskManager"),
+        Row::Divider,
+        action("Replay entrance", '\u{E72C}', "reveal"),
+    ]
+}
+
+fn bar_options(rows: &mut Vec<Row<'_>>, key: &str, group: bool, supervised_desktop: bool) {
+    let bar_menu = key == "bar" || key.starts_with("group:");
+    if bar_menu && !supervised_desktop {
+        rows.push(action("Quit preview", '\u{E711}', "suspend"));
+    }
+    if group {
+        rows.push(Row::Divider);
+        rows.push(action(
+            "Pill backgrounds",
+            '\u{ECA5}',
+            "settings:Backgrounds",
+        ));
+    }
+    // Empty launcher padding shares Start's power menu. Keep Exit Glass
+    // separate from the Windows actions and below all bar settings.
+    if supervised_desktop && (bar_menu || key == "power" && group) {
+        rows.push(Row::Divider);
+        rows.push(action("Exit Glass", '\u{E711}', "quit"));
+    }
+}
+
+fn power(installed: bool) -> Vec<Row<'static>> {
+    if !installed {
+        return vec![action("Power settings", '\u{E945}', "system:power")];
+    }
+    let review =
+        |op: Action, glyph| action(op.label(), glyph, format!("reviewPower:{}", op.label()));
+    vec![
+        review(Action::Lock, '\u{E72E}'),
+        review(Action::Sleep, '\u{E708}'),
+        review(Action::SignOut, '\u{F3B1}'),
+        Row::Divider,
+        review(Action::Restart, '\u{E72C}'),
+        review(Action::ShutDown, '\u{E7E8}'),
+    ]
+}
+
+fn power_review(op: Action) -> Vec<Row<'static>> {
+    let question = match op {
+        Action::Lock => "Lock this PC?",
+        Action::Sleep => "Put this PC to sleep?",
+        Action::SignOut => "Sign out of Windows?",
+        Action::Restart => "Restart this PC?",
+        Action::ShutDown => "Shut down this PC?",
+    };
+    let mut rows = vec![Row::Note(question)];
+    if op.ends_session() {
+        rows.push(Row::Note("Save your work first."));
+    }
+    rows.extend([
+        action("Cancel", '\u{E711}', "cancelPower"),
+        action(
+            op.label(),
+            '\u{E73E}',
+            format!("confirmPower:{}", op.label()),
+        ),
+    ]);
+    rows
+}
+
+fn tray(index: usize, window: Option<isize>, pinned: bool) -> Vec<Row<'static>> {
+    let open = window.map_or_else(|| format!("launch:{index}"), |id| format!("activate:{id}"));
+    vec![
+        pin(false, pinned, format!("tray:{index}")),
+        action("Open", '\u{E8A7}', open),
+        action("Dismiss menu", '\u{E711}', "dismissTray"),
+    ]
+}
+
+fn unavailable<'a>() -> Vec<Row<'a>> {
+    vec![
+        Row::Note("App no longer available"),
+        action("Dismiss", '\u{E711}', "inside"),
+    ]
+}
+
+fn app<'a>(
+    name: &'a str,
+    index: Option<usize>,
+    window: Option<isize>,
+    pins: &Pins,
+    custom: bool,
+    other_screen: bool,
+) -> Vec<Row<'a>> {
+    let (icon, open) = match (window, index) {
+        (Some(id), _) => (id, format!("activate:{id}")),
+        (_, Some(index)) => (-(index as isize) - 1, format!("launch:{index}")),
+        _ => return unavailable(),
+    };
+    let command =
+        |verb: &str| index.map_or_else(|| format!("{verb}Name:{name}"), |i| format!("{verb}:{i}"));
+    let mut rows = vec![Row::App(name, icon), action("Open", '\u{E8A7}', open)];
+    if name.eq_ignore_ascii_case("Firefox")
+        && let Some(i) = index
+    {
+        rows.push(action("New window", '\u{E78B}', format!("newWindow:{i}")));
+    }
+    rows.extend([
+        pin(
+            true,
+            pins.start.iter().any(|n| n.eq_ignore_ascii_case(name)),
+            command("pinStart"),
+        ),
+        pin(
+            false,
+            pins.bar.iter().any(|n| n.eq_ignore_ascii_case(name)),
+            command("pin"),
+        ),
+        Row::Divider,
+        action("Change icon…", '\u{E91B}', format!("icon:{name}")),
+    ]);
+    if custom {
+        rows.push(action(
+            "Original icon",
+            '\u{E777}',
+            format!("original:{name}"),
+        ));
+    }
+    if let Some(id) = window {
+        if other_screen {
+            rows.push(action(
+                "Move to other screen",
+                '\u{E7F4}',
+                format!("moveScreen:{id}"),
+            ));
+        }
+        rows.push(action("Close window", '\u{E711}', format!("closeApp:{id}")));
+    }
+    rows.push(action(
+        "Hide from the bar",
+        '\u{E7B3}',
+        format!("hideApp:{name}"),
+    ));
+    rows
+}
+
+// A catalog name alone cannot distinguish two open windows. Only expose
+// a destructive window action when it has one unambiguous target.
+fn unique_window(mut matches: impl Iterator<Item = isize>) -> Option<isize> {
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn application<'a>(d: &'a Desktop, key: &str) -> Option<Vec<Row<'a>>> {
+    let (kind, arg) = key.split_once(':')?;
+    let (name, index, window) = match kind {
+        "activate" => {
+            let id = arg.parse::<isize>().ok()?;
+            let target = d.windows.iter().find(|w| w.id == id)?;
+            let index = d.apps.position(&target.app);
+            let name = index.map_or(&target.app, |i| &d.apps[i]);
+            (name, index, Some(id))
+        }
+        "launch" | "trayApp" => {
+            let i = arg.parse::<usize>().ok()?;
+            let name = d.apps.get(i)?;
+            let window = unique_window(
+                d.windows
+                    .iter()
+                    .filter(|w| w.app.eq_ignore_ascii_case(name))
+                    .map(|w| w.id),
+            );
+            if kind == "trayApp" {
+                return Some(tray(i, window, d.pins.tray.contains(name)));
+            }
+            (name, Some(i), window)
+        }
+        _ => return None,
+    };
+    Some(app(
+        name,
+        index,
+        window,
+        &d.pins,
+        d.custom_icons
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case(name)),
+        window.is_some() && sources::has_other_screen(),
+    ))
+}
+
+fn place(width: f32, height: f32, x: f32, y: f32, top: bool, content: f32) -> Rect {
+    let w = 224_f32.min((width - 12.).max(1.));
+    let h = (content + 12.)
+        .min(height * 0.9)
+        .min((height - 12.).max(1.));
+    let y = if top { y + 4. } else { y - h - 4. };
+    Rect::new(
+        (x - 20.).clamp(6., (width - w - 6.).max(6.)),
+        y.clamp(6., (height - h - 6.).max(6.)),
+        w,
+        h,
+    )
+}
+
+fn option(v: &mut View, r: Rect, label: &str, glyph: char, cmd: String) {
+    if v.collect_access {
+        v.labels.insert(cmd.clone(), label.into());
+    }
+    let face = v.button_face(r, &cmd, false);
+    let size = if matches!(glyph, '\u{E718}' | '\u{E77A}') {
+        14.
+    } else {
+        15.
+    };
+    v.icon(face.at(11., 0., size, face.height), glyph, size, v.ink);
+    let start = 22. + size;
+    v.text(
+        face.at(start, 0., face.width - start - 11., face.height),
+        label,
+        13.,
+        v.ink,
+        false,
+    );
+    v.button_hit(r, cmd, 10.);
+}
+
+pub(super) fn draw(d: &mut Desktop, v: &mut View) {
+    let Some((key, x, y)) = &d.menu else { return };
+    let mut rows = match key.as_str() {
+        "power" => power(session::available()),
+        key if key.starts_with("reviewPower:") => key
+            .strip_prefix("reviewPower:")
+            .and_then(Action::parse)
+            .map(power_review)
+            .unwrap_or_else(unavailable),
+        key if key.starts_with("demoTray:") => key
+            .strip_prefix("demoTray:")
+            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|i| {
+                d.devices.tray_entry(i).map(|(name, pinned)| {
+                    vec![
+                        pin(false, pinned, format!("device:pin:{i}")),
+                        action("Open", '\u{E8A7}', format!("device:open:{i}")),
+                        action("Close preview", '\u{E711}', format!("device:close:{i}")),
+                        Row::Note(name),
+                    ]
+                })
+            })
+            .unwrap_or_else(unavailable),
+        "text" => vec![
+            action("Cut", '\u{E8C6}', "text:cut"),
+            action("Copy", '\u{E8C8}', "text:copy"),
+            action("Paste", '\u{E77F}', "text:paste"),
+            action("Delete", '\u{E74D}', "text:delete"),
+            Row::Divider,
+            action("Select all", '\u{E8B3}', "text:all"),
+        ],
+        key if key == "bar" || key.starts_with("group:") => bar(),
+        _ => application(d, key).unwrap_or_else(unavailable),
+    };
+    let group = key.starts_with("group:")
+        || (!key.starts_with("reviewPower:")
+            && key != "bar"
+            && key != "text"
+            && d.panel.is_empty()
+            && d.bar.iter().any(|(_, r)| r.contains(*x, *y)));
+    bar_options(
+        &mut rows,
+        key,
+        group,
+        glass_platform::guardian::supervised_desktop(),
+    );
+
+    let content: f32 = rows.iter().map(Row::height).sum();
+    let r = place(v.width, v.height, *x, *y, d.top(), content);
+    let body = r.inset(6.);
+    let limit = (content - body.height).max(0.);
+    let scroll = d.menu_scroll.clamp(0., limit);
+
+    v.layer("menu", r);
+    v.effect(Effect::Popup {
+        quick: false,
+        pivot: 0.5,
+    });
+    let opacity =
+        (d.cfg.number("tint") as f32 / 100.).max(if v.base > 0x808080 { 0.76 } else { 0.77 });
+    v.glass(r, 17., opacity, d.shadow());
+    v.hit(r, "inside");
+    v.clip(Some(body));
+    let mut y = -scroll;
+    let width = body.width - if limit > 0. { 8. } else { 0. };
+    for row in rows {
+        let rect = body.at(0., y, width, row.height());
+        y += rect.height;
+        if y <= 0. || rect.y >= body.y + body.height {
+            continue;
+        }
+        match row {
+            Row::Action(label, glyph, cmd) => option(v, rect, label, glyph, cmd),
+            Row::App(name, id) => {
+                v.app_icon(rect.at(10., 9.5, 20., 20.), id, name);
+                v.text(
+                    rect.at(38., 0., width - 48., rect.height),
+                    name,
+                    13.,
+                    v.ink,
+                    true,
+                );
+            }
+            Row::Divider => v.rect(rect.at(6., 5., width - 12., 1.), 0., v.ink, 0.15),
+            Row::Note(text) => v.center(rect, text, 12., v.dim, false),
+        }
+    }
+    if limit > 0. {
+        let height = body.height * body.height / content;
+        let y = (body.height - height) * scroll / limit;
+        v.rect(body.at(body.width - 5., y, 4., height), 2., v.ink, 0.16);
+    }
+    v.clip(None);
+    d.menu_limit = limit;
+    d.menu_scroll = scroll;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn commands<'a>(rows: &'a [Row<'_>]) -> Vec<&'a str> {
+        rows.iter()
+            .filter_map(|row| match row {
+                Row::Action(_, _, cmd) => Some(cmd.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_the_supervised_desktop_menu_exits_the_process() {
+        for (key, group) in [
+            ("bar", false),
+            ("group:status", true),
+            ("group:pill", true),
+            ("power", true),
+        ] {
+            let mut rows = if key == "power" { power(true) } else { bar() };
+            bar_options(&mut rows, key, group, true);
+            assert!(
+                matches!(rows.last(), Some(Row::Action("Exit Glass", _, cmd)) if cmd == "quit")
+            );
+            assert!(!commands(&rows).contains(&"suspend"));
+        }
+        let mut preview = bar();
+        assert!(commands(&preview).contains(&"history"));
+        bar_options(&mut preview, "bar", false, false);
+        assert_eq!(commands(&preview).last(), Some(&"suspend"));
+        for (key, group, trial) in [
+            ("power", true, false),
+            ("power", false, true),
+            ("activate:41", true, true),
+            ("group:status", true, false),
+        ] {
+            let mut rows = Vec::new();
+            bar_options(&mut rows, key, group, trial);
+            assert!(!commands(&rows).contains(&"quit"));
+        }
+    }
+
+    #[test]
+    fn every_installed_power_action_requires_review_and_defaults_to_cancel() {
+        assert_eq!(commands(&power(false)), ["system:power"]);
+        assert_eq!(
+            commands(&power(true)),
+            [
+                "reviewPower:Lock",
+                "reviewPower:Sleep",
+                "reviewPower:Sign out",
+                "reviewPower:Restart",
+                "reviewPower:Shut down",
+            ]
+        );
+        for item in commands(&power(true)) {
+            let op = Action::parse(item.strip_prefix("reviewPower:").unwrap()).unwrap();
+            let confirm = format!("confirmPower:{}", op.label());
+            assert_eq!(
+                commands(&power_review(op)),
+                ["cancelPower", confirm.as_str()]
+            );
+        }
+    }
+
+    #[test]
+    fn demonstration_tray_cannot_request_real_window_actions() {
+        assert_eq!(
+            commands(&tray(2, Some(31), false)),
+            ["tray:2", "activate:31", "dismissTray"]
+        );
+        assert_eq!(
+            commands(&tray(2, None, true)),
+            ["tray:2", "launch:2", "dismissTray"]
+        );
+    }
+
+    #[test]
+    fn firefox_offers_new_window_beside_open_without_changing_its_target() {
+        let pins = Pins::default();
+        for (window, open) in [(Some(41), "activate:41"), (None, "launch:8")] {
+            let rows = app("Firefox", Some(8), window, &pins, false, false);
+            assert_eq!(&commands(&rows)[..2], &[open, "newWindow:8"]);
+            assert!(matches!(rows[2], Row::Action("New window", ..)));
+        }
+        for (name, index) in [
+            ("Firefox", None),
+            ("Firefox Private Browsing", Some(3)),
+            ("Other", Some(8)),
+        ] {
+            let rows = app(name, index, Some(41), &pins, false, false);
+            assert!(
+                !commands(&rows)
+                    .iter()
+                    .any(|cmd| cmd.starts_with("newWindow:"))
+            );
+        }
+    }
+
+    #[test]
+    fn running_app_keeps_the_exact_window_and_independent_pin_states() {
+        let pins = Pins {
+            start: vec!["App".into()],
+            ..Default::default()
+        };
+        let rows = app("App", Some(8), Some(41), &pins, true, true);
+        assert!(matches!(rows[2], Row::Action("Unpin from Start", ..)));
+        assert!(matches!(rows[3], Row::Action("Pin to the bar", ..)));
+        assert_eq!(
+            commands(&rows),
+            [
+                "activate:41",
+                "pinStart:8",
+                "pin:8",
+                "icon:App",
+                "original:App",
+                "moveScreen:41",
+                "closeApp:41",
+                "hideApp:App",
+            ]
+        );
+        let rows = app("App", None, Some(3), &pins, false, false);
+        assert_eq!(
+            commands(&rows),
+            [
+                "activate:3",
+                "pinStartName:App",
+                "pinName:App",
+                "icon:App",
+                "closeApp:3",
+                "hideApp:App",
+            ]
+        );
+    }
+
+    #[test]
+    fn ambiguous_or_missing_window_never_supplies_a_close_target() {
+        assert_eq!(unique_window([12].into_iter()), Some(12));
+        assert_eq!(unique_window([12, 24].into_iter()), None);
+        assert_eq!(unique_window(std::iter::empty()), None);
+        let rows = app("App", Some(0), None, &Pins::default(), false, true);
+        assert_eq!(
+            commands(&rows),
+            ["launch:0", "pinStart:0", "pin:0", "icon:App", "hideApp:App"]
+        );
+        assert_eq!(
+            commands(&app("App", None, None, &Pins::default(), false, true)),
+            ["inside"]
+        );
+    }
+
+    #[test]
+    fn menu_faces_inward_and_clamps_to_a_six_pixel_margin() {
+        let top = place(390., 520., 2., 8., true, 170.);
+        assert_eq!(top, Rect::new(6., 12., 224., 182.));
+        let bottom = place(390., 520., 388., 500., false, 170.);
+        assert_eq!(bottom, Rect::new(160., 314., 224., 182.));
+        let tall = place(390., 260., 40., 20., true, 520.);
+        assert_eq!(tall.height, 234.);
+        assert_eq!(tall.y, 20.);
+    }
+
+    #[test]
+    fn scrolled_option_hits_are_limited_to_the_visible_menu_body() {
+        let mut v = View::new(390., 520., (0., 0.), false);
+        let body = Rect::new(20., 20., 212., 120.);
+        v.layer("menu", body.inset(-6.));
+        v.clip(Some(body));
+        option(
+            &mut v,
+            body.at(0., -24., 204., 34.),
+            "Open",
+            '\u{E8A7}',
+            "launch:1".into(),
+        );
+        assert_eq!(v.hits[0].rect, Rect::new(20., 20., 204., 10.));
+        assert_eq!(v.hits[0].action, "launch:1");
+    }
+}

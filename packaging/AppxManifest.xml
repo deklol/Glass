@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+         xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+         xmlns:uap7="http://schemas.microsoft.com/appx/manifest/uap/windows10/7"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         IgnorableNamespaces="uap uap3 uap5 uap7 rescap">
+  <Identity Name="Glass.Desktop" Publisher="CN=Glass" Version="0.1.26.0" ProcessorArchitecture="x64"/>
+  <Properties>
+    <DisplayName>Glass</DisplayName>
+    <PublisherDisplayName>Glass</PublisherDisplayName>
+    <Logo>Assets\Store.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0"/>
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-GB"/>
+  </Resources>
+  <Applications>
+    <Application Id="Glass" Executable="glass.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Glass" Description="Glass desktop companion"
+                          BackgroundColor="transparent"
+                          Square44x44Logo="Assets\Small.png" Square150x150Logo="Assets\Tile.png"/>
+      <Extensions>
+        <uap5:Extension Category="windows.startupTask" Executable="glass.exe" EntryPoint="Windows.FullTrustApplication">
+          <uap5:StartupTask TaskId="GlassDesktop" Enabled="false" DisplayName="Glass"/>
+        </uap5:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <Capability Name="internetClient"/>
+    <uap3:Capability Name="userNotificationListener"/>
+    <uap7:Capability Name="globalMediaControl"/>
+    <rescap:Capability Name="runFullTrust"/>
+    <rescap:Capability Name="allowElevation"/>
+  </Capabilities>
+</Package>

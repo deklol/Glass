@@ -1,0 +1,291 @@
+//! Desktop mode shares one settings store, media session and set of samplers.
+use super::{Desktop, View, bar};
+use crate::panels::switcher;
+use glass_platform::{Display, GlowSource, Host, Overlay};
+use std::mem;
+
+impl Desktop {
+    pub(crate) fn set_overlay(&mut self, enabled: bool) {
+        if self.panel != "shot" {
+            self.open("");
+        }
+        self.fullscreen = false;
+        self.overlay = enabled;
+        self.opener = None;
+        self.hover.clear();
+        self.pointer = (-1., -1.);
+        self.samples.command("clear");
+        if enabled {
+            self.devices.preview = false;
+            self.banner("Desktop mode · Ctrl + Alt + Shift + G returns to the window");
+        }
+    }
+
+    pub(crate) fn toggle_fullscreen(&mut self) {
+        if self.overlay {
+            self.set_overlay(false);
+        } else {
+            self.fullscreen = !self.fullscreen;
+        }
+    }
+}
+
+fn initial_index(count: usize, current: Option<usize>, reverse: bool) -> usize {
+    if reverse {
+        let last = count.saturating_sub(1);
+        last.saturating_sub(usize::from(current == Some(last)))
+    } else {
+        usize::from(count > 1 && current == Some(0))
+    }
+}
+
+#[test]
+fn first_step_skips_the_actual_foreground_even_with_a_stale_list() {
+    assert_eq!(initial_index(3, Some(0), false), 1);
+    assert_eq!(initial_index(3, Some(1), false), 0);
+    assert_eq!(initial_index(3, Some(2), true), 1);
+    assert_eq!(initial_index(3, Some(0), true), 2);
+    assert_eq!(initial_index(1, Some(0), false), 0);
+    assert_eq!(initial_index(0, None, true), 0);
+}
+
+fn glow_source(analyze: bool, follow: bool, playing: bool, process: Option<u32>) -> GlowSource {
+    if !analyze {
+        GlowSource::Meter
+    } else if follow && playing {
+        process.map_or(GlowSource::Unresolved, GlowSource::Process)
+    } else {
+        GlowSource::Output
+    }
+}
+
+#[test]
+fn only_a_playing_app_can_replace_the_default_glow_source() {
+    assert_eq!(
+        glow_source(true, true, true, Some(42)),
+        GlowSource::Process(42)
+    );
+    assert_eq!(glow_source(true, true, false, Some(42)), GlowSource::Output);
+    assert_eq!(glow_source(true, true, true, None), GlowSource::Unresolved);
+    assert_eq!(glow_source(true, false, true, Some(42)), GlowSource::Output);
+    assert_eq!(glow_source(false, true, true, Some(42)), GlowSource::Meter);
+}
+
+impl Host for Desktop {
+    fn voice_changed(&mut self) -> bool {
+        self.discord.poll()
+    }
+    fn observed_windows(&mut self) -> &mut [glass_platform::sources::Window] {
+        &mut self.windows
+    }
+
+    fn request_windows(&mut self) {
+        self.refresh_switcher();
+    }
+
+    fn glow_source(&self) -> GlowSource {
+        let process = if self.local.active() {
+            Some(std::process::id())
+        } else {
+            self.media.playing_process()
+        };
+        glow_source(
+            self.cfg.enabled("mediaBands"),
+            self.cfg.enabled("mediaFollowPlayer"),
+            self.track.as_ref().is_some_and(|track| track.playing),
+            process,
+        )
+    }
+
+    fn sample_glow(&mut self, visible: bool, bands: bool) -> Option<f32> {
+        self.pulse_visible = visible;
+        if !visible || bands {
+            self.media_pulse = Default::default();
+            return None;
+        }
+        self.media_pulse
+            .level(self.media.sample_peak(), std::time::Instant::now())
+    }
+
+    fn overlay(&self) -> Option<Overlay> {
+        self.overlay.then(|| Overlay {
+            all: self.cfg.enabled("both"),
+        })
+    }
+
+    fn windowed(&mut self, reason: &str) {
+        self.set_overlay(false);
+        self.banner(reason);
+    }
+
+    fn warn(&mut self, reason: &str) {
+        self.banner(reason);
+    }
+
+    fn reveal_edge(&self) -> Option<bool> {
+        (self.hidden && !self.game_active && self.panel.is_empty() && !self.widgets.active())
+            .then(|| self.top())
+    }
+
+    fn bind_display(&mut self, display: Option<Display>) {
+        self.display = display;
+        self.tray_hint_dismissed = false;
+        self.focus = None;
+        self.actions.clear();
+        self.hover.clear();
+        self.tooltip = None;
+        self.pointer = (-1., -1.);
+        self.pressed = None;
+    }
+
+    fn reset_backdrop(&mut self) {
+        self.backdrop_available = true;
+    }
+
+    fn editing_widgets(&self) -> bool {
+        self.widgets.active()
+    }
+
+    fn can_follow_pointer(&self) -> bool {
+        self.pressed.is_none()
+            && self.menu.is_none()
+            && self.panel.is_empty()
+            && !self.widgets.active()
+            && !self.pin_volume
+    }
+
+    fn blur(&mut self) {
+        self.mixer_close = None;
+        self.opener = None;
+        self.focus = None;
+        self.pending_focus = None;
+        if self.overlay {
+            self.menu = None;
+            self.volume = false;
+            self.pin_volume = false;
+            self.tooltip = None;
+            if transient_panel(&self.panel) {
+                self.open("");
+            }
+        }
+    }
+
+    fn alt_tab_enabled(&self) -> bool {
+        // A detected game only changes module visibility. Keep the user's
+        // switcher preference throughout the game and after tabbing away.
+        self.cfg.enabled("altKey")
+            && !self.suspended
+            && !self.game
+            && self.panel != "shot"
+            && !self.windows.is_empty()
+    }
+
+    fn switch(&mut self, reverse: bool, foreground: isize) {
+        self.menu = None;
+        if self.switching() {
+            let count = switcher::count(self);
+            if count > 0 {
+                let step = if reverse { count - 1 } else { 1 };
+                self.selected = (self.selected + step) % count;
+            }
+        } else {
+            self.open("switch");
+            let current = self.windows.iter().position(|w| w.id == foreground);
+            self.selected = initial_index(self.windows.len(), current, reverse);
+        }
+        self.scroll = switcher::scroll_to_selected(self);
+    }
+
+    fn switch_target(&self) -> Option<&glass_platform::sources::Window> {
+        if !self.switching() || self.menu.is_some() || self.pressed.is_some() {
+            return None;
+        }
+        switcher::filtered(self).nth(self.selected)
+    }
+
+    fn finish_switch(&mut self, activated: Option<isize>) {
+        if let Some(id) = activated {
+            self.window_activated(id);
+        }
+        if self.switching() {
+            self.open("");
+        }
+    }
+
+    fn switching(&self) -> bool {
+        self.panel == "switch"
+    }
+
+    fn draw_companion(&mut self, v: &mut View, screen: Display) {
+        // Only the active surface owns panel placement, editing and pointer state.
+        // Draw with the same bar and widget code, without cloning the Desktop.
+        let display = self.display.replace(screen);
+        let panel = mem::take(&mut self.panel);
+        let bar = mem::take(&mut self.bar);
+        let layout = self.layout.take();
+        let menu = self.menu.take();
+        let focus_base = mem::take(&mut self.focus_base);
+        let press = self.pressed.take();
+        let focus = self.focus.take();
+        let size = mem::replace(&mut self.size, (v.width, v.height));
+        self.prepare_view(v);
+        if screen.primary && !self.widgets.active() {
+            self.widgets.draw(v, &self.cfg, &self.time, &self.windows);
+        }
+        if !v.fullscreen_client && !self.hidden && self.replay_at.is_none() {
+            bar::draw(self, v);
+        }
+        self.replace_icons(v);
+        if v.collect_access {
+            self.describe_controls(v);
+        }
+        self.size = size;
+        self.menu = menu;
+        self.focus_base = focus_base;
+        self.focus = focus;
+        self.pressed = press;
+        self.layout = layout;
+        self.bar = bar;
+        self.panel = panel;
+        self.display = display;
+    }
+}
+
+fn transient_panel(panel: &str) -> bool {
+    matches!(
+        panel,
+        "switch"
+            | "start"
+            | "home"
+            | "player"
+            | "hardware"
+            | "chatgpt"
+            | "discord"
+            | "quick"
+            | "history"
+            | "overflow"
+    ) || panel.starts_with("quick:")
+        || panel.starts_with("widget:")
+}
+
+#[test]
+fn leaving_glass_closes_bar_panels_but_preserves_work_in_editors() {
+    for panel in [
+        "start",
+        "switch",
+        "home",
+        "player",
+        "hardware",
+        "chatgpt",
+        "discord",
+        "history",
+        "quick",
+        "quick:Mixer",
+        "widget:cpu",
+    ] {
+        assert!(transient_panel(panel));
+    }
+    for editor in ["", "settings", "shot", "clips"] {
+        assert!(!transient_panel(editor));
+    }
+}

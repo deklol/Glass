@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-Xkro+wFessm+1tu+owmEXpnTeNLOrRev4z+w1J7dZO8='; base-uri 'none'; form-action 'none'">
+<title>Glass · Spotify and Discord setup</title>
+<style>
+:root {
+  color-scheme: dark;
+  --ink: #fbf8f5;
+  --sub: #c6c5cb;
+  --line: #ffffff1f;
+  --mint: #8be5b1;
+  --iris: #b2baff;
+  --accent: var(--mint);
+  --wash: #63d69218;
+  font: 16px/1.55 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+}
+* { box-sizing: border-box }
+html { background: #121316; color: var(--ink) }
+body {
+  margin: 0;
+  background: radial-gradient(ellipse 68rem 32rem at 75% -5rem, var(--wash), transparent),
+              radial-gradient(ellipse 42rem 30rem at -16rem 28rem, #ffb2840c, transparent);
+}
+body:has(#discord:target, #discord :target) { --accent: var(--iris); --wash: #939dff1f }
+a { color: var(--accent); text-underline-offset: .2em }
+a:hover { text-decoration-thickness: 2px }
+strong { color: var(--ink); font-weight: 600 }
+a, button, summary { touch-action: manipulation }
+:focus-visible { outline: 3px solid #f6ba90; outline-offset: 4px }
+svg { display: block; flex: none; fill: currentColor }
+header, main, footer { width: min(60rem, 100% - 3rem); margin: auto }
+header, nav, .brand, nav a, .info, .address, .panel, .row, .button, .pill, .avatars {
+  display: flex; align-items: center;
+}
+header { justify-content: space-between; flex-wrap: wrap; gap: 1rem; padding-block: 1.8rem }
+.brand { gap: .6rem; font-size: 1.25rem; font-weight: 600 }
+.brand svg { color: #f6ba90; width: 1.65rem; height: 1.65rem }
+.brand span { font-size: .9rem; color: var(--sub); font-weight: 400; margin-left: .4rem; padding-left: 1rem; border-left: 1px solid var(--line) }
+nav { border-radius: 999px; padding: .25rem; gap: .15rem; background: #ffffff08; border: 1px solid var(--line) }
+nav a { padding: .55rem 1.2rem; gap: .55rem; font-size: .94rem; text-decoration: none; font-weight: 600; color: var(--sub); border-radius: inherit; justify-content: center }
+nav svg { width: 1.18rem; height: 1.18rem }
+nav a:hover, summary:hover, button:hover { background: #ffffff0e; color: var(--ink) }
+body:not(:has(#discord:target, #discord :target)) a[href="#spotify"],
+body:has(#discord:target, #discord :target) a[href="#discord"] {
+  background: var(--wash); color: var(--accent); box-shadow: inset 0 0 0 1px var(--line);
+}
+@supports selector(:has(*)) {
+  body:not(:has(#discord:target, #discord :target)) #discord,
+  body:has(#discord:target, #discord :target) #spotify { display: none }
+}
+article { scroll-margin-top: 18rem; margin-bottom: 3rem }
+article > section { margin-top: 2.5rem }
+h1, h2, p, figure, ol { margin: 0 }
+h1 { font-weight: 600; font-size: clamp(2rem, 5.5vw, 3.4rem); line-height: 1.08; letter-spacing: -.045em; margin: 1.3rem 0 .7rem }
+h2 { font-size: 1.3rem; letter-spacing: -.02em; font-weight: 600; line-height: 1.25 }
+p { color: var(--sub); margin-top: .55rem; max-width: 68ch }
+.intro { font-size: 1.06rem; max-width: 70ch }
+.info { gap: 1rem; margin: 1.4rem 0; padding: 1rem 1.25rem; background: var(--wash); border: 1px solid var(--line); border-radius: 1.2rem }
+.info svg { color: var(--accent); width: 1.4rem; height: 1.4rem; align-self: flex-start; margin-top: .15rem }
+.info p { margin: 0; max-width: none }
+.hint, footer, details p { font-size: .94rem }
+.hint { max-width: 100%; margin-block: 1.2rem }
+ol { list-style: none; padding: 0; counter-reset: step }
+li {
+  counter-increment: step;
+  display: grid;
+  grid-template-columns: 2.1rem minmax(0,1fr) minmax(16rem, 37%);
+  align-items: center;
+  gap: 1.3rem;
+  padding: 1.8rem 0;
+  border-top: 1px solid var(--line);
+  scroll-margin-top: 2rem;
+}
+li::before {
+  content: counter(step);
+  align-self: start;
+  display: grid; place-items: center;
+  width: 2.1rem; height: 2.1rem;
+  border-radius: 50%;
+  font-weight: 600; color: var(--accent); background: var(--wash);
+  border: 1px solid var(--line);
+}
+li > div { align-self: start; margin-top: .2rem }
+.address { flex-wrap: wrap; margin-top: .85rem; gap: .65rem; justify-content: space-between }
+code { font: .91em/1.5 Consolas, monospace; color: var(--ink); overflow-wrap: anywhere; user-select: all }
+.address code { padding: .55rem .7rem; background: #090a0c; border: 1px solid var(--line); border-radius: .6rem; color: var(--accent) }
+button { line-height: 1.5; font-family: inherit; font-size: .88rem; font-weight: 600; padding: .66rem .92rem; color: var(--ink); background: #ffffff09; border: 1px solid var(--line); border-radius: 99px; cursor: pointer }
+details { background: #ffffff04; margin-top: .6rem; border: 1px solid var(--line); border-radius: 1rem }
+summary { padding: .85rem 1.2rem; font-weight: 600; border-radius: inherit; cursor: pointer }
+summary::marker { color: var(--accent) }
+details p { margin: 0; max-width: none; padding: .1rem 1.2rem 1.1rem }
+footer { padding: 1.1rem 0 2.8rem; border-top: 1px solid var(--line); color: var(--sub) }
+footer p { max-width: 100% }
+
+/* Each illustration sits beside its full text equivalent. */
+figure {
+  position: relative; min-width: 0; display: grid; align-items: center;
+  padding: 1.12rem 1.35rem; min-height: 9.6rem; border-radius: 1.25rem;
+  border: 1px solid var(--line);
+  background: radial-gradient(ellipse at 5% 10%, var(--wash), transparent 76%),
+    linear-gradient(135deg, #36373d, #19191f);
+  color: #f7f6f9; font-size: .86rem; font-weight: 500;
+  user-select: none;
+}
+.panel, .pill {
+  position: relative; min-width: 0; gap: .55rem; padding: .85rem;
+  background: #18191ddd; border: 1px solid #ffffff2c;
+  border-radius: 1rem; box-shadow: 0 6px 16px #0003;
+}
+.panel { flex-direction: column; align-items: stretch }
+.panel > b { font-weight: 600; line-height: 1.35 }
+.row { gap: .42rem; justify-content: space-between; flex-wrap: wrap }
+.panel svg, .pill svg { width: 1.2rem; height: 1.2rem; color: var(--accent) }
+.field { border: 1px solid #ffffff23; background: #ffffff08; padding: .35rem .55rem; border-radius: .5rem; font-size: .8rem; overflow-wrap: anywhere }
+.focus { border-color: var(--accent); color: var(--accent) }
+.button { justify-content: center; padding: .32rem .7rem; font-size: .81rem; border-radius: 99px; background: var(--accent); color: #121316; font-weight: 600; gap: .35rem }
+.muted { color: #c6c5cb; font-size: .8rem }
+figure .pointer { position: absolute; bottom: -.36rem; right: 1rem; width: 1.55rem; height: 1.7rem; color: white }
+figure .provider { font-size: .79rem; color: var(--accent) }
+.pill { border-radius: 99px; padding: .55rem .9rem; font-size: .77rem; line-height: 1.35; justify-content: space-between; flex-wrap: wrap }
+.avatars { padding-left: .3rem }
+.avatars svg { width: 1.65rem; height: 1.65rem; border-radius: 50%; background: #646176; color: #ebeaf0; margin-left: -.32rem; border: 2px solid #1c1c1e }
+.avatars .active { z-index: 1; border-color: #70efb3; background: #326954 }
+@media (max-width: 48rem) {
+  li { grid-template-columns: 2rem minmax(0,1fr); gap: 1rem; align-items: start }
+  figure { grid-column: 2; max-width: 25rem; width: 100% }
+  header { padding: 1.2rem 0 .4rem }
+}
+@media (max-width: 36rem) {
+  header, main, footer { width: calc(100% - 2rem) }
+  nav { width: 100% }
+  nav a { flex: 1; padding-inline: .45rem }
+  .info { padding: .85rem; gap: .65rem }
+  li { padding-block: 1.45rem; grid-template-columns: 1.7rem minmax(0,1fr); gap: .8rem }
+  li::before { width: 1.7rem; height: 1.7rem }
+  li > div { margin-top: 0 }
+  figure { grid-column: 1/-1; justify-self: center; padding: .85rem }
+  .address { justify-content: flex-start }
+  .address code { font-size: .81rem }
+}
+@media print {
+  :root, body { background: white; color-scheme: light; --ink: black; --sub: #222; --accent: #17415d; --line: #777 }
+  nav, button { display: none }
+  body article { display: block !important; break-before: page }
+  article:first-child { break-before: auto }
+  li, figure, details { break-inside: avoid }
+  figure { --accent: #d2f7e6; print-color-adjust: exact }
+  .address code { background: white }
+  details::details-content { content-visibility: visible }
+}
+</style>
+</head>
+<body>
+<svg width="0" height="0" aria-hidden="true" style="position:absolute">
+  <defs>
+    <symbol id="glass" viewBox="0 0 28 28">
+      <path d="m2 8.5 12-6.5 12 6.5L14 15Z"/>
+      <path opacity=".76" d="m2 12 12 6.5L26 12v3.4L14 22 2 15.4Z"/>
+      <path opacity=".48" d="m2 18.7 12 6.4 12-6.4v2.6L14 28 2 21.3Z"/>
+    </symbol>
+    <symbol id="music" viewBox="0 0 24 24">
+      <path d="M8 4 22 1v15a4 3.5 0 1 1-2-3V7L10 9v10a4 3.5 0 1 1-2-3Z"/>
+    </symbol>
+    <symbol id="voice" viewBox="0 0 24 24">
+      <path d="M2 10v4m5-8v12m5-15v18m5-15v12m5-8v4" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="shield" viewBox="0 0 24 24">
+      <path d="M12 2 3 5v6q0 7 9 11 9-4 9-11V5ZM8 12l3 3 5-6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="pointer" viewBox="0 0 24 27">
+      <path d="m3 2 18 13-8 1 4 8-4 1.5-4-8L3 23Z" stroke="#121316" stroke-width="1.6" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="person" viewBox="0 0 24 24">
+      <circle cx="12" cy="8" r="4"/><path d="M3 22q1-8 9-8t9 8Z"/>
+    </symbol>
+  </defs>
+</svg>
+<header>
+  <div class="brand"><svg aria-hidden="true"><use href="#glass"/></svg>Glass <span>Account setup</span></div>
+  <nav aria-label="Choose a guide">
+    <a href="#spotify"><svg aria-hidden="true"><use href="#music"/></svg>Spotify</a>
+    <a href="#discord"><svg aria-hidden="true"><use href="#voice"/></svg>Discord</a>
+  </nav>
+</header>
+<main>
+<article id="spotify" aria-labelledby="spotify-title">
+  <h1 id="spotify-title">Connect Spotify playlists</h1>
+  <p class="intro">Browse up to 500 playlists in Glass and open them in Spotify. For play and pause alone, skip setup and start a track in Spotify desktop.</p>
+  <div class="info">
+    <svg aria-hidden="true"><use href="#shield"/></svg>
+    <p><strong>Before you start</strong> · To register your own app, use a Spotify Premium account. Spotify limits Personal apps to non-commercial use and up to five approved accounts. If Glass already has a client ID, <a href="#spotify-connect">skip to Connect</a>.</p>
+  </div>
+  <p class="hint">These pictures are examples. Follow the steps in Spotify and Glass. <strong>Never paste a password, token or client secret into Glass.</strong></p>
+  <ol role="list">
+    <li>
+      <div>
+        <h2>Register your app</h2>
+        <p>Open the <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">Spotify Developer Dashboard</a>. Sign in with the account that owns your playlists. Choose <strong>Create app</strong>, enter a name you’ll recognise and describe what it does. Select <strong>Web API</strong> if asked.</p>
+        <p>This gives Spotify a name to show when it asks for permission. Already registered? Open the app’s settings instead.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <div class="row"><b>Dashboard</b><span class="button">Create app</span></div>
+          <div class="field">App name</div>
+          <div class="field">App description</div>
+          <svg class="pointer" style="top:2.1rem"><use href="#pointer"/></svg>
+        </div>
+      </figure>
+    </li>
+    <li id="spotify-address">
+      <div>
+        <h2>Add the return address</h2>
+        <p>Paste this into <strong>Redirect URIs</strong>. Choose <strong>Add</strong> if shown, review the developer terms and select <strong>Save</strong> if you agree.</p>
+        <div class="address"><code>http://127.0.0.1:43817/callback</code><button type="button" hidden aria-live="polite">Copy address</button></div>
+        <p>Spotify sends the browser back to Glass on this PC. Keep the port <strong>43817</strong>. Opening the address yourself won’t start sign-in.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <b>Redirect URIs</b>
+          <div class="field focus">http://127.0.0.1:<strong>43817</strong>/callback</div>
+          <div class="row"><span class="muted">Web API</span><span class="button">Save</span></div>
+          <svg class="pointer"><use href="#pointer"/></svg>
+        </div>
+      </figure>
+    </li>
+    <li>
+      <div>
+        <h2>Copy the public client ID</h2>
+        <p>On the app overview or in <strong>Settings</strong>, find <strong>Client ID</strong>. Copy all 32 characters. Leave the client secret hidden.</p>
+        <p>The ID tells Spotify which app you registered. It doesn’t give Glass permission to read anything yet.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <b>Client ID</b>
+          <div class="row field focus"><span>32 characters</span><span class="button">Copy</span></div>
+          <div class="muted">Client secret　••••••••</div>
+          <svg class="pointer" style="bottom:1.8rem"><use href="#pointer"/></svg>
+        </div>
+      </figure>
+    </li>
+    <li id="spotify-connect">
+      <div>
+        <h2>Connect in Glass</h2>
+        <p>Right-click the Glass clock. Choose <strong>Settings → Weather and accounts</strong>. If you copied an ID, paste it into <strong>Spotify client ID</strong> and press <strong>Enter</strong> to save it on this PC.</p>
+        <p>Choose <strong>Connect</strong> beside <strong>Spotify playlists</strong>. Glass opens your browser and waits up to two minutes for Spotify to respond.</p>
+        <p>In installed Glass, connecting also turns on automatic reconnection for this Windows user. You can turn it off with <strong>Disconnect</strong>.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <div class="row"><svg><use href="#glass"/></svg><b>Weather and accounts</b></div>
+          <div class="row field focus"><span>Spotify client ID</span><span>Enter ↵</span></div>
+          <div class="row"><span>Spotify playlists</span><span class="button">Connect</span></div>
+          <svg class="pointer"><use href="#pointer"/></svg>
+        </div>
+      </figure>
+    </li>
+    <li>
+      <div>
+        <h2>Approve playlist access</h2>
+        <p>Check the browser address is <strong>accounts.spotify.com</strong> and the account and app name are the ones you expect. Review the permissions and choose <strong>Agree</strong> if you’re happy to proceed.</p>
+        <p>Glass asks to read private and collaborative playlists. It can’t edit your playlists with these permissions. When the browser returns to your PC, switch back to Glass.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <div class="row provider"><svg><use href="#shield"/></svg>accounts.spotify.com</div>
+          <b>Read your playlists</b>
+          <div class="row"><span class="muted">Cancel</span><span class="button">Agree</span></div>
+          <svg class="pointer"><use href="#pointer"/></svg>
+        </div>
+      </figure>
+    </li>
+    <li>
+      <div>
+        <h2>Try a playlist</h2>
+        <p>Open the media pill on your Glass bar and select <strong>Playlists</strong>. Type part of a playlist name to filter the list. Select it to open it in Spotify. Press play in Spotify if needed.</p>
+        <p><strong>Refresh</strong> fetches changes. When you reopen Glass, it tries to restore playlist access without opening a browser. If it asks you to sign in again, choose <strong>Connect</strong>.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <div class="row"><span class="muted">Pinned</span><span class="button">Playlists</span><span class="muted">+ Link</span></div>
+          <div class="field">Filter playlists</div>
+          <div class="row"><svg><use href="#music"/></svg><span>Your playlist</span><span class="provider">Open ↗</span></div>
+        </div>
+      </figure>
+    </li>
+  </ol>
+  <section aria-labelledby="spotify-help">
+    <h2 id="spotify-help">Spotify help</h2>
+    <details>
+      <summary>How does Glass remember Spotify?</summary>
+      <p>Spotify gives Glass a refresh token so it can request fresh access later. Installed Glass protects it with Windows encryption for your user account (DPAPI) and stores it in the app’s <strong>LocalCache</strong>. Glass keeps the playlists it fetched and the short-lived access token in memory.</p>
+      <p>Glass Setup excludes that cache from backups. Windows normally removes it when you uninstall the package. A trial build or an unavailable secure store limits access to the current session.</p>
+    </details>
+    <details>
+      <summary>Why did Glass ask me to sign in again?</summary>
+      <p>Check your internet connection and try again once Spotify is available. If permission expired or was revoked, choose <strong>Connect</strong> and approve access again. To use a different Spotify account, disconnect first and check the account in your browser when you reconnect.</p>
+    </details>
+    <details>
+      <summary>I just want a playlist shortcut</summary>
+      <p>In Spotify, open the playlist’s menu and choose <strong>Share → Copy link to playlist</strong>. In the Glass player, choose <strong>+ Link</strong>, name the shortcut and select <strong>Paste link → Pin playlist</strong>. This works without connecting the library. Glass saves the playlist ID and the name you chose.</p>
+    </details>
+    <details>
+      <summary>Can I sign in from the player instead?</summary>
+      <p>Yes. Open the media pill and choose <strong>Playlists → Connect</strong>. If the public client ID is blank, copy it from your Spotify app overview, choose <strong>Paste ID</strong>, then <strong>Connect</strong>. Approve access in your browser. You can also save the public ID in <a href="#spotify-connect">Settings</a>.</p>
+    </details>
+    <details>
+      <summary>The browser says “connection refused” or “invalid redirect”</summary>
+      <p>Use the same PC for Glass and the browser. Check the exact <a href="#spotify-address">Spotify address in step 2</a>, including the port and the path with no extra slash. Return to Glass, cancel any old request and start a fresh connection. If the port is in use, finish any other sign-in before retrying. Keep your firewall enabled.</p>
+    </details>
+    <details>
+      <summary>I can’t see my playlists</summary>
+      <p>Under <strong>Settings → Bar → Show pills on</strong>, assign <strong>Media and alerts</strong> to a display. Clear the filter in <strong>Playlists</strong>. For a permission error, check you used the right account, the app owner has Premium and your account has access under <strong>User Management</strong> in the developer dashboard. Reconnect after changing permissions.</p>
+    </details>
+    <details>
+      <summary>How do I disconnect?</summary>
+      <p>In the player, open <strong>Playlists → Disconnect</strong>. This clears the saved refresh token and stops automatic reconnection. Changing the Spotify client ID also clears the token. To revoke permission at Spotify too, visit <a href="https://www.spotify.com/account/apps/" target="_blank" rel="noopener">Manage apps</a> and choose <strong>Remove Access</strong> for the app you authorised. Pinned shortcuts are separate.</p>
+    </details>
+    <p class="hint">Spotify documentation · <a href="https://developer.spotify.com/personal/documentation/web-api/concepts/apps" target="_blank" rel="noopener">App registration and limits</a> · <a href="https://developer.spotify.com/personal/documentation/web-api/concepts/redirect_uri" target="_blank" rel="noopener">Redirect addresses</a> · <a href="https://developer.spotify.com/personal/documentation/web-api/concepts/scopes" target="_blank" rel="noopener">Permissions</a> · <a href="https://support.spotify.com/article/spotify-on-other-apps/" target="_blank" rel="noopener">Remove access</a></p>
+  </section>
+</article>
+<article id="discord" aria-labelledby="discord-title">
+  <h1 id="discord-title">Connect Discord voice</h1>
+  <p class="intro">See your current voice channel and the speaker on the Glass bar. Open the pill for the full roster, call timer and available controls. Keep the Discord desktop app running on this PC.</p>
+  <div class="info">
+    <svg aria-hidden="true"><use href="#shield"/></svg>
+    <p><strong>Check access first</strong> · Discord restricts desktop control (RPC). During development the app owner can test with an eligible account or invite up to 50 testers. Public use requires Discord approval. If your publisher already configured an app and you have access, <a href="#discord-connect">skip to Connect</a>.</p>
+  </div>
+  <p class="hint">These pictures are examples. You don’t need a bot or a server invite. <strong>Never paste a password, token or client secret into Glass.</strong></p>
+  <ol role="list">
+    <li>
+      <div>
+        <h2>Create a personal application</h2>
+        <p>Open the <a href="https://discord.com/developers/applications" target="_blank" rel="noopener">Discord Developer Portal</a>. Sign in with the same account as Discord desktop. Select <strong>New Application</strong>, enter a name you’ll recognise, review the terms and choose <strong>Create</strong> if you agree.</p>
+        <p>This identifies the app asking for permission. If you already have one for Glass, open it. You can’t invite yourself as a tester.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <b>Applications</b>
+          <div class="field">Application name</div>
+          <div class="row"><span class="muted">Developer Portal</span><span class="button">Create</span></div>
+          <svg class="pointer"><use href="#pointer"/></svg>
+        </div>
+      </figure>
+    </li>
+    <li id="discord-address">
+      <div>
+        <h2>Register the Discord address</h2>
+        <p>In your application, go to <strong>OAuth2 → Redirects</strong>. Choose <strong>Add Redirect</strong> or <strong>Add Another</strong>. Paste this address and select <strong>Save Changes</strong>.</p>
+        <div class="address"><code>http://127.0.0.1/callback</code><button type="button" hidden aria-live="polite">Copy address</button></div>
+        <p>Discord checks this address when Glass exchanges the sign-in code. Leave out the Spotify port. Don’t open the address or generate an invite URL.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <b>OAuth2　/　Redirects</b>
+          <div class="field focus">http://127.0.0.1/callback</div>
+          <div class="row"><span class="muted">Add Another</span><span class="button">Save Changes</span></div>
+          <svg class="pointer"><use href="#pointer"/></svg>
+        </div>
+      </figure>
+    </li>
+    <li>
+      <div>
+        <h2>Copy the application ID</h2>
+        <p>Open <strong>General Information</strong> and copy the number under <strong>Application ID</strong>. This is the app’s public identifier. Leave the <strong>Public Key</strong> and the secret alone.</p>
+        <p>Glass uses the number to identify your app to Discord desktop. A personal application ID doesn’t guarantee access to restricted permissions.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <b>General Information</b>
+          <div class="row field focus"><span>Application ID</span><span class="button">Copy</span></div>
+          <div class="muted">Public Key</div>
+          <svg class="pointer" style="bottom:1.8rem"><use href="#pointer"/></svg>
+        </div>
+      </figure>
+    </li>
+    <li id="discord-connect">
+      <div>
+        <h2>Connect in Glass</h2>
+        <p>Open Discord desktop and sign in. Right-click the Glass clock, then choose <strong>Settings → Weather and accounts</strong>. If you copied an ID, paste it into <strong>Discord application ID</strong> and press <strong>Enter</strong> to save it on this PC.</p>
+        <p>Choose <strong>Connect</strong> beside <strong>Discord desktop</strong>. Discord desktop checks your permission. If you already approved this app, it can skip the prompt.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <div class="row"><svg><use href="#glass"/></svg><b>Weather and accounts</b></div>
+          <div class="row field focus"><span>Discord application ID</span><span>Enter ↵</span></div>
+          <div class="row"><span>Discord desktop</span><span class="button">Connect</span></div>
+          <svg class="pointer"><use href="#pointer"/></svg>
+        </div>
+      </figure>
+    </li>
+    <li>
+      <div>
+        <h2>Approve in Discord desktop</h2>
+        <p>If Discord asks for approval, switch to its window. Check the app name, account and permissions. Choose <strong>Authorize</strong> within two minutes if you trust the app and agree.</p>
+        <p><strong>Identify</strong> lets Glass verify the account. <strong>RPC</strong> is broad permission to control the local Discord client. Glass uses it for voice events and controls. It requests no message history.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <div class="row provider"><svg><use href="#shield"/></svg>Discord desktop</div>
+          <b>Identify　·　RPC</b>
+          <div class="row"><span class="muted">Cancel</span><span class="button">Authorize</span></div>
+          <svg class="pointer"><use href="#pointer"/></svg>
+        </div>
+      </figure>
+    </li>
+    <li>
+      <div>
+        <h2>Check the voice pill</h2>
+        <p><strong>Not in voice</strong> means you’re connected. Join a voice channel in Discord. Glass shows its name, up to five portraits and a count for everyone else. One speaker comes forward in the stack.</p>
+        <p>Click the pill for the full list and controls. The timer starts when Glass sees the call, so restarting Glass resets it. Portraits come from Discord and stay in memory.</p>
+        <p>Glass remembers your application ID and your choice to connect. When you restart Glass, it asks Discord desktop to reconnect silently. Glass saves no Discord token.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="pill">
+          <svg><use href="#voice"/></svg>
+          <span>Voice channel<br><span style="color:#70efb3">Speaking</span></span>
+          <div class="avatars">
+            <svg><use href="#person"/></svg>
+            <svg class="active"><use href="#person"/></svg>
+            <svg><use href="#person"/></svg>
+          </div>
+          <svg class="pointer" style="bottom:-.85rem"><use href="#pointer"/></svg>
+        </div>
+      </figure>
+    </li>
+  </ol>
+  <section aria-labelledby="discord-help">
+    <h2 id="discord-help">Discord help</h2>
+    <details>
+      <summary>Why didn’t Discord reconnect after a restart?</summary>
+      <p>Open Discord desktop, check that you’re signed into the expected account and wait for the service to connect. If Discord can’t confirm your previous approval, return to <a href="#discord-connect">Connect in Glass</a>. A changed account, expired permission or revoked access can require fresh approval.</p>
+    </details>
+    <details>
+      <summary>I can’t find the pill or the permission request</summary>
+      <p>In <strong>Settings → Bar → Show pills on</strong>, assign <strong>Discord voice</strong> to a display. Make sure Discord desktop is running under the same Windows account. The browser version can’t answer Glass. Open the pill, choose <strong>Connect</strong> if offered and switch to Discord. Previous consent can skip the prompt.</p>
+    </details>
+    <details>
+      <summary>Discord refused access or reported an invalid scope</summary>
+      <p>Verify the application ID and the address from <a href="#discord-address">step 2</a>. Check you’re signed into the correct account. If someone else owns an unapproved app, ask them about an <strong>Application Testers</strong> invitation. Accept an invitation only if you trust the publisher. If Discord still refuses RPC, leave it disconnected. Changing the OAuth2 URL Generator won’t grant permission.</p>
+    </details>
+    <details>
+      <summary>Can I leave a call without unlinking?</summary>
+      <p><strong>Leave</strong> in the popout ends your participation in this call. Your Glass connection stays enabled for next time. The microphone and headphone controls also affect the real Discord call.</p>
+    </details>
+    <details>
+      <summary>How do I disconnect without leaving the call?</summary>
+      <p>Choose <strong>Glass Settings → Weather and accounts → Discord desktop → Unlink</strong>. This stops automatic reconnection and voice updates, clears the portraits and leaves your call running. To revoke access at Discord too, go to <strong>User Settings → Authorized Apps</strong>, choose the application you approved and select <strong>Deauthorize</strong>.</p>
+    </details>
+    <p class="hint">Discord documentation · <a href="https://docs.discord.com/developers/topics/rpc" target="_blank" rel="noopener">Desktop access and testers</a> · <a href="https://docs.discord.com/developers/topics/oauth2" target="_blank" rel="noopener">Authorisation and permissions</a></p>
+  </section>
+</article>
+</main>
+<footer>
+  <a href="#spotify">Spotify guide</a>　·　<a href="#discord">Discord guide</a>
+  <p>This guide works offline. Provider links open in your browser and require internet access. Enter account details only on the provider’s sign-in screen.</p>
+</footer>
+<script>
+for (const button of document.querySelectorAll('.address button')) {
+  if (!navigator.clipboard?.writeText) continue
+  button.hidden = false
+  button.addEventListener('click', async () => {
+    const code = button.previousElementSibling
+    try {
+      await navigator.clipboard.writeText(code.textContent)
+      button.textContent = 'Copied'
+    } catch {
+      const selection = getSelection()
+      selection.selectAllChildren(code)
+      button.textContent = 'Press Ctrl+C'
+    }
+    setTimeout(() => { button.textContent = 'Copy address' }, 3000)
+  })
+}
+</script>
+</body>
+</html>

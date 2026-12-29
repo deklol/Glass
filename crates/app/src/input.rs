@@ -1,0 +1,2779 @@
+use crate::{
+    desktop::{Desktop, Pins, Press, Shot},
+    drag::{Drag, Source},
+    panels::{filtered, mixer, player, preferences, start, switcher},
+    settings::PAGES,
+};
+use glass_platform::{
+    catalog,
+    files::{self, FileKind},
+    guardian::tray::Anchor,
+    session,
+    sources::{self, Transport, Volume},
+};
+use glass_ui::{
+    motion::Hop,
+    view::{Event, Hit, Key, target},
+};
+use std::time::{Duration, Instant};
+
+mod access;
+mod fields;
+
+fn confirmed_power(menu: Option<&str>, label: &str) -> Option<session::Action> {
+    let pending = menu?.strip_prefix("reviewPower:")?;
+    session::Action::parse(pending).filter(|op| op.label() == label)
+}
+
+fn toggle(list: &mut Vec<String>, name: &str) {
+    if let Some(index) = list.iter().position(|s| s.eq_ignore_ascii_case(name)) {
+        list.remove(index);
+    } else {
+        list.push(name.into())
+    }
+}
+
+impl Pins {
+    fn toggle_bar(&mut self, name: &str) {
+        self.hidden.retain(|app| !app.eq_ignore_ascii_case(name));
+        toggle(&mut self.bar, name);
+    }
+}
+
+pub(crate) fn next_focus(hits: &[Hit], cursor: Option<usize>, reverse: bool) -> Option<usize> {
+    let count = hits.len();
+    let start = cursor.unwrap_or(if reverse { 0 } else { count.saturating_sub(1) });
+    (1..=count)
+        .map(|step| {
+            if reverse {
+                (start + count - step) % count
+            } else {
+                (start + step) % count
+            }
+        })
+        .find(|&i| access::focusable(&hits[i].action))
+}
+
+fn preview_exit(event: &Event, action: &str, held: &mut bool) -> bool {
+    match event {
+        Event::Key(Key::Escape | Key::Enter | Key::Space, false, _) => true,
+        Event::Down(hit, ..) => {
+            *held = hit.as_ref().is_some_and(|h| h.action == action);
+            false
+        }
+        Event::Up(hit, ..) => {
+            std::mem::take(held) && hit.as_ref().is_some_and(|h| h.action == action)
+        }
+        Event::Cancel => {
+            *held = false;
+            false
+        }
+        _ => false,
+    }
+}
+
+fn seek_position(unit: f32, duration: u32) -> Option<u32> {
+    (unit.is_finite() && duration > 0)
+        .then(|| (unit.clamp(0., 1.) * duration as f32).round() as u32)
+}
+
+fn auto_hide(mode: &str, maximized: bool) -> bool {
+    mode == "Always" || mode == "When in the way" && maximized
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VolumeTarget {
+    Player,
+    System,
+}
+
+fn wheel_target(flyout: bool, over_player: bool, over_status: bool) -> Option<VolumeTarget> {
+    if flyout || over_player {
+        Some(VolumeTarget::Player)
+    } else {
+        over_status.then_some(VolumeTarget::System)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum MixerTarget {
+    Session(u64),
+    Example(usize),
+}
+
+fn mixer_id(command: &str) -> Option<MixerTarget> {
+    match command.split_once(':')? {
+        ("mixLevel", id) => Some(MixerTarget::Session(id.parse().ok()?)),
+        ("exampleMixLevel", id) => Some(MixerTarget::Example(id.parse().ok()?)),
+        _ => None,
+    }
+}
+
+fn range(command: &str) -> Option<(i32, i32, &str)> {
+    let mut p = command.strip_prefix("range:")?.splitn(3, ':');
+    Some((p.next()?.parse().ok()?, p.next()?.parse().ok()?, p.next()?))
+}
+
+// Both targets have passed through the bar's page transform and any panel
+// displacement. Use those final hit regions for mouse, keyboard and UIA alike.
+pub(crate) fn tray_edge(hits: &[Hit], top: bool) -> Option<(f32, f32, f32)> {
+    let bounds = |name| {
+        hits.iter()
+            .find(|hit| hit.action == name)
+            .map(|hit| hit.rect)
+    };
+    let button = bounds("hiddenIcons")?;
+    let pill = bounds("clockHome")?;
+    let x = button.x + button.width * 0.5;
+    let y = button.y + button.height * 0.5;
+    pill.contains(x, y)
+        .then_some((x, y, if top { pill.y + pill.height } else { pill.y }))
+}
+
+fn text_target(action: &str) -> bool {
+    matches!(
+        action,
+        "query"
+            | "wd:input"
+            | "wd:news:label"
+            | "wd:news:address"
+            | "home:find"
+            | "home:task"
+            | "home:newClip"
+    ) || ["edit:", "home:minutes:", "home:event:"]
+        .iter()
+        .any(|prefix| action.starts_with(prefix))
+}
+
+impl Desktop {
+    pub(crate) fn command_focused(&self) -> bool {
+        self.focus
+            .and_then(|i| self.actions.get(i))
+            .is_some_and(|h| !text_target(&h.action))
+    }
+
+    pub(crate) fn open(&mut self, panel: &str) {
+        self.review_removal = false;
+        if panel == "settings" && self.panel != panel {
+            self.sign_in.refresh();
+        }
+        if !(self.panel.split(':').next() == Some("quick")
+            && panel.split(':').next() == Some("quick"))
+        {
+            self.panel_source = None;
+        }
+        self.mixer_close = None;
+        self.save_field();
+        self.field.clear();
+        self.pending_focus = None;
+        if self.panel != panel {
+            if self.panel == "overflow" {
+                self.tray_buttons.clear();
+            }
+            self.cancel_sample_shot();
+            let event = match panel {
+                "" => "panel.closed",
+                "start" => "panel.start",
+                "settings" => "panel.settings",
+                "player" => "panel.player",
+                "chatgpt" => "panel.chatgpt",
+                "switch" => "panel.switch",
+                "quick:Mixer" => "panel.mixer",
+                _ if panel.starts_with("quick:") => "panel.quick",
+                _ => "panel.other",
+            };
+            glass_platform::diagnostics::record(event, 0);
+            self.home.reset_scroll();
+        }
+        if !panel.is_empty() {
+            self.page_revision = self.page_revision.wrapping_add(1).max(1);
+        }
+        self.media
+            .show_mixer(panel == "quick:Mixer" && !self.devices.preview);
+        if self.panel == "player" {
+            self.player.leave();
+        }
+        if self.panel == "shot" {
+            self.home.command("home:discardSketch")
+        }
+        self.widgets.command("wd:done");
+        self.home.command("home:blur");
+        self.home.seek_preview = None;
+        self.pressed = None;
+        self.panel = panel.into();
+        self.clip_history = (panel == "history")
+            .then(|| Box::new(crate::panels::history::History::open(&self.cfg)));
+        self.settings_search = Default::default();
+        self.chatgpt
+            .sync(&self.cfg, panel == "chatgpt", false, self.codex_running);
+        if panel == "clips" {
+            self.home.command("home:find")
+        }
+        self.query.clear();
+        self.selected = if panel == "switch" && self.windows.len() > 1 {
+            1
+        } else {
+            0
+        };
+        self.scroll = 0.;
+        if panel == "switch" {
+            self.refresh_switcher();
+            self.scroll = switcher::scroll_to_selected(self);
+        }
+        self.focus = None;
+        self.tooltip = None;
+        self.menu = None;
+        self.pin_volume = false;
+        self.volume = false;
+        self.hidden = false;
+        self.last_seen = Instant::now();
+        if panel == "home" {
+            self.toast = None
+        }
+    }
+
+    // A rejected edit must never send a pending Connect click to the previous ID.
+    fn save_field(&mut self) -> bool {
+        let key = std::mem::take(&mut self.edit);
+        if key.is_empty() {
+            return true;
+        }
+        self.field.clear();
+        if matches!(key.as_str(), "discordApp" | "spotifyApp") {
+            let value = self.draft.value.trim();
+            if self.cfg.text(&key) == value {
+                return true;
+            }
+            self.cfg.set_text(&key, value);
+            if self.cfg.text(&key) != value {
+                self.banner(if key == "discordApp" {
+                    "Use the numeric Discord application ID."
+                } else {
+                    "Use the 32-character Spotify client ID."
+                });
+                return false;
+            }
+            if key == "discordApp" && self.cfg.enabled("discordLink") {
+                self.cfg.toggle("discordLink");
+                let _ = self.discord.command("unlink");
+            } else if key == "spotifyApp"
+                && let Err(reason) = self.disconnect_spotify()
+            {
+                self.changed = true;
+                self.banner(reason);
+                return false;
+            }
+            self.changed = true;
+            return true;
+        }
+        self.cfg.set_text(&key, &self.draft.value);
+        if self.cfg.text(&key) != self.draft.value {
+            self.banner("Check the value and try again");
+            return false;
+        }
+        self.changed = true;
+        true
+    }
+
+    fn widget_change(&mut self) {
+        self.changed = true;
+        self.home.set_agenda(self.widgets.agenda());
+    }
+
+    fn apply_widget_background(&mut self) {
+        if let Some(value) = self.cfg.extra("desktops") {
+            self.widgets.restore(value)
+        }
+        self.changed = true;
+    }
+
+    pub fn volume_focused(&self) -> bool {
+        self.panel.is_empty()
+            && !self.volume_dismissed
+            && self
+                .focus
+                .and_then(|i| self.actions.get(i))
+                .is_some_and(|hit| {
+                    matches!(
+                        hit.action.as_str(),
+                        "speaker" | "playerVolume" | "playerMute"
+                    )
+                })
+    }
+
+    pub fn player_volume(&self) -> Option<Volume> {
+        self.track.as_ref()?;
+        if self.local.active() {
+            self.local.volume()
+        } else {
+            self.media.player_volume()
+        }
+    }
+
+    fn seek(&mut self, seconds: u32) {
+        let sent = if self.local.active() {
+            self.local.seek(seconds)
+        } else {
+            self.media.seek(seconds)
+        };
+        if !sent {
+            self.banner("Seeking unavailable")
+        }
+    }
+
+    fn volume_level(&mut self, player: bool, level: f32) {
+        let percent = level.round().clamp(0., 100.) as u8;
+        let sent = if !player && self.devices.preview {
+            self.devices.set_volume(percent);
+            true
+        } else if !player {
+            self.media.set_system_volume(percent)
+        } else if self.local.active() {
+            self.local.set_volume(percent)
+        } else {
+            self.media.set_player_volume(percent)
+        };
+        if !sent {
+            self.banner("Volume control unavailable")
+        } else if !player && self.panel.is_empty() {
+            self.meter = Some((
+                percent,
+                Instant::now() + std::time::Duration::from_millis(1500),
+            ));
+            self.last_seen = Instant::now();
+        }
+    }
+
+    fn adjust(&mut self, hit: &Hit, x: f32, y: f32) {
+        let r = hit.rect;
+        let unit = ((x - r.x) / r.width).clamp(0., 1.);
+        match hit.action.as_str() {
+            action if let Some(id) = action.strip_prefix("discord:volume:") => {
+                if let Err(message) = self.discord.volume(id, (unit * 200.).round() as u16) {
+                    self.banner(message);
+                }
+            }
+            "seek" => {
+                self.home.seek_preview = self
+                    .track
+                    .as_ref()
+                    .filter(|t| t.can_seek)
+                    .and_then(|t| seek_position(unit, t.duration));
+            }
+            "master" => self.volume_level(false, unit * 100.),
+            "exampleLevel" if self.devices.preview => {
+                self.devices.set_volume((unit * 100.).round() as u8)
+            }
+            "brightness" => self.brightness = 10 + (90. * unit).round() as u8,
+            "appLevel" => self.volume_level(true, unit * 100.),
+            cmd if cmd.starts_with("wd:range:") => {
+                self.widgets.adjust(hit, x);
+                self.changed = true;
+            }
+            "playerVolume" => self.volume_level(true, (1. - (y - r.y) / r.height) * 100.),
+            cmd if let Some(id) = mixer_id(cmd) => {
+                self.set_mixer_level(id, unit * 100.);
+            }
+            cmd => {
+                if let Some((min, max, key)) = range(cmd) {
+                    if key.starts_with("opacity:") && self.cfg.enabled("unifiedOpacity") {
+                        return;
+                    }
+                    self.cfg
+                        .set_number(key, min + ((max - min) as f32 * unit).round() as i32);
+                    if key.starts_with("opacity:") {
+                        self.apply_widget_background()
+                    }
+                    self.changed = true;
+                }
+            }
+        }
+    }
+
+    fn mixer_volume(&self, target: MixerTarget) -> Option<Volume> {
+        if self.panel != "quick:Mixer" {
+            return None;
+        }
+        match target {
+            MixerTarget::Example(i) if self.devices.preview => {
+                Some(self.example_mix.row(i)?.volume)
+            }
+            MixerTarget::Session(id) if !self.devices.preview => self
+                .media
+                .mixer_rows()?
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| r.volume),
+            _ => None,
+        }
+    }
+
+    fn set_mixer_level(&mut self, target: MixerTarget, value: f32) {
+        if self.panel != "quick:Mixer" {
+            return;
+        }
+        match target {
+            MixerTarget::Example(i) if self.devices.preview => {
+                self.changed |= self.example_mix.adjust(i, Some(value));
+            }
+            MixerTarget::Session(id)
+                if !self.devices.preview
+                    && !self
+                        .media
+                        .set_app_volume(id, value.round().clamp(0., 100.) as u8) =>
+            {
+                self.banner("That audio session is no longer available");
+            }
+            _ => {}
+        }
+    }
+
+    fn step_mixer_level(&mut self, target: MixerTarget, delta: f32) {
+        if let Some(v) = self.mixer_volume(target) {
+            self.set_mixer_level(target, f32::from(v.percent) + delta);
+        }
+    }
+
+    fn custom_icon(&mut self, name: &str) -> Result<(), String> {
+        if self.apps.position(name).is_none()
+            && !self
+                .windows
+                .iter()
+                .any(|w| w.app.eq_ignore_ascii_case(name))
+        {
+            return Err("That app is no longer available.".into());
+        }
+        let Some(path) = files::choose(FileKind::Picture)? else {
+            return Ok(());
+        };
+        let icon = files::checked_picture(&path)?;
+        let retained = self
+            .custom_icons
+            .iter()
+            .filter(|(key, _)| !key.eq_ignore_ascii_case(name))
+            .map(|(_, image)| image.len())
+            .sum::<usize>();
+        if retained + icon.len() > 16 * 1024 * 1024 {
+            return Err(
+                "Custom icons have a 16 MiB session limit. Choose a smaller picture.".into(),
+            );
+        }
+        self.custom_icons
+            .retain(|key, _| !key.eq_ignore_ascii_case(name));
+        self.custom_icons.insert(name.to_owned(), icon);
+        Ok(())
+    }
+
+    pub(crate) fn show_shot(&mut self, image: std::sync::Arc<[u8]>) {
+        let (w, h) = self.size;
+        let from = self.panel_bounds.unwrap_or(glass_ui::view::Rect::new(
+            w * 0.3,
+            h * 0.22,
+            w * 0.4,
+            h * 0.45,
+        ));
+        let started = Instant::now();
+        self.shot = Some(Shot {
+            image,
+            from,
+            started,
+            expires: started
+                + Duration::from_millis(self.cfg.number("seconds") as u64 * 1000 + 560),
+        });
+        self.toast = None;
+        self.open("")
+    }
+
+    fn file(&mut self, cmd: &str) -> Result<(), String> {
+        if cmd == "loadAudio" {
+            let paths = files::choose_audio()?;
+            if paths.is_empty() {
+                return Ok(());
+            }
+            self.local.open_queue(&paths)?;
+            self.home.local_audio = true;
+            self.track = self.local.current(&self.media);
+            if self.panel != "player" {
+                self.open("home");
+            }
+            self.banner(format!("Local audio loaded · {}", paths.len()));
+            return Ok(());
+        }
+        let kind = match cmd {
+            "browseExe" if !self.catalog_ready() => {
+                return Err("The app list is still loading".into());
+            }
+            "browseExe" => FileKind::App,
+            "loadEdition" => FileKind::Edition,
+            _ => FileKind::Picture,
+        };
+        let Some(path) = files::choose(kind)? else {
+            return Ok(());
+        };
+        match cmd {
+            "browseExe" => {
+                let mut saved = self
+                    .cfg
+                    .extra("localApps")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let (index, name) = catalog::add(&path, &mut saved)
+                    .ok_or("Cannot save app. Check the name, local file, shortcut arguments or 128-app limit.")?;
+                if index == self.apps.len() {
+                    let mut apps = std::mem::take(&mut self.apps).to_vec();
+                    apps.push(name.clone());
+                    self.set_apps(apps);
+                }
+                if self.apps.get(index) != Some(&name) {
+                    return Err("The app list changed. Reopen the chooser.".into());
+                }
+                self.cfg.set_extra("localApps", saved);
+                self.widgets.command(&format!("wd:add:{name}"));
+                self.widgets.command("wd:done");
+                self.widget_change();
+            }
+            "loadEdition" => {
+                self.widgets.load_edition(&path)?;
+                self.widgets.command("wd:done");
+            }
+            "importPicture" => {
+                self.home.add_picture(files::checked_picture(&path)?)?;
+                self.open("clips");
+                self.banner("Picture added to Stash")
+            }
+            _ => self.custom_wallpaper(files::checked_picture(&path)?),
+        }
+        Ok(())
+    }
+
+    fn hop(&mut self, id: isize, kind: Hop) {
+        let sequence = self.hop.map_or(1, |(_, seq, _)| seq.wrapping_add(1));
+        self.hop = Some((id, sequence, kind));
+    }
+
+    pub(crate) fn window_activated(&mut self, id: isize) {
+        if let Some(window) = self.windows.iter().find(|window| window.id == id)
+            && window.app != window.title
+        {
+            self.widgets.launched(&window.app);
+            self.changed = true;
+        }
+        self.hop(id, Hop::Activate);
+    }
+
+    // Only called after a matching pointer press and release on the confirmation.
+    fn confirm_mixer_close(&mut self, arg: &str) {
+        let Some(prompt) = self.mixer_close.take() else {
+            return;
+        };
+        if self.panel != "quick:Mixer"
+            || self.devices.preview
+            || self.menu.is_some()
+            || arg.parse::<u64>().ok() != Some(prompt.id)
+        {
+            return;
+        }
+        let current = self
+            .media
+            .mixer_rows()
+            .is_some_and(|rows| prompt.valid(&rows));
+        if !current || !self.media.force_close_app(prompt.id) {
+            self.banner("Could not request force close. Check the app and try again.");
+        }
+        self.block_click = Some(Instant::now() + Duration::from_millis(350));
+    }
+
+    fn use_notification_icon(&mut self, index: usize, context: bool) {
+        if self.panel != "overflow" {
+            return;
+        }
+        if self.tray_buttons.invoke(index, context) {
+            self.open("");
+        } else {
+            self.banner("Icon unavailable. Try Open Windows tray.");
+        }
+    }
+
+    fn command(&mut self, action: &str) {
+        let reviewed = std::mem::take(&mut self.review_removal);
+        if self.panel == "settings" {
+            self.settings_search = Default::default();
+        }
+        if self.panel.is_empty() && self.menu.is_none() && self.focus.is_some() {
+            self.opener = Some(action.into());
+        }
+        let previous_menu = self.menu.take();
+        let menu_key = previous_menu.as_ref().map(|(key, ..)| key.as_str());
+        self.menu_scroll = 0.;
+        self.focus = None;
+        let (key, arg) = action.split_once(':').unwrap_or((action, ""));
+        let index = arg.parse::<usize>().ok();
+        match key {
+            "close" => self.open(""),
+            "hiddenIcons" => {
+                if self.panel == "overflow" {
+                    self.open("");
+                } else {
+                    self.open("overflow");
+                    if !self.tray_buttons.refresh() {
+                        self.banner("Cannot load icons. Try Open Windows tray.");
+                    }
+                }
+                self.tray_hint_dismissed = true;
+                self.hint_due = false;
+            }
+            "notifyIcon" => {
+                if let Some(index) = index {
+                    self.use_notification_icon(index, false);
+                }
+            }
+            "windowsTray" if self.panel == "overflow" => {
+                let top = self.top();
+                let anchor = tray_edge(&self.actions, top).and_then(|(x, y, edge)| {
+                    let display = self.display?;
+                    let center = display.screen_point(self.size, (x, y))?;
+                    let (_, edge_y) = display.screen_point(self.size, (x, edge))?;
+                    Some(Anchor {
+                        center,
+                        edge_y,
+                        top,
+                    })
+                });
+                self.open("");
+                self.tray_hint_dismissed = true;
+                self.hint_due = false;
+                if !self.hidden_icons.open(anchor, self.tray_motion) {
+                    self.banner("Could not start the Windows hidden icons request.");
+                }
+            }
+            "clockHome" | "trayQuick" => {
+                let (page, source) = if key == "clockHome" {
+                    ("home", "status")
+                } else {
+                    ("quick:Tray", "tray")
+                };
+                if self.panel == page && self.panel_source == Some(source) {
+                    self.open("");
+                } else {
+                    self.open(page);
+                    self.panel_source = Some(source);
+                }
+            }
+            "quit" => self.quit = true,
+            "history" if arg.is_empty() => self.open("history"),
+            "history" if self.panel == "history" => {
+                if let Some(history) = &mut self.clip_history {
+                    self.changed |= history.command(arg, &mut self.cfg, &mut self.scroll);
+                }
+            }
+            "changeStartup" if self.panel == "settings" => self.sign_in.toggle(),
+            "uninstall" if self.panel == "settings" && glass_platform::packaged() == Some(true) => {
+                self.open("settings");
+                self.review_removal = true;
+                self.block_click = Some(Instant::now() + Duration::from_millis(350));
+            }
+            "cancelRemoval" => {}
+            "confirmRemoval"
+                if reviewed
+                    && self.panel == "settings"
+                    && glass_platform::packaged() == Some(true) =>
+            {
+                if catalog::system_page("system:installed") {
+                    self.quit = true;
+                } else {
+                    glass_platform::diagnostics::failure("settings.installed", 0);
+                    self.banner("Windows could not open Installed apps. Glass is still running.");
+                }
+            }
+            "desktop" => self.set_overlay(!self.overlay),
+            "fullscreen" => self.toggle_fullscreen(),
+            "night" => self.night = !self.night,
+            "game" | "suspend" => {
+                if self.overlay {
+                    self.set_overlay(false);
+                }
+                self.open("");
+                self.preview_held = false;
+                self.opener = None;
+                self.hover.clear();
+                self.widgets.command("wd:release");
+                self.game = key == "game";
+                self.suspended = !self.game;
+                if self.suspended && !self.local.pause() {
+                    self.stop_local();
+                }
+            }
+            "stopGame" | "resume" => {
+                self.preview_held = false;
+                self.game = false;
+                self.suspended = false;
+                self.last_seen = Instant::now();
+                if key == "resume" {
+                    self.command("reveal")
+                }
+            }
+            "player" | "hardware" | "gaming" if arg.is_empty() => {
+                self.open(if self.panel == key { "" } else { key });
+            }
+            "gaming" => self.changed |= self.gaming.command(arg),
+            "openDiscord" if self.cfg.pill_active("discord") => {
+                self.open(if self.panel == "discord" {
+                    ""
+                } else {
+                    "discord"
+                });
+            }
+            "accounts" if matches!(self.panel.as_str(), "settings" | "player" | "guide") => {
+                match arg {
+                    "spotify" | "discord" if !glass_platform::player::open_guide(arg) => {
+                        self.banner("Open docs/accounts.html from the Glass release.");
+                    }
+                    "disconnect" if self.panel == "settings" => match self.disconnect_spotify() {
+                        Ok(()) => self.banner("Spotify disconnected on this PC."),
+                        Err(reason) => self.banner(reason),
+                    },
+                    "library" => {
+                        self.open("player");
+                        let action = if self.cfg.enabled("spotifyLink")
+                            || self.player.spotify.connected()
+                            || self.player.spotify.busy()
+                        {
+                            "library"
+                        } else {
+                            "setup"
+                        };
+                        if let Err(reason) = player::command(self, action) {
+                            self.banner(reason);
+                        } else if action == "setup"
+                            && !self.query.is_empty()
+                            && let Err(reason) = player::command(self, "connect")
+                        {
+                            self.banner(reason);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "discord" if self.panel == "discord" || self.panel == "settings" => {
+                let arg = match (self.panel.as_str(), arg) {
+                    (_, "connect") if !self.cfg.shows_pill("discord", None) => return,
+                    ("settings", "connect" | "unlink") => arg,
+                    ("settings", _) | ("discord", "unlink") => return,
+                    ("discord", "cancel") if self.discord.snapshot().connecting => "unlink",
+                    (_, "cancel") => return,
+                    _ => arg,
+                };
+                let result = if arg == "connect" {
+                    let id = self.cfg.text("discordApp");
+                    if id.is_empty() {
+                        self.command("settings:Weather and accounts");
+                        self.banner("Add your application ID. Open the Discord guide for help.");
+                        return;
+                    }
+                    self.discord.connect(id)
+                } else {
+                    self.discord.command(arg)
+                };
+                if let Err(reason) = result {
+                    self.banner(reason);
+                    return;
+                }
+                if matches!(arg, "connect" | "unlink")
+                    && self.cfg.enabled("discordLink") != (arg == "connect")
+                {
+                    self.cfg.toggle("discordLink");
+                    self.changed = true;
+                }
+            }
+            "openChatGPT" if self.codex_running && self.cfg.pill_active("chatgpt") => {
+                self.open(if self.panel == "chatgpt" {
+                    ""
+                } else {
+                    "chatgpt"
+                });
+            }
+            "chatgpt" if self.panel == "chatgpt" => match self.chatgpt.command(arg) {
+                Ok(()) if arg.starts_with("open:") => self.open(""),
+                Ok(()) => {}
+                Err(message) => self.banner(message),
+            },
+            "hardware" => {
+                if let Some(index) = index {
+                    self.scroll = self.monitor.expand(index);
+                }
+            }
+            "music" if self.panel == "player" => {
+                if let Err(message) = player::command(self, arg) {
+                    self.banner(message);
+                }
+            }
+            "switch" | "start" | "home" | "quick" | "clips" | "guide" | "widget"
+                if key != "home" || arg.is_empty() =>
+            {
+                if self.panel == action {
+                    self.open("")
+                } else {
+                    self.open(action)
+                }
+            }
+            "device" => self.device_command(arg),
+            "pickColor" | "pickStripColor" => {
+                let field = if key == "pickColor" {
+                    "accent"
+                } else {
+                    "stripColor"
+                };
+                let rgb = u32::from_str_radix(self.cfg.text(field).trim_start_matches('#'), 16)
+                    .unwrap_or(0);
+                match files::pick_color(rgb) {
+                    Ok(Some(color)) => {
+                        self.cfg.set_text(field, &format!("#{color:06x}"));
+                        self.changed = true;
+                    }
+                    Ok(None) => {}
+                    Err(message) => {
+                        self.banner(message);
+                    }
+                }
+            }
+            "dockMissing" => self.banner(format!("{arg} · Unavailable")),
+            "wd" if let Some(date) = arg.strip_prefix("events:") => {
+                self.open("home");
+                if self.home.focus_date(date) {
+                    if !self.cfg.enabled("calendar") {
+                        self.cfg.toggle("calendar");
+                        self.changed = true;
+                    }
+                    self.pending_focus = Some(format!("home:event:{date}"));
+                } else {
+                    self.banner("This date is unavailable");
+                }
+            }
+            "wd" => {
+                if !self.panel.is_empty() {
+                    self.open("")
+                }
+                self.widgets.command(action);
+                self.widget_change();
+            }
+            "home" => {
+                self.home.command(action);
+                if arg.starts_with("clip:") {
+                    self.open("clips")
+                }
+                if arg.starts_with("timer:") && self.panel == "start" {
+                    self.open("")
+                }
+                self.widgets.set_agenda(self.home.agenda());
+                self.changed = true;
+            }
+            "settings" | "page" => {
+                let page = if key == "page" {
+                    index
+                } else {
+                    PAGES.iter().position(|name| *name == arg)
+                };
+                self.page = page.filter(|i| *i < PAGES.len()).unwrap_or(0);
+                let height = if self.panel == "settings" {
+                    self.panel_bounds
+                        .map_or(620., |r| r.height / self.panel_zoom)
+                } else {
+                    ((self.size.1 - 90.) / (self.cfg.number("scale") as f32 / 100.))
+                        .clamp(160., 620.)
+                };
+                self.nav_scroll = preferences::reveal_page(self.page, height, self.nav_scroll);
+                self.cfg.set_extra("desktops", self.widgets.save());
+                self.open("settings")
+            }
+            "edit" | "query" => self.focus_field(action),
+            "text" => self.text_command(arg),
+            "searchFiles" if self.panel == "start" && self.overlay && self.cfg.enabled("files") => {
+                if catalog::search_files(&self.query) {
+                    self.open("");
+                } else {
+                    self.banner("File Explorer could not open this search.")
+                }
+            }
+            "picture" if !self.overlay => {
+                self.choose_wallpaper(arg);
+                self.open("");
+            }
+            "set" => {
+                if let Some((k, s)) = arg.split_once(':') {
+                    if k == "wallpaper" {
+                        self.choose_wallpaper(s);
+                        return;
+                    }
+                    self.cfg.set_text(k, s);
+                    self.changed = true;
+                }
+            }
+            "toggle" => {
+                self.cfg.toggle(arg);
+                self.changed = true
+            }
+            "resetOpacity" => {
+                self.cfg.reset_opacity(arg);
+                self.apply_widget_background()
+            }
+            "reset" | "preset" => {
+                self.cfg.preset(if key == "reset" { "reset" } else { arg });
+                self.changed = true;
+            }
+            "alertsOn" => {
+                use glass_platform::alerts::Status;
+                match self.alerts.enable() {
+                    Err(reason) => self.banner(reason),
+                    Ok(()) if self.alerts.status() == Status::Listening => {
+                        self.banner("Windows alerts on for this session")
+                    }
+                    Ok(()) => self.banner("Waiting for Windows permission"),
+                }
+            }
+            "alertsOff" => {
+                self.stop_alerts();
+                self.banner("Windows alerts off · Cleared from Glass");
+            }
+            "usageDetails" if self.panel == "widget:ai" && self.codex_running => {
+                self.open("chatgpt")
+            }
+            "refreshPublic" if self.panel.strip_prefix("widget:") == Some(arg) => {
+                if let Err(message) = self.insights.refresh(&self.cfg, arg) {
+                    self.banner(message);
+                }
+            }
+            "notification" => {
+                self.open("");
+                self.notify("Glass", "Test notification from Glass")
+            }
+            "notifications" => {
+                self.open("home");
+                self.home.command("home:notifications")
+            }
+            "clearRecent" => {
+                self.pins.recent.clear();
+                self.changed = true;
+                self.banner("Recent apps cleared");
+            }
+            "clearClips" => {
+                self.shot = None;
+                self.home.command("home:clearClips");
+                self.banner("Stash cleared")
+            }
+            "sample" if !self.overlay => {
+                if arg.starts_with("show:") || arg.starts_with("close:") {
+                    self.tooltip = None;
+                }
+                if arg == "open" {
+                    if self.overlay {
+                        self.set_overlay(false);
+                    }
+                    self.app_scroll = 0;
+                    self.open("");
+                }
+                if let Some((op, id)) = arg.split_once(':')
+                    && matches!(op, "toggle" | "min" | "show")
+                    && let Some(target) = crate::desktop::samples::hop_id(id)
+                {
+                    let minimize =
+                        op == "min" || op == "toggle" && self.samples.active() == Some(id);
+                    self.hop(
+                        target,
+                        if minimize {
+                            Hop::Minimize
+                        } else {
+                            Hop::Activate
+                        },
+                    );
+                }
+                self.samples.command(arg);
+            }
+            "clearWindows" => {
+                self.samples.command("clear");
+                self.banner("Temporary windows closed. Your Windows apps are unchanged.");
+            }
+            "clear" => {
+                self.query.clear();
+                self.selected = 0;
+                self.scroll = 0.;
+                if self.panel == "settings" {
+                    self.draft.begin("");
+                    self.focus_field("query");
+                }
+            }
+            "answer" => self.banner(format!("Result · {arg}")),
+            "reveal" => {
+                self.open("");
+                if self.cfg.enabled("animate") {
+                    self.replay_at = Some(
+                        Instant::now()
+                            + std::time::Duration::from_secs_f32(0.35 / self.motion_speed()),
+                    );
+                }
+            }
+            "speaker" => {
+                self.volume_dismissed = false;
+                self.pin_volume = !self.pin_volume
+            }
+            "exampleMixMute" if self.panel == "quick:Mixer" && self.devices.preview => {
+                if let Some(i) = index {
+                    self.example_mix.adjust(i, None);
+                }
+            }
+            "mixClose" if self.panel == "quick:Mixer" && !self.devices.preview => {
+                self.mixer_close = self
+                    .media
+                    .mixer_rows()
+                    .and_then(|rows| mixer::ClosePrompt::new(&rows, arg.parse().ok()?));
+                if self.mixer_close.is_some() {
+                    self.pending_focus = Some("mixCancel".into());
+                } else {
+                    self.banner("That app is no longer available to close.");
+                }
+            }
+            "mixCancel" => self.mixer_close = None,
+            "mixForce" => self.banner("Click Force close to confirm, or press Escape to cancel."),
+            "mixMute" if self.panel == "quick:Mixer" && !self.devices.preview => {
+                let target = arg.parse::<u64>().ok().and_then(|id| {
+                    let rows = self.media.mixer_rows()?;
+                    rows.iter()
+                        .find(|row| row.id == id)
+                        .map(|row| (id, !row.volume.muted))
+                });
+                if !target.is_some_and(|(id, mute)| self.media.mute_app(id, mute)) {
+                    self.banner("That audio session is no longer available");
+                }
+            }
+            "playerMute" => {
+                let sent = if let Some(vol) = self.player_volume() {
+                    if self.local.active() {
+                        self.local.toggle_mute()
+                    } else {
+                        self.media.mute_player(!vol.muted)
+                    }
+                } else {
+                    false
+                };
+                if !sent {
+                    self.banner("Player volume unavailable")
+                }
+            }
+            "mute" => {
+                if !self
+                    .media
+                    .system_volume()
+                    .is_some_and(|vol| self.media.mute_system(!vol.muted))
+                {
+                    self.banner("System audio unavailable")
+                }
+            }
+            "play" | "prev" | "next" => {
+                let cmd = match key {
+                    "prev" => Transport::Previous,
+                    "next" => Transport::Next,
+                    _ => Transport::Toggle,
+                };
+                let ok = if self.local.active() {
+                    self.local.control(cmd)
+                } else {
+                    self.media.control(cmd)
+                };
+                if !ok {
+                    self.banner("Playback control unavailable")
+                }
+            }
+            "activate" | "preview" | "min" | "closeApp" | "hide" | "moveScreen" | "dropWindow" => {
+                let id = arg.parse().ok();
+                let Some(window) = self.windows.iter().find(|w| Some(w.id) == id) else {
+                    if key == "closeApp" {
+                        self.refresh_switcher();
+                    }
+                    self.banner("Window no longer available");
+                    return;
+                };
+                if key == "hide" {
+                    if !self.pins.hidden.contains(&window.app) {
+                        self.pins.hidden.push(window.app.clone());
+                    }
+                    self.pins
+                        .bar
+                        .retain(|name| !name.eq_ignore_ascii_case(&window.app));
+                    self.cfg
+                        .set_extra("hidden", serde_json::json!(&self.pins.hidden));
+                    self.changed = true;
+                    return;
+                }
+                let accepted = match key {
+                    "min" => sources::minimize(window),
+                    "closeApp" => {
+                        // A queued request can still prompt to save. Refresh from
+                        // Windows without removing the window optimistically.
+                        if let Err(reason) = self.close_requests.request(window) {
+                            self.banner(reason);
+                        } else {
+                            if self.close_requests.pending() {
+                                self.banner(
+                                    "Windows denied the close. Checking administrator access…",
+                                );
+                            }
+                        }
+                        self.refresh_switcher();
+                        return;
+                    }
+                    "moveScreen" => sources::move_to_next_screen(window),
+                    "dropWindow" => sources::drop_at_pointer(window),
+                    _ => sources::activate(window),
+                };
+                if accepted && key != "moveScreen" {
+                    if matches!(key, "activate" | "preview") {
+                        self.window_activated(window.id);
+                    } else {
+                        self.hop(
+                            window.id,
+                            if key == "min" {
+                                Hop::Minimize
+                            } else {
+                                Hop::Activate
+                            },
+                        );
+                    }
+                    self.open("")
+                }
+                if !accepted {
+                    self.banner("Windows could not complete that action")
+                }
+            }
+            "restoreApps" => {
+                self.pins.hidden.clear();
+                self.cfg.set_extra("hidden", serde_json::json!([]));
+                self.changed = true
+            }
+            "launch" | "newWindow" | "pin" | "pinStart" | "tray" => {
+                let Some(i) = index.filter(|i| *i < self.apps.len()) else {
+                    return;
+                };
+                let name = &self.apps[i];
+                match key {
+                    "pin" => self.pins.toggle_bar(name),
+                    "pinStart" => toggle(&mut self.pins.start, name),
+                    "tray" => {
+                        toggle(&mut self.pins.tray, name);
+                        self.cfg
+                            .set_extra("tray", serde_json::json!(&self.pins.tray))
+                    }
+                    _ => {
+                        let mode = if key == "newWindow" {
+                            catalog::Launch::FirefoxWindow
+                        } else {
+                            catalog::Launch::Default
+                        };
+                        if !catalog::launch(i, mode) {
+                            self.banner("App unavailable or changed since discovery");
+                            return;
+                        }
+                        self.widgets.launched(name);
+                        self.pins.recent.retain(|n| n != name);
+                        self.pins.recent.insert(0, name.clone());
+                        self.pins.recent.truncate(8);
+                        self.hop(-(i as isize) - 1, Hop::Launch);
+                        self.open("");
+                    }
+                }
+                self.changed = true;
+            }
+            "power" => self.menu = Some(("power".into(), self.pointer.0, self.pointer.1)),
+            "reviewPower"
+                if menu_key == Some("power")
+                    && session::available()
+                    && session::Action::parse(arg).is_some() =>
+            {
+                self.menu = Some((action.into(), self.pointer.0, self.pointer.1));
+            }
+            "cancelPower" => {}
+            "confirmPower" => {
+                let Some(op) = confirmed_power(menu_key, arg) else {
+                    self.banner("Power request expired. Reopen the power menu.");
+                    return;
+                };
+                self.open("");
+                if op.ends_session() && glass_ui::view::Application::finish(self).is_err() {
+                    self.banner("Cancelled. Glass could not save changes.");
+                } else if let Err(reason) = op.request() {
+                    self.banner(reason);
+                }
+            }
+            "tipPrevious" | "tipNext" if self.tooltip.is_some() => {
+                if let Some(page) = index {
+                    self.tip_page = page;
+                }
+            }
+            "dismissTray" => self.tooltip = None,
+            "icon" => {
+                if let Err(message) = self.custom_icon(arg) {
+                    self.banner(message)
+                }
+            }
+            "original" => self
+                .custom_icons
+                .retain(|key, _| !key.eq_ignore_ascii_case(arg)),
+            "hideApp" => {
+                if !self.pins.hidden.iter().any(|n| n.eq_ignore_ascii_case(arg)) {
+                    self.pins.hidden.push(arg.to_owned());
+                }
+                self.pins.bar.retain(|name| !name.eq_ignore_ascii_case(arg));
+                self.cfg
+                    .set_extra("hidden", serde_json::json!(&self.pins.hidden));
+                self.changed = true;
+            }
+            "pinName" | "pinStartName" => {
+                if key == "pinName" {
+                    self.pins.toggle_bar(arg)
+                } else {
+                    toggle(&mut self.pins.start, arg)
+                }
+                self.changed = true;
+            }
+            "demoTray" if index.and_then(|i| self.devices.tray_entry(i)).is_some() => {
+                self.menu = Some((action.into(), self.pointer.0, self.pointer.1));
+            }
+            "trayApp" => {
+                if index.is_some_and(|i| i < self.apps.len()) {
+                    self.menu = Some((action.to_owned(), self.pointer.0, self.pointer.1));
+                }
+            }
+            "annotate" => {
+                self.home.command(&format!("home:annotate:{arg}"));
+                self.open("shot")
+            }
+            "editShot" => {
+                if let Some(shot) = self.shot.take() {
+                    if self.home.annotate_picture(&shot.image) {
+                        self.open("shot")
+                    } else {
+                        self.banner("That picture has left Stash")
+                    }
+                }
+            }
+            "saveSketch" => match self.home.save_sketch() {
+                Ok(image) => self.show_shot(image),
+                Err(message) => self.banner(message),
+            },
+            "stopAudio" => self.stop_local(),
+            "browseExe" | "loadEdition" | "customWall" | "loadAudio" | "importPicture" => {
+                if let Err(reason) = self.file(action) {
+                    self.banner(reason)
+                }
+            }
+            "sampleShot" if self.overlay => self.command("system:snip"),
+            "sampleShot" => self.sample_shot(),
+            "system" | "explorer" | "taskManager" => {
+                if !catalog::system_page(action) {
+                    self.banner("Windows could not open this control")
+                }
+            }
+            "seek" | "master" | "exampleLevel" | "brightness" | "playerVolume" | "appLevel"
+            | "volumeInside" | "range" | "inkSurface" | "inside" => {}
+            _ => self.banner("Unavailable in this build"),
+        }
+    }
+
+    fn at_edge(&self, x: f32, y: f32) -> bool {
+        let distance = if self.top() { y } else { self.size.1 - y };
+        (0.0..self.size.0).contains(&x) && (0.0..=6.).contains(&distance)
+    }
+
+    fn over_bar(&self, x: f32, y: f32) -> bool {
+        self.bar.iter().any(|(_, r)| r.contains(x, y))
+    }
+
+    fn launcher_name(&self, cmd: &str) -> Option<&str> {
+        let (kind, id) = cmd.split_once(':')?;
+        match kind {
+            "launch" => self.apps.get(id.parse::<usize>().ok()?).map(String::as_str),
+            "activate" => {
+                let window = id.parse::<isize>().ok()?;
+                self.windows
+                    .iter()
+                    .find(|w| w.id == window)
+                    .map(|w| w.app.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn pinned_slot(&self, cmd: &str) -> Option<usize> {
+        let name = self.launcher_name(cmd)?;
+        self.pins
+            .bar
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(name))
+    }
+
+    fn move_pointer(&mut self, x: f32, y: f32) -> bool {
+        let resumed = std::mem::take(&mut self.suppress_lens);
+        let (old_x, old_y) = self.pointer;
+        let was_hidden = self.hidden;
+        let left_bar = self.over_bar(old_x, old_y);
+        self.pointer = (x, y);
+        let hit = target(&self.actions, x, y);
+        let hover = hit.map_or("", |h| h.action.as_str());
+        if self.tray_hint_dismissed && hover != "hiddenIcons" {
+            // A focus transfer sends the same sentinel as a real pointer exit.
+            // Check physical position only on that ambiguous transition.
+            self.tray_hint_dismissed = (x, y) == (-1., -1.)
+                && self.display.is_some_and(|display| {
+                    self.actions
+                        .iter()
+                        .find(|h| h.action == "hiddenIcons")
+                        .is_some_and(|h| display.pointer_over(self.size, h.rect))
+                });
+        }
+        // Card headers and gutters share the inert "inside" action. Invalidate
+        // only when crossing a card boundary, without adding clickable areas.
+        let changed = self.hover != hover
+            || (hover == "inside"
+                && self.tooltip.is_some()
+                && self.actions.iter().any(|h| {
+                    h.action.starts_with("preview:") && {
+                        let edges = h.rect.inset(-10.);
+                        let inside = |px| px >= edges.x && px < edges.x + edges.width;
+                        inside(x) != inside(old_x)
+                    }
+                }));
+        if changed {
+            self.hint_due = !hover.is_empty();
+            self.hover_at = Instant::now();
+            self.hover = hover.into();
+        }
+        let over_player = self.panel.is_empty()
+            && matches!(
+                hover,
+                "speaker" | "volumeInside" | "playerVolume" | "playerMute"
+            );
+        if changed && hover == "speaker" {
+            self.volume_dismissed = false;
+        }
+        let volume_was_visible = self.volume;
+        self.volume = over_player && !self.volume_dismissed;
+        if !self.game && (self.at_edge(x, y) || self.over_bar(x, y)) {
+            if self.hidden {
+                self.reveal_x = Some(x);
+                self.hidden = false;
+            }
+            self.last_seen = Instant::now();
+        } else if left_bar || self.at_edge(old_x, old_y) {
+            self.last_seen = Instant::now();
+        }
+        let Some(mut p) = self.pressed.take() else {
+            return resumed
+                || changed
+                || self.volume != volume_was_visible
+                || was_hidden != self.hidden
+                || left_bar != self.over_bar(x, y);
+        };
+        let cmd = p.hit.action.as_str();
+        let dist = (x - p.start.0).hypot(y - p.start.1);
+        p.hold_cancelled |= dist > 7.;
+        if let Some(arg) = cmd.strip_prefix("sample:")
+            && arg.starts_with("drag:")
+            && (p.dragged || dist >= 3.)
+        {
+            self.samples.drag(arg, x - p.last.0, y - p.last.1);
+            p.dragged = true;
+        } else if cmd == "inkSurface" {
+            self.home.point(p.hit.rect, x, y, false)
+        } else if range(cmd).is_some()
+            || cmd.starts_with("discord:volume:")
+            || cmd.starts_with("wd:range:")
+            || mixer_id(cmd).is_some()
+            || matches!(
+                cmd,
+                "master" | "exampleLevel" | "brightness" | "playerVolume" | "appLevel" | "seek"
+            )
+        {
+            self.adjust(&p.hit, x, y)
+        } else if self.widgets.editing()
+            && (cmd.starts_with("wd:move:") || cmd.starts_with("wd:resize:"))
+        {
+            self.widgets
+                .drag(cmd, x - p.last.0, y - p.last.1, self.size.0, self.size.1);
+            p.dragged = true;
+            self.changed = true;
+        } else if let Some(drag) = &mut p.drag
+            && (p.dragged || dist >= drag.threshold())
+        {
+            drag.follow(self, &p.hit, x, x - p.last.0);
+            p.dragged = true;
+        }
+        p.last = (x, y);
+        self.pressed = Some(p);
+        true
+    }
+
+    pub fn check_deadlines(&mut self) -> bool {
+        if self.game || self.suspended {
+            return false;
+        }
+        let mut dirty = self.hint_due && self.hover_at.elapsed().as_millis() >= 550;
+        self.hint_due &= !dirty;
+        if let Some(p) = &mut self.pressed
+            && !p.dragged
+            && !p.hold_cancelled
+            && p.time.elapsed().as_millis() >= 470
+            && self.panel.is_empty()
+            && !self.widgets.active()
+            && !self
+                .bar
+                .iter()
+                .any(|(_, r)| r.contains(p.start.0, p.start.1))
+            && (p.start.0 - p.last.0).hypot(p.start.1 - p.last.1) <= 7.
+            && let Some(id) = self
+                .widgets
+                .at(p.start.0, p.start.1, self.size.0, self.size.1)
+        {
+            self.widgets.command("wd:edit");
+            p.hit.action = format!("wd:move:{id}");
+            p.drag = None;
+            self.widgets.grab(&p.hit.action);
+            self.block_click = Some(Instant::now() + Duration::from_millis(350));
+            p.dragged = true;
+            dirty = true;
+        }
+        if self.panel.is_empty()
+            && self.menu.is_none()
+            && self.pressed.is_none()
+            && !self.widgets.active()
+        {
+            let hide = auto_hide(
+                self.cfg.text("hide"),
+                self.samples.maximized() || self.windows.iter().any(|w| w.maximized),
+            );
+            if !hide && self.hidden {
+                self.hidden = false;
+                dirty = true;
+            } else if hide
+                && !self.hidden
+                && !self.over_bar(self.pointer.0, self.pointer.1)
+                && !self.at_edge(self.pointer.0, self.pointer.1)
+                && !self.volume
+                && !self.pin_volume
+                && !self.volume_focused()
+                && self.tooltip.is_none()
+                && self.toast.is_none()
+                && self.shot.is_none()
+                && self.last_seen.elapsed().as_millis() >= 700
+            {
+                self.hidden = true;
+                dirty = true;
+            }
+            let delay = self.hover_at.elapsed().as_millis();
+            let id = if let Some(id) = self.hover.strip_prefix("activate:") {
+                id.parse().ok()
+            } else if let Some(name) = self.hover.strip_prefix("sample:toggle:") {
+                crate::desktop::samples::hop_id(name)
+            } else if !self.cfg.enabled("labels") {
+                None
+            } else if self.hover == "start" {
+                Some(0)
+            } else {
+                self.hover
+                    .strip_prefix("launch:")
+                    .and_then(|i| i.parse::<isize>().ok())
+                    .map(|i| -i - 1)
+            };
+            let over_launcher = self
+                .panel_rect("apps")
+                .is_some_and(|r| r.contains(self.pointer.0, self.pointer.1));
+            if id.is_some()
+                && over_launcher
+                && self.tooltip != id
+                && delay
+                    >= if id != Some(0) && self.tooltip.is_some() {
+                        60
+                    } else {
+                        450
+                    }
+            {
+                self.tooltip = id;
+                self.tip_page = 0;
+                dirty = true
+            } else if self.tooltip.is_some()
+                && self.tooltip != id
+                && delay >= 260
+                && !self
+                    .tip_bounds
+                    .is_some_and(|r| r.contains(self.pointer.0, self.pointer.1))
+                && !self.hover.starts_with("closeApp:")
+            {
+                self.tooltip = None;
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
+    fn wheel(&mut self, delta: f32) {
+        if let Some(history) = &mut self.clip_history {
+            history.cancel();
+        }
+        self.mixer_close = None;
+        if self.panel == "settings"
+            && let Some(bounds) = self.panel_bounds
+            && bounds.contains(self.pointer.0, self.pointer.1)
+            && self.pointer.0 < bounds.x + preferences::sidebar(self.size.0) * self.panel_zoom
+        {
+            let limit = preferences::nav_limit(bounds.height / self.panel_zoom);
+            self.nav_scroll = (self.nav_scroll - delta * 38.).clamp(0., limit);
+            return;
+        }
+        if matches!(self.panel.as_str(), "home" | "clips")
+            && let Some(r) = self.panel_bounds
+            && self.home.scroll(
+                delta,
+                r.x + (self.pointer.0 - r.x) / self.panel_zoom,
+                r.y + (self.pointer.1 - r.y) / self.panel_zoom,
+            )
+        {
+            return;
+        }
+        if self.widgets.active() {
+            self.widgets.scroll(
+                delta,
+                self.pointer.0,
+                self.pointer.1,
+                self.size.0,
+                self.size.1,
+            );
+            return;
+        }
+        if self.panel == "discord"
+            && let Some(id) = self.hover.strip_prefix("discord:volume:")
+        {
+            if let Err(message) = self.discord.step_volume(id, (delta * 3.).round() as i32) {
+                self.banner(message);
+            }
+            return;
+        }
+        if self.panel == "quick:Mixer"
+            && let Some(id) = mixer_id(&self.hover)
+        {
+            self.step_mixer_level(id, delta * 3.);
+            return;
+        }
+        let over = |id| {
+            self.panel.is_empty()
+                && self
+                    .panel_rect(id)
+                    .is_some_and(|r| r.contains(self.pointer.0, self.pointer.1))
+        };
+        let player_slider =
+            self.panel == "player" && matches!(self.hover.as_str(), "appLevel" | "playerMute");
+        if let Some(target) =
+            wheel_target(self.volume || player_slider, over("pill"), over("status"))
+        {
+            match target {
+                VolumeTarget::Player => {
+                    if let Some(volume) = self.player_volume() {
+                        self.volume_level(true, f32::from(volume.percent) + delta * 3.)
+                    } else {
+                        self.banner("No unique app volume available");
+                    }
+                }
+                VolumeTarget::System => {
+                    if let Some(volume) =
+                        self.devices.volume().or_else(|| self.media.system_volume())
+                    {
+                        self.volume_level(false, f32::from(volume.percent) + delta * 2.)
+                    }
+                }
+            }
+        } else if !self.panel.is_empty() {
+            self.scroll = (self.scroll - delta * 45.).clamp(0., self.max_scroll)
+        } else if self
+            .panel_rect("apps")
+            .is_some_and(|b| b.contains(self.pointer.0, self.pointer.1))
+        {
+            self.app_scroll = self
+                .app_scroll
+                .saturating_add_signed(-delta.round() as isize)
+                .min(self.windows.len() + self.pins.bar.len() + self.samples.count())
+        } else {
+            self.widgets.scroll(
+                delta,
+                self.pointer.0,
+                self.pointer.1,
+                self.size.0,
+                self.size.1,
+            )
+        }
+    }
+
+    fn submit_field(&mut self) {
+        if self.widgets.typing() {
+            self.widgets.key('\r');
+            self.widget_change();
+        } else if self.home.typing() {
+            self.home.key('\r');
+            self.widgets.set_agenda(self.home.agenda());
+            self.changed = true;
+        }
+    }
+
+    fn key(&mut self, k: Key, ctrl: bool, shift: bool) {
+        if k == Key::Escape {
+            if self.pressed.is_some() {
+                self.input(Event::Cancel);
+                self.tooltip = None;
+                self.suppress_lens = true;
+            } else if self.menu.as_ref().is_some_and(|(key, ..)| key == "text") {
+                self.menu = None;
+                self.pending_focus = Some(self.field.clone());
+            } else if !self.edit.is_empty() {
+                self.edit.clear();
+                self.field.clear();
+                self.focus = None
+            } else if self.pin_volume || self.volume || self.volume_focused() {
+                self.pin_volume = false;
+                self.volume_dismissed = true;
+                self.volume = false;
+                self.focus = self
+                    .focus
+                    .and_then(|_| self.actions.iter().position(|h| h.action == "speaker"));
+            } else if self.menu.take().is_some() {
+                self.tooltip = None
+            } else if self.clip_history.as_mut().is_some_and(|h| h.cancel()) {
+                self.focus = None;
+            } else if self.review_removal {
+                self.command("cancelRemoval")
+            } else if self.panel == "settings" && !self.query.is_empty() {
+                self.command("clear")
+            } else if self.mixer_close.take().is_some() {
+                self.focus = None;
+            } else if self.widgets.active() {
+                self.widgets.command("wd:done")
+            } else if self.panel.starts_with("quick:") {
+                self.open("quick")
+            } else if !self.panel.is_empty() {
+                self.open("")
+            } else {
+                self.samples.dismiss();
+                self.fullscreen = false;
+                self.tooltip = None
+            }
+            return;
+        }
+        if self.menu.is_some() {
+            match k {
+                Key::Up | Key::Down | Key::Tab => {
+                    self.focus = next_focus(
+                        &self.actions,
+                        self.focus,
+                        k == Key::Up || k == Key::Tab && shift,
+                    );
+                }
+                Key::Enter | Key::Space => {
+                    if let Some(i) = self
+                        .focus
+                        .or_else(|| next_focus(&self.actions, None, false))
+                        && let Some(hit) = self.actions.get(i)
+                    {
+                        self.command(&hit.action.clone());
+                    }
+                }
+                Key::Other(33 | 34) => {
+                    let step = (self.size.1 * 0.8).max(32.);
+                    self.menu_scroll = (self.menu_scroll
+                        + if k == Key::Other(33) { -step } else { step })
+                    .clamp(0., self.menu_limit);
+                    self.focus = None;
+                }
+                _ => {}
+            }
+            return;
+        }
+        if matches!(k, Key::Other(93)) || k == Key::Other(121) && shift {
+            if let Some(h) = self.focus.and_then(|i| self.actions.get(i)).cloned() {
+                let r = h.rect;
+                self.input(Event::Context(Some(h), r.x, r.y + r.height));
+            }
+            return;
+        }
+        if self.field_key(k, ctrl, shift) {
+            return;
+        }
+        if k == Key::Tab && !self.edit.is_empty() {
+            self.save_field();
+        }
+        if ctrl {
+            match k {
+                Key::Other(70) if self.panel == "settings" => {
+                    self.focus_field("query");
+                    self.text_command("all");
+                }
+                Key::Other(191) if self.cfg.enabled("startKey") => self.command("start"),
+                Key::Other(190) if self.cfg.enabled("quickKey") => self.command("quick"),
+                Key::Other(89) if shift && self.cfg.enabled("clipsKey") => self.command("clips"),
+                _ => {}
+            }
+            return;
+        }
+        if k == Key::Other(112) {
+            if !self.cfg.enabled("showTools") {
+                self.cfg.toggle("showTools");
+                self.changed = true
+            }
+            return;
+        }
+        if k == Key::Backspace {
+            return;
+        }
+        if self.menu.is_none() && self.panel.is_empty() && matches!(k, Key::Other(33 | 34)) {
+            let focused = self.focus.and_then(|i| self.actions.get(i)).map(|h| h.rect);
+            if self
+                .widgets
+                .page(k == Key::Other(34), focused, self.size.0, self.size.1)
+            {
+                self.focus = None;
+            }
+            return;
+        }
+        if self.menu.is_none() && !self.panel.is_empty() && matches!(k, Key::Other(33 | 34)) {
+            self.mixer_close = None;
+            // Page Up / Page Down also reach rows outside the current hit list.
+            let height = self.panel_bounds.map_or(0., |p| p.height / self.panel_zoom);
+            let page = match self.panel.as_str() {
+                "discord" => crate::panels::discord::page_step(height, self.discord.snapshot()),
+                "quick" => height - 36.,
+                "quick:Tray" => height - 76.,
+                "quick:Mixer" => mixer::list_height(height),
+                _ => height - 78.,
+            }
+            .max(1.);
+            let delta = if k == Key::Other(33) { -page } else { page };
+            self.scroll = (self.scroll + delta).clamp(0., self.max_scroll);
+            self.focus = None;
+            return;
+        }
+        if k == Key::Enter
+            && self.panel == "player"
+            && !self.command_focused()
+            && let Some(action) = self.player.submit()
+        {
+            self.command(&format!("music:{action}"));
+            return;
+        }
+        if k == Key::Enter
+            && !self.command_focused()
+            && (!self.edit.is_empty() || self.home.typing() || self.widgets.typing())
+        {
+            if !self.edit.is_empty() {
+                self.save_field();
+            } else {
+                self.submit_field()
+            }
+            return;
+        }
+        if self.panel == "switch" && self.menu.is_none() {
+            let count = switcher::count(self);
+            if count == 0 {
+                return;
+            }
+            let columns = switcher::columns(self.size.0, count);
+            let step = if matches!(k, Key::Up | Key::Down) {
+                columns
+            } else {
+                1
+            };
+            if matches!(k, Key::Tab | Key::Up | Key::Down | Key::Left | Key::Right) {
+                let next = if shift || matches!(k, Key::Left | Key::Up) {
+                    count - step
+                } else {
+                    step
+                };
+                self.selected = (self.selected + next) % count;
+                self.scroll = switcher::scroll_to_selected(self);
+            } else if matches!(k, Key::Enter | Key::Delete | Key::Other(49..=57)) {
+                let i = if let Key::Other(n) = k {
+                    (n - 49) as usize
+                } else {
+                    self.selected
+                };
+                let target = filtered(self).nth(i).map(|window| window.id);
+                if let Some(id) = target {
+                    let action = if k == Key::Delete {
+                        "closeApp"
+                    } else {
+                        "activate"
+                    };
+                    self.command(&format!("{action}:{id}"))
+                }
+            }
+            return;
+        }
+        if self.panel == "start"
+            && !self.query.trim().is_empty()
+            && self.menu.is_none()
+            && !self.command_focused()
+        {
+            let list = start::results(self);
+            if matches!(k, Key::Up | Key::Down) {
+                self.selected = self
+                    .selected
+                    .saturating_add_signed(if k == Key::Up { -1 } else { 1 })
+                    .min(list.len().saturating_sub(1));
+                self.scroll = start::scroll_to_selected(self);
+                return;
+            }
+            if k == Key::Enter
+                && let Some((_, cmd)) = list.get(self.selected)
+            {
+                self.command(cmd);
+                return;
+            }
+        }
+        if self.panel == "settings"
+            && (k == Key::Tab
+                || matches!(k, Key::Enter | Key::Down)
+                    && self.field == "query"
+                    && !self.command_focused()
+                    && !self.query.trim().is_empty())
+            && let Some(action) = preferences::tab_target(self, shift && k == Key::Tab)
+        {
+            if k != Key::Tab && action.starts_with("page:") {
+                return;
+            }
+            self.focus_field(&action);
+            self.pending_focus = Some(action);
+            return;
+        }
+        if k == Key::Tab && !self.actions.is_empty() {
+            let base = self.focus_base.min(self.actions.len());
+            self.focus = next_focus(
+                &self.actions[base..],
+                self.focus.and_then(|i| i.checked_sub(base)),
+                shift,
+            )
+            .map(|i| base + i);
+            if let Some(hit) = self.focus.and_then(|i| self.actions.get(i))
+                && text_target(&hit.action)
+            {
+                self.focus_field(&hit.action.clone());
+            }
+            self.volume_dismissed = false;
+        } else if let Some(item) = self.focus.and_then(|i| self.actions.get(i)) {
+            let cmd = item.action.clone();
+            if self.panel == "settings"
+                && matches!(k, Key::Up | Key::Down)
+                && let Some(i) = cmd
+                    .strip_prefix("page:")
+                    .and_then(|s| s.parse::<usize>().ok())
+            {
+                let step = if k == Key::Up { PAGES.len() - 1 } else { 1 };
+                let action = format!("page:{}", (i + step) % PAGES.len());
+                self.command(&action);
+                self.pending_focus = Some(action);
+                return;
+            }
+            if matches!(k, Key::Left | Key::Right)
+                && let Some((_, _, key)) = range(&cmd)
+            {
+                let step = if key == "pillWidth" { 5 } else { 1 };
+                self.cfg.set_number(
+                    key,
+                    self.cfg.number(key) + if k == Key::Left { -step } else { step },
+                );
+                if key.starts_with("opacity:") {
+                    self.apply_widget_background();
+                }
+                self.changed = true;
+            } else if matches!(k, Key::Left | Key::Right | Key::Down | Key::Up) {
+                let direction = if matches!(k, Key::Left | Key::Down) {
+                    -1
+                } else {
+                    1
+                };
+                match cmd.as_str() {
+                    action if let Some(key) = action.strip_prefix("wd:range:") => {
+                        let suffix = if direction < 0 { ":-" } else { "" };
+                        self.widgets.command(&format!("wd:option:{key}{suffix}"));
+                        self.widget_change();
+                    }
+                    action if let Some(id) = action.strip_prefix("discord:volume:") => {
+                        if let Err(message) = self.discord.step_volume(id, direction) {
+                            self.banner(message);
+                        }
+                    }
+                    action if let Some(id) = mixer_id(action) => {
+                        self.step_mixer_level(id, direction as f32)
+                    }
+                    "seek" => {
+                        if let Some(t) = &self.track
+                            && t.can_seek
+                        {
+                            let seconds =
+                                t.position.saturating_add_signed(direction).min(t.duration);
+                            self.seek(seconds);
+                        }
+                    }
+                    "brightness" => {
+                        self.brightness =
+                            (i32::from(self.brightness) + direction).clamp(10, 100) as u8
+                    }
+                    "exampleLevel" => {
+                        if let Some(v) = self.devices.volume() {
+                            self.devices
+                                .set_volume((i32::from(v.percent) + direction).clamp(0, 100) as u8);
+                        }
+                    }
+                    "master" | "playerVolume" | "appLevel" => {
+                        let player = cmd != "master";
+                        let volume = if player {
+                            self.player_volume()
+                        } else {
+                            self.media.system_volume()
+                        };
+                        if let Some(v) = volume {
+                            self.volume_level(player, f32::from(v.percent) + direction as f32);
+                        }
+                    }
+                    _ => {}
+                }
+            } else if matches!(k, Key::Space | Key::Enter) {
+                let panel = self.panel.clone();
+                self.command(&cmd);
+                if self.pending_focus.is_none()
+                    && !panel.is_empty()
+                    && panel == self.panel
+                    && self.menu.is_none()
+                {
+                    self.pending_focus = Some(cmd);
+                }
+            }
+        }
+    }
+
+    pub fn input(&mut self, event: Event) -> bool {
+        if matches!(event, Event::Key(Key::Other(122), false, false)) {
+            self.toggle_fullscreen();
+            return true;
+        }
+        // A simulated game or paused preview must never dispatch input to
+        // the normal desktop, even if its previous hit list is still live.
+        if (self.game || self.suspended)
+            && !matches!(
+                event,
+                Event::BackdropUnavailable | Event::FullscreenUnavailable
+            )
+        {
+            let exit = if self.game { "stopGame" } else { "resume" };
+            if let Event::Access(hit, action) = &event {
+                return hit.action == exit && self.access(hit, action.clone());
+            }
+            if preview_exit(&event, exit, &mut self.preview_held) {
+                self.command(exit);
+                return true;
+            }
+            match event {
+                Event::Key(Key::Tab, false, _) => self.focus = Some(0),
+                Event::Down(..) | Event::Up(..) | Event::Cancel => self.focus = None,
+                Event::Move(x, y) if self.suspended => {
+                    let over = target(&self.actions, x, y).is_some();
+                    let changed =
+                        over != target(&self.actions, self.pointer.0, self.pointer.1).is_some();
+                    self.pointer = (x, y);
+                    return changed;
+                }
+                _ => return false,
+            }
+            return true;
+        }
+        match event {
+            Event::Access(hit, action) => return self.access(&hit, action),
+            Event::Move(x, y) => return self.move_pointer(x, y),
+            Event::Down(hit, x, y, previous) => {
+                self.pointer = (x, y);
+                if self.block_click.is_some_and(|until| Instant::now() < until) {
+                    return false;
+                }
+                self.block_click = None;
+                if !hit
+                    .as_ref()
+                    .is_some_and(|h| h.action == "mixCancel" || h.action.starts_with("mixForce:"))
+                {
+                    self.mixer_close = None;
+                }
+                self.opener = None;
+                self.pending_focus = None;
+                if let Some(h) = &hit
+                    && text_target(&h.action)
+                {
+                    self.focus_field(&h.action);
+                    return true;
+                }
+                if self.menu.as_ref().is_none_or(|(key, ..)| key != "text") && !self.save_field() {
+                    return true;
+                }
+                self.focus = None;
+                if !self.volume {
+                    self.pin_volume = false
+                }
+                let Some(hit) = hit else {
+                    if self.menu.take().is_none() {
+                        self.open("")
+                    }
+                    return true;
+                };
+                if hit.action == "inkSurface" {
+                    self.home.point(hit.rect, x, y, true)
+                }
+                self.widgets.grab(&hit.action);
+                self.adjust(&hit, x, y);
+                let widget_press = self
+                    .actions
+                    .get(..self.widget_hits)
+                    .is_some_and(|hits| hits.contains(&hit));
+                let drag = Drag::begin(self, &hit, x, y);
+                let minimize = drag.as_ref().is_some_and(|drag| {
+                    matches!(drag.source, Source::Launcher(id) if id > 0 && (previous == Some(id)
+                    || self.windows.iter().any(|w| w.id == id && sources::is_foreground(w))))
+                });
+                self.pressed = Some(Press {
+                    minimize,
+                    drag,
+                    widget_press,
+                    hold_cancelled: !widget_press,
+                    ripple_pending: !matches!(
+                        hit.action.as_str(),
+                        "prev" | "play" | "next" | "playerMute"
+                    ),
+                    hit,
+                    start: (x, y),
+                    last: (x, y),
+                    time: Instant::now(),
+                    dragged: false,
+                });
+            }
+            Event::Up(hit, x, y) => {
+                if let Some(p) = self.pressed.take() {
+                    if p.dragged {
+                        self.suppress_lens = true;
+                        let delay = if p.drag.is_some() { 120 } else { 150 };
+                        let now = Instant::now();
+                        self.block_click = Some(
+                            self.block_click
+                                .unwrap_or(now)
+                                .max(now + Duration::from_millis(delay)),
+                        );
+                        if let Some(drag) = &p.drag {
+                            self.dropped = drag.key(self);
+                            if let Source::Preview(id) = drag.source {
+                                self.tooltip = None;
+                                self.command(&format!("dropWindow:{id}"));
+                            } else if let Source::SamplePreview(name) = drag.source {
+                                self.tooltip = None;
+                                self.samples.place_preview(name, x, y);
+                            }
+                        }
+                    }
+                    self.widgets.command("wd:release");
+                    if mixer_id(&p.hit.action).is_some()
+                        || p.hit.action.starts_with("discord:volume:")
+                        || p.hit.action.starts_with("wd:range:")
+                        || matches!(
+                            p.hit.action.as_str(),
+                            "master" | "exampleLevel" | "brightness" | "playerVolume" | "appLevel"
+                        )
+                    {
+                        self.adjust(&p.hit, x, y);
+                    } else if p.hit.action == "seek" {
+                        self.adjust(&p.hit, x, y);
+                        if let Some(seconds) = self.home.seek_preview.take() {
+                            self.seek(seconds);
+                        }
+                    } else if !p.dragged
+                        && hit.as_ref().is_some_and(|h| h.action == p.hit.action)
+                        && (p.start.0 - x).hypot(p.start.1 - y) < 9.
+                    {
+                        if let Some(arg) = p.hit.action.strip_prefix("mixForce:") {
+                            self.confirm_mixer_close(arg);
+                        } else if p.minimize
+                            && let Some(id) = p.hit.action.strip_prefix("activate:")
+                        {
+                            self.command(&format!("min:{id}"))
+                        } else {
+                            self.command(&p.hit.action);
+                        }
+                    }
+                }
+            }
+            Event::Context(hit, x, y) => {
+                if let Some(index) = hit
+                    .as_ref()
+                    .and_then(|h| h.action.strip_prefix("notifyIcon:")?.parse().ok())
+                {
+                    self.use_notification_icon(index, true);
+                    return true;
+                }
+                self.opener = None;
+                self.focus = None;
+                self.pending_focus = None;
+                self.mixer_close = None;
+                if let Some(h) = &hit
+                    && text_target(&h.action)
+                {
+                    self.text_menu(&h.action, x, y);
+                    return true;
+                }
+                if hit
+                    .as_ref()
+                    .is_some_and(|h| h.action.starts_with("sample:"))
+                {
+                    return false;
+                }
+                self.tooltip = None;
+                if self.panel.is_empty()
+                    && self.menu.is_none()
+                    && hit.as_ref().is_some_and(|h| {
+                        self.actions
+                            .get(..self.widget_hits)
+                            .is_some_and(|hits| hits.contains(h))
+                    })
+                    && let Some(id) = self.widgets.at(x, y, self.size.0, self.size.1)
+                    && !(id == "quick"
+                        && hit
+                            .as_ref()
+                            .and_then(|h| self.launcher_name(&h.action))
+                            .is_some_and(|name| name.eq_ignore_ascii_case("Firefox")))
+                    && !self.bar.iter().any(|(_, r)| r.contains(x, y))
+                {
+                    self.command(&format!("wd:settings:{id}"))
+                } else {
+                    let key = match hit.map(|h| h.action).as_deref() {
+                        Some("start" | "power") => "power".into(),
+                        Some(s)
+                            if s.starts_with("activate:")
+                                || s.starts_with("launch:")
+                                || s.starts_with("demoTray:")
+                                || s.starts_with("trayApp:") =>
+                        {
+                            s.to_owned()
+                        }
+                        _ => self
+                            .bar
+                            .iter()
+                            .find(|(_, r)| r.contains(x, y))
+                            .map_or_else(|| "bar".into(), |(id, _)| format!("group:{id}")),
+                    };
+                    self.menu_scroll = 0.;
+                    self.focus = None;
+                    self.menu = Some((key, x, y))
+                }
+            }
+            Event::Middle(hit) => {
+                self.mixer_close = None;
+                if let Some(hit) = hit {
+                    let close = self.cfg.enabled("middle");
+                    if let Some(id) = hit.action.strip_prefix("sample:toggle:") {
+                        let op = if close { "close" } else { "show" };
+                        self.command(&format!("sample:{op}:{id}"));
+                    } else if let Some(id) = hit.action.strip_prefix("activate:")
+                        && close
+                    {
+                        self.command(&format!("closeApp:{id}"));
+                    } else if hit.action.starts_with("activate:")
+                        || hit.action.starts_with("launch:") && !close
+                    {
+                        self.command(&hit.action);
+                    }
+                }
+            }
+            Event::Wheel(delta, x, y) => {
+                self.move_pointer(x, y);
+                if self.menu.is_none() {
+                    self.wheel(delta)
+                } else {
+                    self.menu_scroll = (self.menu_scroll - delta * 35.).clamp(0., self.menu_limit);
+                }
+            }
+            Event::Text(c) if self.menu.is_none() => self.insert_char(c),
+            Event::Text(_) => return false,
+            Event::Caret(position, extend) => {
+                if self.menu.is_some() || self.field.is_empty() {
+                    return false;
+                }
+                self.draft.place(position, extend);
+            }
+            Event::Horizontal(delta, x, y) => {
+                if self.menu.is_some() || !self.panel.is_empty() {
+                    return false;
+                }
+                if self.panel_rect("apps").is_some_and(|r| r.contains(x, y))
+                    && !self.widgets.active()
+                {
+                    self.app_scroll = self
+                        .app_scroll
+                        .saturating_add_signed(delta.round() as isize);
+                } else {
+                    return self
+                        .widgets
+                        .wheel_horizontal(delta, x, y, self.size.0, self.size.1);
+                }
+            }
+            Event::Pan(dx, dy, x, y) => {
+                let Some(press) = self.pressed.as_ref() else {
+                    return false;
+                };
+                let eligible = if self.widgets.editing() {
+                    matches!(press.hit.action.as_str(), "wd:done" | "wd:arrange")
+                        || press.hit.action.starts_with("wd:restore:")
+                } else {
+                    // The initial row may already have scrolled out of the view.
+                    press.widget_press
+                };
+                if self.menu.is_some() || !self.panel.is_empty() || press.dragged || !eligible {
+                    return false;
+                }
+                if let Some(p) = self.pressed.as_mut() {
+                    p.hold_cancelled = true;
+                    p.drag = None;
+                }
+                self.widgets.pan(dx, dy, x, y, self.size.0, self.size.1);
+            }
+            Event::Key(k, ctrl, shift) => self.key(k, ctrl, shift),
+            Event::Cancel => {
+                self.home.seek_preview = None;
+                self.pressed = None;
+                self.widgets.command("wd:release");
+            }
+            Event::FullscreenUnavailable => {
+                self.fullscreen = false;
+                self.banner("Full screen unavailable. Press F11 to try again.");
+            }
+            Event::BackdropUnavailable => {
+                self.backdrop_available = false;
+                self.banner("Windows could not create the blur effect. Using tint only.");
+            }
+            Event::Tick => return false,
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_power_confirmation_requires_its_own_live_review_menu() {
+        for previous in [
+            None,
+            Some("power"),
+            Some("reviewPower:Lock"),
+            Some("cancelPower"),
+        ] {
+            assert_eq!(confirmed_power(previous, "Restart"), None);
+        }
+        assert_eq!(
+            confirmed_power(Some("reviewPower:unknown"), "unknown"),
+            None
+        );
+        assert_eq!(
+            confirmed_power(Some("reviewPower:Restart"), "Restart"),
+            Some(session::Action::Restart)
+        );
+    }
+
+    #[test]
+    fn tray_anchor_uses_transformed_button_center_and_outer_pill_edge() {
+        use glass_ui::view::Rect;
+        let mut hits = [
+            Hit {
+                action: "clockHome".into(),
+                rect: Rect::new(514., 32., 290., 55.),
+            },
+            Hit {
+                action: "hiddenIcons".into(),
+                rect: Rect::new(530.25, 37., 30., 45.),
+            },
+        ];
+        assert_eq!(tray_edge(&hits, true), Some((545.25, 59.5, 87.)));
+        assert_eq!(tray_edge(&hits, false), Some((545.25, 59.5, 32.)));
+        assert_eq!(tray_edge(&hits[..1], false), None);
+        hits[1].rect.x = 950.;
+        assert_eq!(tray_edge(&hits, true), None);
+    }
+
+    #[test]
+    #[ignore = "offscreen Glass notification panel and real read-only Explorer list"]
+    fn trial_pointer_notification_panel_is_themed_and_native_is_explicit() {
+        use glass_ui::view::{Application, Effect, View};
+        let mut d = Desktop::new();
+        d.cfg = crate::settings::Settings::default();
+        let draw = |d: &mut Desktop| {
+            let mut v = View::new(2560., 1440., (-1., -1.), true);
+            v.collect_access = true;
+            d.draw(&mut v);
+            v
+        };
+        draw(&mut d);
+        d.command("hiddenIcons");
+        assert_eq!(d.panel, "overflow");
+        let until = Instant::now() + Duration::from_secs(6);
+        while d.tray_buttons.pending() {
+            assert!(Instant::now() < until);
+            if let Some(status) = d.tray_buttons.poll() {
+                status.unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let v = draw(&mut d);
+        let count = d.tray_buttons.items().len();
+        assert!(count > 0 && !d.hidden_icons.pending());
+        assert_eq!(
+            d.actions
+                .iter()
+                .filter(|h| h.action.starts_with("notifyIcon:"))
+                .count(),
+            count
+        );
+        assert!(v.accessible.iter().any(|a| a.name == "Open Windows tray"));
+        let layer = v.layers.iter().find(|l| l.key == "panel:overflow").unwrap();
+        use glass_ui::view::Paint;
+        assert!(!layer.items.iter().any(|item| matches!(&item.paint,
+            Paint::Text { value,.. } if value == "Hidden icons" || value == "Open Windows tray"
+        )));
+        assert!(
+            layer
+                .items
+                .iter()
+                .any(|item| matches!(item.paint, Paint::WindowsMark))
+        );
+        let fallback = d
+            .actions
+            .iter()
+            .position(|h| h.action == "windowsTray")
+            .unwrap();
+        let cell = d.actions[fallback].rect;
+        assert!((cell.width - cell.height).abs() <= 1.);
+        assert!((layer.bounds.x + layer.bounds.width - cell.x - cell.width - 12.).abs() < 1.);
+        assert!((layer.bounds.y + layer.bounds.height - cell.y - cell.height - 12.).abs() < 1.);
+        assert!(
+            d.actions
+                .iter()
+                .filter(|h| h.action.starts_with("notifyIcon:"))
+                .all(|h| {
+                    let overlap = h.rect.intersection(cell);
+                    overlap.width <= 0. || overlap.height <= 0.
+                })
+        );
+        let Effect::Preview {
+            pivot_x,
+            pivot_y,
+            focus: None,
+            ..
+        } = layer.effect
+        else {
+            panic!()
+        };
+        let r = layer.bounds;
+        let (x, y, edge) = tray_edge(&d.actions, false).unwrap();
+        assert!((r.x + r.width * pivot_x - x).abs() < 0.01);
+        assert!((r.y + r.height * pivot_y - y).abs() < 0.01);
+        assert!((edge - r.y - r.height - 8.).abs() <= 0.51);
+        d.focus = Some(fallback);
+        let focused = draw(&mut d);
+        let hint = focused
+            .layers
+            .iter()
+            .find(|l| l.key == "tip:hint:windowsTray")
+            .unwrap();
+        assert!(hint.bounds.y + hint.bounds.height <= r.y);
+        assert!(hint.items.iter().any(
+            |item| matches!(&item.paint, Paint::Text { value, .. } if value == "Open Windows tray")
+        ));
+        d.focus = None;
+        for cmd in ["windowsTray", "notifyIcon:0"] {
+            let tile = d.actions.iter().find(|h| h.action == cmd).unwrap().rect;
+            let pointer = (tile.x + tile.width * 0.5, tile.y + tile.height * 0.5);
+            d.move_pointer(pointer.0, pointer.1);
+            let mut hover = View::new(2560., 1440., pointer, true);
+            hover.hits.clone_from(&d.actions);
+            d.draw_hint(&mut hover);
+            assert!(hover.layers.is_empty());
+            d.hover_at = Instant::now() - Duration::from_secs(1);
+            d.draw_hint(&mut hover);
+            assert!(
+                hover
+                    .layers
+                    .iter()
+                    .any(|l| l.key == format!("tip:hint:{cmd}"))
+            );
+        }
+        d.input(Event::Key(Key::Escape, false, false));
+        assert!(d.panel.is_empty() && d.tray_buttons.items().is_empty());
+        assert!(!d.hidden_icons.pending());
+    }
+
+    #[test]
+    #[ignore = "offscreen desktop with Windows text metrics"]
+    fn trial_pointer_tray_hint_dismissal_ends_on_leave() {
+        use glass_ui::view::{Rect, View};
+        let mut d = Desktop::new();
+        let mut v = View::new(800., 600., (510., 570.), false);
+        v.hit(Rect::new(500., 550., 24., 40.), "hiddenIcons");
+        d.actions.clone_from(&v.hits);
+        d.move_pointer(510., 570.);
+        d.tray_hint_dismissed = true;
+        d.hover_at = Instant::now() - Duration::from_secs(1);
+        d.move_pointer(512., 570.);
+        d.draw_hint(&mut v);
+        assert!(v.layers.is_empty());
+        d.move_pointer(530., 570.);
+        d.move_pointer(510., 570.);
+        assert!(!d.tray_hint_dismissed);
+        d.hover_at = Instant::now() - Duration::from_secs(1);
+        d.draw_hint(&mut v);
+        assert!(v.layers.iter().any(|l| l.key == "tip:hint:hiddenIcons"));
+    }
+
+    #[test]
+    #[ignore = "offscreen settings using local Windows services"]
+    fn trial_pointer_removal_review_cancels_and_rejects_stale_confirmation() {
+        use glass_ui::view::{Application, View};
+        let mut d = Desktop::new();
+        d.command("settings:General");
+        d.review_removal = true;
+        let mut v = View::new(1920., 1080., (-1., -1.), false);
+        d.draw(&mut v);
+        assert!(d.actions.iter().any(|h| h.action == "cancelRemoval"));
+        assert!(d.actions.iter().any(|h| h.action == "confirmRemoval"));
+        d.input(Event::Key(Key::Escape, false, false));
+        assert!(!d.review_removal);
+        d.command("confirmRemoval");
+        assert!(!d.quit);
+        d.review_removal = true;
+        d.command("cancelRemoval");
+        assert!(!d.review_removal && !d.quit);
+        d.review_removal = true;
+        d.open("");
+        assert!(!d.review_removal && !d.quit);
+    }
+
+    #[test]
+    #[ignore = "offscreen account navigation without authentication"]
+    fn trial_account_setup_rejects_bad_edits_and_waits_for_an_id() {
+        let mut d = Desktop::new();
+        d.cfg = crate::settings::Settings::default();
+        d.command("settings:Weather and accounts");
+        d.command("discord:connect");
+        assert_eq!(d.panel, "settings");
+        assert!(!d.discord.snapshot().connecting && !d.cfg.enabled("discordLink"));
+        d.command("accounts:library");
+        assert_eq!(d.panel, "player");
+        assert_eq!(d.player.submit(), Some("connect"));
+        assert!(d.query.is_empty() && !d.player.spotify.busy());
+        d.command("settings:Weather and accounts");
+        for (key, id) in [
+            ("discordApp", "123456789012345678"),
+            ("spotifyApp", "abcdef0123456789abcdef0123456789"),
+        ] {
+            d.cfg.set_text(key, id);
+            d.focus_field(&format!("edit:{key}"));
+            d.draft.begin("invalid ID");
+            assert!(!d.save_field());
+            assert_eq!(d.cfg.text(key), id);
+        }
+        d.open("player");
+        d.command("music:setup");
+        assert_eq!(d.query, d.cfg.text("spotifyApp"));
+        assert!(!d.player.spotify.busy());
+    }
+
+    #[test]
+    #[ignore = "offscreen Discord settings with Windows text metrics"]
+    fn trial_discord_unlink_only_works_in_settings_and_is_searchable() {
+        use glass_ui::view::{Application, View};
+        let mut d = Desktop::new();
+        d.cfg = crate::settings::Settings::default();
+        assert!(!d.cfg.enabled("discordLink"));
+        d.cfg.set_text("discordApp", "123456789012345678");
+        d.cfg.toggle("discordLink");
+        d.open("discord");
+        d.command("discord:unlink");
+        assert!(d.cfg.enabled("discordLink"));
+        d.command("settings:Weather and accounts");
+        d.query = "unlink discord".into();
+        let mut view = View::new(1920., 1080., (-1., -1.), false);
+        d.draw(&mut view);
+        assert!(d.actions.iter().any(|hit| hit.action == "discord:unlink"));
+        d.command("discord:unlink");
+        assert!(!d.cfg.enabled("discordLink"));
+        assert!(d.cfg.pill_active("discord"));
+        assert_eq!(d.panel, "settings");
+        d.query.clear();
+        let mut view = View::new(1920., 1080., (-1., -1.), false);
+        d.draw(&mut view);
+        assert!(d.actions.iter().any(|hit| hit.action == "discord:connect"));
+        assert!(!d.actions.iter().any(|hit| hit.action == "discord:unlink"));
+    }
+
+    #[test]
+    #[ignore = "offscreen settings using local Windows services"]
+    fn trial_pointer_settings_search_uses_real_controls_and_keeps_the_original_page() {
+        use glass_ui::view::{Application, Role, View};
+        let mut d = Desktop::new();
+        d.cfg = crate::settings::Settings::default();
+        let draw = |d: &mut Desktop| {
+            let mut v = View::new(1920., 1080., (-1., -1.), false);
+            v.collect_access = true;
+            d.draw(&mut v);
+            v
+        };
+        d.command("settings:Bar");
+        let page = d.page;
+        let v = draw(&mut d);
+        assert!(
+            v.accessible
+                .iter()
+                .any(|a| a.focused && a.role == Role::Edit && a.name == "Search settings")
+        );
+        d.scroll = d.max_scroll;
+        for c in "spotify controls".chars() {
+            d.input(Event::Text(c));
+        }
+        let v = draw(&mut d);
+        assert_eq!(d.scroll, 0.);
+        assert!(v.accessible.iter().any(|a| a.role == Role::Toggle
+            && a.name == "Spotify controls"
+            && a.hit.action == "toggle:spotify"));
+        d.input(Event::Key(Key::Tab, false, false));
+        draw(&mut d);
+        assert_eq!(d.actions[d.focus.unwrap()].action, "toggle:spotify");
+        let before = d.cfg.enabled("spotify");
+        d.input(Event::Key(Key::Enter, false, false));
+        draw(&mut d);
+        assert_ne!(d.cfg.enabled("spotify"), before);
+        d.input(Event::Key(Key::Other(70), true, false));
+        draw(&mut d);
+        assert_eq!(d.draft.selected(), "spotify controls");
+        d.input(Event::Key(Key::Escape, false, false));
+        draw(&mut d);
+        assert!(d.query.is_empty());
+        assert_eq!(d.page, page);
+        assert_eq!(d.panel, "settings");
+        assert_eq!(d.actions[d.focus.unwrap()].action, "query");
+        d.input(Event::Key(Key::Escape, false, false));
+        assert!(d.panel.is_empty());
+    }
+
+    #[test]
+    #[ignore = "offscreen desktop input and layout using local Windows services"]
+    fn trial_pointer_panels_use_their_own_pill_without_returning_keyboard_focus() {
+        use glass_ui::view::{Application, Effect, View};
+        let mut desktop = Desktop::new();
+        desktop.cfg = crate::settings::Settings::default();
+        if desktop.cfg.enabled("floating") {
+            desktop.cfg.toggle("floating");
+        }
+        let draw = |d: &mut Desktop| {
+            let mut view = View::new(2560., 1440., (-1., -1.), false);
+            d.draw(&mut view);
+            view
+        };
+        for (action, owner) in [
+            ("start", "apps"),
+            ("clockHome", "status"),
+            ("player", "pill"),
+            ("quick", "status"),
+            ("widget:network", "network"),
+        ] {
+            draw(&mut desktop);
+            let hit = desktop
+                .actions
+                .iter()
+                .rev()
+                .find(|h| h.action == action)
+                .unwrap_or_else(|| panic!("missing {action}"))
+                .clone();
+            let (x, y) = (hit.rect.x + 2., hit.rect.y + 2.);
+            desktop.input(Event::Down(Some(hit.clone()), x, y, None));
+            desktop.input(Event::Up(Some(hit), x, y));
+            let opened = draw(&mut desktop);
+            let panel = opened
+                .layers
+                .iter()
+                .find(|l| l.key.starts_with("panel:"))
+                .unwrap_or_else(|| panic!("panel missing for {action}"));
+            let pill = desktop.panel_rect(owner).unwrap();
+            if action == "player" {
+                assert_eq!(panel.key, "panel:player");
+                assert!(desktop.actions.iter().any(|h| h.action == "music:library"));
+                assert!(
+                    !desktop
+                        .actions
+                        .iter()
+                        .skip(desktop.focus_base)
+                        .any(|h| h.action.starts_with("home") || h.action == "clockHome")
+                );
+            }
+            if action.starts_with("widget:") {
+                assert!(
+                    (panel.bounds.x + panel.bounds.width / 2. - pill.x - pill.width / 2.).abs()
+                        <= 1.
+                );
+            } else {
+                assert!(matches!(panel.effect, Effect::Attached { anchor } if anchor == pill));
+            }
+            desktop.open("");
+            assert!(
+                !draw(&mut desktop)
+                    .layers
+                    .iter()
+                    .any(|l| l.key == "keyboard-focus")
+            );
+        }
+        desktop.focus = desktop.actions.iter().position(|h| h.action == "start");
+        assert!(desktop.focus.is_some());
+        desktop.command("start");
+        desktop.open("");
+        assert!(
+            draw(&mut desktop)
+                .layers
+                .iter()
+                .any(|l| l.key == "keyboard-focus")
+        );
+    }
+    #[test]
+    fn preview_mixer_and_live_session_ids_never_alias() {
+        assert_eq!(mixer_id("mixLevel:3"), Some(MixerTarget::Session(3)));
+        assert_eq!(mixer_id("exampleMixLevel:3"), Some(MixerTarget::Example(3)));
+        assert_eq!(mixer_id("mixMute:3"), None);
+        assert_eq!(mixer_id("mixLevel:3:1"), None);
+    }
+
+    #[test]
+    fn pill_and_flyout_wheel_never_select_the_system_endpoint() {
+        for status in [true, false] {
+            assert_eq!(
+                wheel_target(true, false, status),
+                Some(VolumeTarget::Player)
+            );
+            assert_eq!(
+                wheel_target(false, true, status),
+                Some(VolumeTarget::Player)
+            );
+        }
+        assert_eq!(wheel_target(false, false, true), Some(VolumeTarget::System));
+        assert_eq!(wheel_target(false, false, false), None);
+    }
+    #[test]
+    fn preview_never_routes_live_commands_and_requires_a_matching_release() {
+        let mut held = false;
+        let hit = |action: &str| {
+            Some(Hit {
+                action: action.into(),
+                rect: glass_ui::view::Rect::new(0., 0., 90., 42.),
+            })
+        };
+        for event in [
+            Event::Key(Key::Space, true, false),
+            Event::Key(Key::Delete, false, false),
+            Event::Wheel(1., 0., 0.),
+            Event::Middle(hit("activate:123")),
+            Event::Down(hit("activate:123"), 0., 0., None),
+            Event::Up(hit("stopGame"), 0., 0.),
+            Event::Down(hit("stopGame"), 0., 0., None),
+            Event::Cancel,
+            Event::Up(hit("stopGame"), 0., 0.),
+        ] {
+            assert!(!preview_exit(&event, "stopGame", &mut held));
+        }
+        assert!(!preview_exit(
+            &Event::Down(hit("resume"), 0., 0., None),
+            "resume",
+            &mut held
+        ));
+        assert!(preview_exit(
+            &Event::Up(hit("resume"), 0., 0.),
+            "resume",
+            &mut held
+        ));
+        assert!(preview_exit(
+            &Event::Key(Key::Escape, false, false),
+            "stopGame",
+            &mut held
+        ));
+    }
+
+    #[test]
+    fn widget_commands_never_submit_a_field_instead() {
+        for input in [
+            "wd:input",
+            "wd:news:address",
+            "home:task",
+            "edit:themeCity",
+            "home:event:2026-01-01",
+        ] {
+            assert!(text_target(input));
+        }
+        for button in [
+            "wd:news:load",
+            "wd:pin:Editor",
+            "wd:news:relay",
+            "wd:close",
+            "home:stop",
+        ] {
+            assert!(!text_target(button));
+        }
+    }
+
+    #[test]
+    fn keyboard_skips_inert_regions_and_wraps_both_ways() {
+        let hits = ["inside", "speaker", "volumeInside", "playerVolume"].map(|action| Hit {
+            rect: glass_ui::view::Rect::new(0., 0., 20., 20.),
+            action: action.into(),
+        });
+        assert_eq!(next_focus(&hits, None, false), Some(1));
+        assert_eq!(next_focus(&hits, Some(1), true), Some(3));
+        assert_eq!(next_focus(&hits, Some(3), false), Some(1));
+        assert_eq!(next_focus(&hits[..1], None, true), None);
+        assert_eq!(next_focus(&[], None, false), None);
+    }
+
+    #[test]
+    fn repinning_restores_a_hidden_window_even_if_catalogue_case_differs() {
+        let mut pins = Pins {
+            hidden: vec!["firefox".into()],
+            ..Default::default()
+        };
+        pins.toggle_bar("Firefox");
+        assert_eq!(pins.bar, ["Firefox"]);
+        assert!(pins.hidden.is_empty());
+        pins.toggle_bar("firefox");
+        assert!(pins.bar.is_empty());
+    }
+
+    #[test]
+    fn seek_clamps_to_the_current_track() {
+        assert_eq!(seek_position(-1., 180), Some(0));
+        assert_eq!(seek_position(0.5, 181), Some(91));
+        assert_eq!(seek_position(1.8, 180), Some(180));
+        assert_eq!(seek_position(0.5, 0), None);
+        assert_eq!(seek_position(f32::NAN, 180), None);
+    }
+    #[test]
+    fn hide_policy_honours_maximized_windows() {
+        assert!(!auto_hide("Never", true));
+        assert!(!auto_hide("When in the way", false));
+        assert!(auto_hide("When in the way", true));
+        assert!(auto_hide("Always", false));
+    }
+    #[test]
+    fn range_can_name_an_individual_pill() {
+        assert_eq!(
+            range("range:0:100:opacity:memory"),
+            Some((0, 100, "opacity:memory"))
+        );
+        assert!(range("range:foo:2:x").is_none());
+    }
+}

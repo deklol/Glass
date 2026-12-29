@@ -1,0 +1,1789 @@
+mod apps;
+mod host;
+pub(crate) use apps::AppNames;
+pub(crate) mod samples;
+mod wallpaper;
+
+use self::wallpaper::Wallpapers;
+use crate::{
+    bar,
+    gaming::Gaming,
+    hardware::Monitor,
+    panels::{self, home::Home, player::Player},
+    settings::{Settings, Writer},
+    widgets::Widgets,
+};
+use glass_platform::{
+    catalog,
+    gaming::Detector,
+    hardware::{Hardware, Reading},
+    sources::{self, LocalTime, Media, Sources, Stats, Track, Window},
+};
+use glass_ui::view::{Application, Event, Hit, Rect, View};
+use serde::{Deserialize, Serialize};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+struct Sample {
+    codex_running: bool,
+    collected: Instant,
+    stats: Stats,
+    hardware: Option<HardwareSample>,
+}
+
+enum Request {
+    All,
+    Windows,
+}
+
+struct HardwareSample {
+    collected: Instant,
+    session: u64,
+    reading: Reading,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Watch {
+    meters: sources::MeterDemand,
+    codex: bool,
+    gaming: bool,
+    hardware: bool,
+    game_session: u64,
+    hardware_session: u64,
+}
+
+impl Watch {
+    fn update(&mut self, cfg: &Settings, panel: &str) -> bool {
+        let details = panel.strip_prefix("widget:").unwrap_or(panel);
+        let active = |id: &str| details == id || cfg.pill_active(id);
+        let hardware = active("hardware");
+        let codex = active("chatgpt") || active("ai");
+        let meters = sources::MeterDemand {
+            cpu: hardware || active("cpu"),
+            memory: active("memory"),
+            disk: active("disk"),
+            network: active("network") || active("status"),
+        };
+        let changed = self.configure(cfg.enabled("game"), hardware)
+            || self.codex != codex
+            || self.meters != meters;
+        self.codex = codex;
+        self.meters = meters;
+        changed
+    }
+
+    fn configure(&mut self, gaming: bool, hardware: bool) -> bool {
+        if self.gaming == gaming && self.hardware == hardware {
+            return false;
+        }
+        self.game_session = self
+            .game_session
+            .wrapping_add(u64::from(self.gaming != gaming));
+        self.hardware_session = self
+            .hardware_session
+            .wrapping_add(u64::from(self.hardware != hardware));
+        self.gaming = gaming;
+        self.hardware = hardware;
+        true
+    }
+
+    fn accepts(self, sample: &HardwareSample) -> bool {
+        self.hardware && self.hardware_session == sample.session
+    }
+}
+
+#[derive(Default)]
+struct Observations {
+    // The bounded channel only wakes the sampler. A queued wakeup always
+    // picks up the latest settings, even after a rapid off/on sequence.
+    requested: Mutex<Watch>,
+    latest: Mutex<Option<Sample>>,
+    windows: Mutex<Option<Vec<Window>>>,
+    game: AtomicU64,
+}
+
+impl Observations {
+    fn publish_game(&self, watch: Watch, active: bool) {
+        // Publish the detection and its session in the same atomic write.
+        let value = (watch.game_session << 1) | u64::from(watch.gaming && active);
+        self.game.store(value, Ordering::Release);
+    }
+
+    fn game_active(&self, watch: Watch) -> bool {
+        watch.gaming && self.game.load(Ordering::Acquire) == ((watch.game_session << 1) | 1)
+    }
+
+    fn publish(&self, sample: Sample) {
+        *self.latest.lock().unwrap_or_else(|err| err.into_inner()) = Some(sample);
+    }
+
+    fn publish_windows(&self, windows: Vec<Window>) {
+        // Release the old titles after unlocking the slot.
+        let old = self
+            .windows
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .replace(windows);
+        drop(old);
+    }
+
+    fn take(&self) -> Option<Sample> {
+        self.latest.try_lock().ok()?.take()
+    }
+}
+
+struct Observer {
+    ask: SyncSender<Request>,
+    refresh_until: Option<Instant>,
+    observations: Arc<Observations>,
+    catalog: Option<Receiver<catalog::Discovery>>,
+    due: Instant,
+    watch: Watch,
+}
+
+impl Observer {
+    fn new(cfg: &Settings, pins: &[String], widgets: &Widgets) -> Self {
+        let (list, catalog) = sync_channel(1);
+        let size = cfg.number("iconSize") as f32 * cfg.number("scale") as f32 / 100.;
+        let mut pins = pins
+            .iter()
+            .take(catalog::Discovery::PIN_LIMIT)
+            .map(|name| (name.clone(), size))
+            .collect::<Vec<_>>();
+        widgets.prepare_dock(&mut pins);
+        let saved = cfg.extra("localApps").cloned().unwrap_or_default();
+        let _ = thread::Builder::new()
+            .name("Glass catalogue".into())
+            .spawn(move || {
+                let _ = list.send(catalog::Discovery::load(&saved, &pins));
+            });
+        let (ask, requests) = sync_channel(1);
+        let observations = Arc::new(Observations::default());
+        let publish = observations.clone();
+        let _ = thread::Builder::new()
+            .name("Glass observations".into())
+            .spawn(move || {
+                let mut counters = Sources::default();
+                let mut tasks = sources::TaskList::default();
+                let mut hardware = None;
+                let mut detector = Detector::default();
+                let mut codex = glass_platform::codex::DesktopProcess::default();
+                let mut watch = Watch::default();
+                loop {
+                    // A minimised preview has no timer. Continue publishing just
+                    // fullscreen visibility without collecting windows or sensors.
+                    let request = if watch.gaming {
+                        match requests.recv_timeout(Duration::from_millis(500)) {
+                            Ok(request) => Some(request),
+                            Err(RecvTimeoutError::Disconnected) => break,
+                            Err(RecvTimeoutError::Timeout) => None,
+                        }
+                    } else {
+                        let Ok(request) = requests.recv() else { break };
+                        Some(request)
+                    };
+                    let next = *publish
+                        .requested
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner());
+                    if watch.game_session != next.game_session {
+                        detector = Detector::default();
+                    }
+                    if watch.hardware_session != next.hardware_session {
+                        hardware = None;
+                    }
+                    if watch.codex && !next.codex {
+                        codex = Default::default();
+                    }
+                    watch = next;
+                    publish.publish_game(watch, detector.sample(watch.gaming));
+                    let Some(request) = request else { continue };
+                    publish.publish_windows(tasks.windows());
+                    if matches!(request, Request::Windows) {
+                        continue;
+                    }
+                    let stats = counters.sample(watch.meters);
+                    let collected = Instant::now();
+                    let reading = watch.hardware.then(|| {
+                        let reading = hardware.get_or_insert_with(Hardware::default).sample();
+                        HardwareSample {
+                            collected: Instant::now(),
+                            session: watch.hardware_session,
+                            reading,
+                        }
+                    });
+                    publish.publish(Sample {
+                        codex_running: watch.codex && codex.running(),
+                        collected,
+                        stats,
+                        hardware: reading,
+                    });
+                }
+            });
+        let now = Instant::now();
+        let mut observer = Self {
+            ask,
+            refresh_until: None,
+            watch: Watch::default(),
+            observations,
+            catalog: Some(catalog),
+            due: now,
+        };
+        observer.update(cfg, "", now);
+        observer
+    }
+
+    fn take_window_changes(&mut self, current: &[Window]) -> Option<Vec<Window>> {
+        let next = self.observations.windows.try_lock().ok()?.take()?;
+        // An identical reply still completes the switcher's fast polling burst.
+        // Compare after releasing the lock, including placement and Z order.
+        self.refresh_until = None;
+        (next != current).then_some(next)
+    }
+
+    fn update(&mut self, cfg: &Settings, panel: &str, now: Instant) {
+        if self.watch.update(cfg, panel) {
+            *self
+                .observations
+                .requested
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()) = self.watch;
+            self.due = now;
+        }
+        if now >= self.due {
+            match self.ask.try_send(Request::All) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => return,
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    self.observations.publish_game(self.watch, false)
+                }
+            }
+            let fast = self.watch.gaming || panel == "hardware" || panel.starts_with("widget:");
+            self.due = now + Duration::from_secs(if fast { 1 } else { 2 });
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pins {
+    pub bar: Vec<String>,
+    pub start: Vec<String>,
+    pub recent: Vec<String>,
+    pub hidden: Vec<String>,
+    pub tray: Vec<String>,
+}
+
+impl Pins {
+    fn references(&self, name: &str) -> bool {
+        [&self.bar, &self.start, &self.recent, &self.tray]
+            .into_iter()
+            .flatten()
+            .any(|item| item.eq_ignore_ascii_case(name))
+    }
+}
+
+#[test]
+fn every_saved_launch_reference_keeps_the_file_identity() {
+    let pins = Pins {
+        bar: vec!["Bar".into()],
+        start: vec!["Start".into()],
+        recent: vec!["Recent".into()],
+        tray: vec!["Tray".into()],
+        hidden: vec!["Hidden".into()],
+    };
+    assert!(
+        ["bar", "start", "recent", "tray"]
+            .iter()
+            .all(|name| pins.references(name))
+    );
+    assert!(!pins.references("hidden"));
+}
+
+pub struct Press {
+    pub hit: Hit,
+    pub start: (f32, f32),
+    pub last: (f32, f32),
+    pub time: Instant,
+    pub dragged: bool,
+    pub ripple_pending: bool,
+    pub drag: Option<crate::drag::Drag>,
+    pub widget_press: bool,
+    pub hold_cancelled: bool,
+    pub minimize: bool,
+}
+
+type Picture = Arc<[u8]>;
+
+pub struct Shot {
+    pub image: Picture,
+    pub from: Rect,
+    pub started: Instant,
+    pub expires: Instant,
+}
+
+pub struct Desktop {
+    pub cfg: Settings,
+    pub backdrop_available: bool,
+    pub widgets: Widgets,
+    pub samples: samples::Samples,
+    pub example_mix: panels::mixer::ExampleMix,
+    pub chatgpt: panels::chatgpt::State,
+    pub(crate) insights: crate::insights::Insights,
+    pub discord: glass_platform::discord::Voice,
+    pub codex_running: bool,
+    pub(crate) settings_search: crate::panels::preferences::Search,
+    pub(crate) sign_in: glass_platform::startup::Startup,
+    pub(crate) review_removal: bool,
+    pub(crate) mixer_close: Option<panels::mixer::ClosePrompt>,
+    pub home: Home,
+    pub(crate) clip_history: Option<Box<panels::history::History>>,
+    pub player: Player,
+    pub monitor: Monitor,
+    pub gaming: Gaming,
+    pub game_active: bool,
+    pub pins: Pins,
+    pub windows: Vec<Window>,
+    closed_launchers: Vec<isize>,
+    pub(crate) hidden_icons: glass_platform::guardian::tray::HiddenIcons,
+    pub(crate) tray_hint_dismissed: bool,
+    pub(crate) tray_motion: Option<f32>,
+    pub(crate) tray_buttons: glass_platform::guardian::tray::TrayButtons,
+    pub(crate) close_requests: sources::CloseRequests,
+    pub apps: AppNames,
+    pub stats: Stats,
+    pub sampled_at: Option<Instant>,
+    pub history: [Vec<f32>; 3],
+    pub time: LocalTime,
+    pub startup: Instant,
+    pub media: Media,
+    pub local: glass_platform::files::LocalPlayer,
+    pub wallpaper: Option<Picture>,
+    pub custom_picture: bool,
+    pub brightness: u8,
+    pub night: bool,
+    pub devices: panels::quick::Devices,
+    wallpapers: Wallpapers,
+    pub meter: Option<(u8, Instant)>,
+    pub shot: Option<Shot>,
+    pub panel_bounds: Option<Rect>,
+    pub layout: Option<(Rect, glass_ui::view::Effect, f32)>,
+    pub panel_zoom: f32,
+    pub page_revision: u64,
+    pub tip_bounds: Option<Rect>,
+    pub track: Option<Track>,
+    pub pulse_visible: bool,
+    pub media_pulse: bar::AudioPulse,
+    pub panel: String,
+    pub page: usize,
+    pub scroll: f32,
+    pub nav_scroll: f32,
+    pub app_scroll: usize,
+    pub max_scroll: f32,
+    pub query: String,
+    pub selected: usize,
+    pub edit: String,
+    pub draft: crate::settings::Draft,
+    pub field: String,
+    pub hint_due: bool,
+    pub bar: Vec<(String, Rect)>,
+    pub pointer: (f32, f32),
+    pub suppress_lens: bool,
+    pub size: (f32, f32),
+    pub pressed: Option<Press>,
+    pub actions: Vec<Hit>,
+    pub focus: Option<usize>,
+    pub focus_base: usize,
+    pub pending_focus: Option<String>,
+    pub widget_hits: usize,
+    pub menu: Option<(String, f32, f32)>,
+    pub menu_scroll: f32,
+    pub menu_limit: f32,
+    pub custom_icons: std::collections::BTreeMap<String, Picture>,
+    pub dropped: Option<String>,
+    pub block_click: Option<Instant>,
+    pub opener: Option<String>,
+    pub panel_source: Option<&'static str>,
+    pub hover: String,
+    pub hover_at: Instant,
+    pub tooltip: Option<isize>,
+    pub tip_page: usize,
+    pub volume: bool,
+    pub pin_volume: bool,
+    pub volume_dismissed: bool,
+    pub hidden: bool,
+    pub last_seen: Instant,
+    pub replay_at: Option<Instant>,
+    pub hop: Option<(isize, u64, glass_ui::motion::Hop)>,
+    pub reveal_x: Option<f32>,
+    pub game: bool,
+    pub fullscreen: bool,
+    pub overlay: bool,
+    pub display: Option<glass_platform::Display>,
+    pub toast: Option<(&'static str, String, Instant)>,
+    pub alerts: glass_platform::alerts::Alerts,
+    pub notice: Option<(String, Instant)>,
+    pub quit: bool,
+    pub suspended: bool,
+    pub preview_held: bool,
+    pub changed: bool,
+    writer: Writer,
+    pub(crate) writable: bool,
+    pub(crate) reduced_motion: bool,
+    observer: Observer,
+}
+
+impl Desktop {
+    pub fn new() -> Self {
+        let settings = Settings::load();
+        let writable = settings.is_ok();
+        let cfg = settings.unwrap_or_else(|_| {
+            // An unreadable preference must not silently take over a shortcut.
+            let mut fallback = Settings::default();
+            if fallback.enabled("altKey") {
+                fallback.toggle("altKey");
+            }
+            fallback
+        });
+        glass_platform::diagnostics::record("settings.load", i64::from(writable));
+        let mut widgets = Widgets::default();
+        let mut home = Home::default();
+        let mut gaming = Gaming::default();
+        if let Some(value) = cfg.extra("gaming") {
+            gaming.restore(value);
+        }
+        if let Some(values) = cfg.extra("desktops") {
+            widgets.restore(values)
+        }
+        widgets.initialise_dock(glass_platform::guardian::supervised_desktop());
+        if let Some(news) = cfg.extra("news") {
+            widgets.restore_news(news);
+        }
+        if !writable {
+            widgets.set_read_only();
+        } else if let Some(folder) = glass_platform::settings_folder() {
+            widgets.open_news_photos(folder);
+        }
+        if let Some(values) = cfg.extra("home") {
+            home.restore(values)
+        }
+        home.set_agenda(widgets.agenda());
+        let pins: Pins = cfg
+            .extra("home")
+            .and_then(|v| v.get("launcher"))
+            .or(glass_platform::diagnostics::trial_pins())
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let now = Instant::now();
+        Self {
+            observer: Observer::new(&cfg, &pins.bar, &widgets),
+            example_mix: panels::mixer::ExampleMix::restore(cfg.extra("home")),
+            chatgpt: Default::default(),
+            insights: Default::default(),
+            discord: Default::default(),
+            codex_running: false,
+            settings_search: Default::default(),
+            sign_in: Default::default(),
+            review_removal: false,
+            mixer_close: None,
+            player: Player::restore(cfg.extra("player")),
+            monitor: Monitor::default(),
+            gaming,
+            game_active: false,
+            wallpapers: Wallpapers::default(),
+            meter: None,
+            shot: None,
+            panel_bounds: None,
+            layout: None,
+            panel_zoom: 1.,
+            page_revision: 0,
+            tip_bounds: None,
+            cfg,
+            backdrop_available: true,
+            widgets,
+            samples: Default::default(),
+            home,
+            clip_history: None,
+            pins,
+            local: Default::default(),
+            wallpaper: None,
+            custom_picture: false,
+            brightness: 84,
+            night: false,
+            devices: Default::default(),
+            windows: Vec::new(),
+            closed_launchers: Vec::new(),
+            hidden_icons: Default::default(),
+            tray_hint_dismissed: false,
+            tray_motion: None,
+            tray_buttons: Default::default(),
+            close_requests: Default::default(),
+            apps: Default::default(),
+            stats: Stats::default(),
+            sampled_at: None,
+            history: Default::default(),
+            time: sources::local_time(),
+            startup: now,
+            media: Media::default(),
+            track: None,
+            pulse_visible: false,
+            media_pulse: bar::AudioPulse::default(),
+            panel: String::new(),
+            page: 0,
+            scroll: 0.,
+            nav_scroll: 0.,
+            app_scroll: 0,
+            max_scroll: 0.,
+            query: String::new(),
+            selected: 0,
+            edit: String::new(),
+            draft: Default::default(),
+            field: String::new(),
+            hint_due: false,
+            bar: Vec::new(),
+            pointer: (-1., -1.),
+            suppress_lens: false,
+            size: (0., 0.),
+            pressed: None,
+            actions: Vec::new(),
+            focus: None,
+            focus_base: 0,
+            pending_focus: None,
+            widget_hits: 0,
+            menu: None,
+            menu_scroll: 0.,
+            menu_limit: 0.,
+            custom_icons: Default::default(),
+            dropped: None,
+            block_click: None,
+            opener: None,
+            panel_source: None,
+            hover: String::new(),
+            hover_at: now,
+            tooltip: None,
+            tip_page: 0,
+            volume: false,
+            pin_volume: false,
+            volume_dismissed: false,
+            hidden: false,
+            last_seen: now,
+            replay_at: None,
+            hop: None,
+            reveal_x: None,
+            game: false,
+            toast: None,
+            alerts: Default::default(),
+            notice: (!writable).then(|| {
+                (
+                    "Settings could not be read. Saving is disabled.".into(),
+                    now + Duration::from_secs(10),
+                )
+            }),
+            quit: false,
+            suspended: false,
+            preview_held: false,
+            changed: false,
+            fullscreen: false,
+            overlay: glass_platform::guardian::supervised_desktop(),
+            display: None,
+            writer: Writer::default(),
+            writable,
+            reduced_motion: false,
+        }
+    }
+
+    pub fn banner(&mut self, text: impl Into<String>) {
+        self.notice = Some((text.into(), Instant::now() + Duration::from_secs(3)));
+    }
+
+    pub fn notify(&mut self, title: &'static str, text: &str) {
+        if title == "Windows" {
+            self.home
+                .windows_alert_with_icon(text, self.alerts.take_icon());
+        } else {
+            self.home.notify_from(title, text);
+        }
+        self.hidden = false;
+        self.last_seen = Instant::now();
+        if self.cfg.enabled("inPill") && !self.cfg.enabled("quiet") {
+            self.toast = Some((
+                title,
+                text.to_owned(),
+                Instant::now() + Duration::from_secs(self.cfg.number("seconds") as u64),
+            ));
+        } else {
+            self.banner(text)
+        }
+    }
+
+    pub fn stop_alerts(&mut self) {
+        self.alerts.disable();
+        self.home.clear_windows_alerts();
+        self.toast.take_if(|(title, ..)| *title == "Windows");
+        self.notice
+            .take_if(|(text, _)| text.starts_with("New notification · "));
+    }
+
+    fn poll_alerts(&mut self) -> bool {
+        use glass_platform::alerts::Status;
+        let before = self.alerts.status();
+        if before == Status::Off {
+            return false;
+        }
+        match self.alerts.poll() {
+            Err(reason) => {
+                self.stop_alerts();
+                self.banner(reason);
+            }
+            Ok(Some(name)) => self.notify("Windows", &format!("New notification · {name}")),
+            Ok(None) if self.alerts.status() == before => return false,
+            Ok(None) if self.alerts.status() == Status::Listening => {
+                self.banner("Windows alerts on for this session")
+            }
+            Ok(None) => self.stop_alerts(),
+        }
+        true
+    }
+
+    fn persist(&mut self) -> std::io::Result<()> {
+        if !self.writable {
+            return Ok(());
+        }
+        self.writer.check()?;
+        if let Some(news) = self.widgets.take_news_save() {
+            self.cfg.set_extra("news", news);
+            self.changed = true;
+        }
+        if !self.changed {
+            return Ok(());
+        }
+        let mut home = self.home.save();
+        home["launcher"] = serde_json::json!(&self.pins);
+        home["trayVolume"] = self.example_mix.save();
+        self.cfg.set_extra("home", home);
+        self.cfg.set_extra("gaming", self.gaming.save());
+        self.cfg.set_extra("player", self.player.save());
+        let desktops = self.widgets.save();
+        if let Some(mut local) = self.cfg.extra("localApps").cloned()
+            && let Some(records) = local.as_object_mut()
+        {
+            let dock = desktops["dock"]["pins"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.as_str());
+            records.retain(|name, _| {
+                self.pins.references(name) || dock.clone().any(|pin| pin.eq_ignore_ascii_case(name))
+            });
+            self.cfg.set_extra("localApps", local);
+        }
+        self.cfg.set_extra("desktops", desktops);
+        self.cfg
+            .set_extra("hidden", serde_json::json!(&self.pins.hidden));
+        self.writer.submit(&self.cfg)?;
+        self.changed = false;
+        Ok(())
+    }
+
+    pub fn catalog_ready(&self) -> bool {
+        self.observer.catalog.is_none()
+    }
+
+    pub fn stop_local(&mut self) {
+        self.local.stop();
+        self.home.local_audio = false;
+        self.home.seek_preview = None;
+        self.track = None;
+        self.pressed = None;
+        self.pin_volume = false;
+        self.volume = false;
+    }
+
+    fn refresh_game_visibility(&mut self) -> bool {
+        let active = self.observer.observations.game_active(self.observer.watch);
+        if self.game_active == active {
+            return false;
+        }
+        self.game_active = active;
+        glass_platform::diagnostics::record("gaming.active", i64::from(active));
+        // Pills can be removed or repositioned by this change. Do not route
+        // a held drag or release to controls from the previous layout.
+        if self.pressed.is_some() {
+            self.input(Event::Cancel);
+        }
+        self.focus = None;
+        self.hover.clear();
+        self.tooltip = None;
+        if self.panel.is_empty() {
+            self.menu = None;
+            self.volume = false;
+            self.pin_volume = false;
+        }
+        true
+    }
+
+    pub(crate) fn set_apps(&mut self, names: Vec<String>) {
+        self.apps = names.into();
+        self.widgets.set_apps(self.apps.clone());
+        self.devices.set_icon_catalog(&self.apps);
+    }
+
+    pub(crate) fn refresh_switcher(&mut self) {
+        // Draw from the current list immediately. One queued request covers
+        // repeated opens without altering the meter sampling cadence.
+        let _ = self.observer.ask.try_send(Request::Windows);
+        self.observer.refresh_until = Some(Instant::now() + Duration::from_millis(200));
+    }
+
+    fn speaking_animation(&self) -> bool {
+        self.panel == "discord"
+            && !self.reduced_motion
+            && self.cfg.text("style") != "Calm"
+            && self.cfg.enabled("animate")
+            && !self.suspended
+            && self.discord.snapshot().members.iter().any(|m| m.speaking)
+    }
+
+    fn tick(&mut self) -> bool {
+        let now = Instant::now();
+        let current = sources::local_time();
+        let second = current != self.time;
+        self.time = current;
+        let mut redraw = self.update_wallpaper() || second;
+        redraw |= self.widgets.poll_news_photos();
+        redraw |= self.poll_alerts();
+        redraw |= self.sign_in.poll();
+        if let Some(result) = self.tray_buttons.poll() {
+            if let Err(message) = result {
+                self.banner(message);
+            }
+            redraw = true;
+        }
+        if let Some(reason) = self.hidden_icons.poll() {
+            self.banner(reason);
+            redraw = true;
+        }
+        if let Some(result) = self.close_requests.poll() {
+            self.banner(result);
+            self.refresh_switcher();
+            redraw = true;
+        }
+        if let Some(history) = &mut self.clip_history {
+            redraw |= history.poll();
+        }
+        if self.shot.as_ref().is_some_and(|s| now >= s.expires) {
+            self.shot = None;
+            self.last_seen = now;
+            redraw = true;
+        }
+        if self.meter.is_some_and(|(_, until)| now >= until) {
+            self.meter = None;
+            redraw = true;
+        }
+        if self.replay_at.is_some_and(|when| now >= when) {
+            self.replay_at = None;
+            self.last_seen = now;
+            self.reveal_x = (0.0..self.size.0)
+                .contains(&self.pointer.0)
+                .then_some(self.pointer.0);
+            redraw = true;
+        }
+        if self.home.tick() {
+            self.notify("Timer", "Time is up");
+            redraw = true
+        }
+        if self.toast.take_if(|(_, _, until)| now >= *until).is_some() {
+            self.last_seen = now;
+            redraw = true;
+        }
+        if self.notice.take_if(|(_, until)| now >= *until).is_some() {
+            redraw = true;
+        }
+        redraw |= self.poll_spotify();
+        redraw |= self.insights.poll(&self.cfg, &self.panel);
+        let voice_enabled = self.overlay
+            && self.writable
+            && !cfg!(test)
+            && self.cfg.pill_active("discord")
+            && self.cfg.enabled("discordLink");
+        redraw |= self.discord.sync(
+            voice_enabled,
+            self.panel == "discord",
+            self.cfg.text("discordApp"),
+        ) || self.speaking_animation();
+        redraw |= self.chatgpt.sync(
+            &self.cfg,
+            matches!(self.panel.as_str(), "chatgpt" | "widget:ai"),
+            !self.game_active && !self.suspended,
+            self.codex_running,
+        );
+        redraw |= self.media.take_mixer_update();
+        if self.media.take_failure() {
+            self.banner("The audio target changed or refused the command");
+            redraw = true;
+        }
+        if let Some(ref list) = self.observer.catalog {
+            match list.try_recv() {
+                Ok(discovery) => {
+                    let (apps, skipped) = discovery.publish();
+                    glass_platform::diagnostics::record("catalog.loaded", apps.len() as i64);
+                    self.set_apps(apps);
+                    self.observer.catalog = None;
+                    if skipped != 0 {
+                        self.banner(format!(
+                            "{skipped} saved app(s) missing or changed. Browse again to confirm."
+                        ));
+                    }
+                    redraw = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.observer.catalog = None;
+                    glass_platform::diagnostics::record("catalog.failed", 1);
+                    self.banner("App discovery unavailable");
+                    redraw = true;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if self.pressed.is_none()
+            && self.menu.is_none()
+            && let Some(windows) = self.observer.take_window_changes(&self.windows)
+        {
+            self.find_closed_launchers(&windows);
+            if self.panel == "switch" {
+                let previous = std::mem::replace(&mut self.windows, windows);
+                let selected = self.selected;
+                self.selected = panels::matching(&previous, &self.query)
+                    .nth(selected)
+                    .and_then(|w| panels::filtered(self).position(|other| w.same_target(other)))
+                    .unwrap_or_else(|| {
+                        selected.min(panels::switcher::count(self).saturating_sub(1))
+                    });
+                if selected != self.selected {
+                    self.scroll = panels::switcher::scroll_to_selected(self);
+                }
+            } else {
+                // Keep the group attached to the launcher when its active window closes.
+                if let Some(id) = self.tooltip.filter(|id| *id > 0)
+                    && let Some(old) = self.windows.iter().find(|w| w.id == id)
+                {
+                    self.tooltip = bar::preview_group(self, &windows, &old.app)
+                        .min_by_key(|w| !w.foreground)
+                        .map(|w| w.id);
+                }
+                self.windows = windows;
+            }
+            redraw = true;
+        }
+        if self.pressed.is_none()
+            && self.menu.is_none()
+            && let Some(sample) = self.observer.observations.take()
+        {
+            self.sampled_at = Some(sample.collected);
+            self.codex_running = sample.codex_running;
+            if !self.codex_running && self.panel == "chatgpt" {
+                self.open("");
+            }
+            self.stats = sample.stats;
+            if let Some(hardware) = sample
+                .hardware
+                .filter(|reading| self.observer.watch.accepts(reading))
+            {
+                self.monitor
+                    .push(hardware.collected, self.stats.cpu, hardware.reading);
+            }
+            let net = self.stats.network;
+            for (series, value) in self.history.iter_mut().zip([
+                self.stats.cpu,
+                net.map(|v| v.0 as f32),
+                net.map(|v| v.1 as f32),
+            ]) {
+                if let Some(v) = value {
+                    if series.len() == 30 {
+                        series.remove(0);
+                    }
+                    series.push(v);
+                } else {
+                    series.clear()
+                }
+            }
+            redraw = true;
+        }
+        if self.local.failed() {
+            self.stop_local();
+            redraw = true;
+            self.banner("Playback failed");
+        }
+        let player_needed = self.local.active()
+            || self.cfg.enabled("media") && self.cfg.pill_active("pill")
+            || matches!(self.panel.as_str(), "player" | "home")
+            || self.tooltip.is_some_and(|id| id > 0)
+            || self.volume
+            || self.pin_volume;
+        let changed = self.media.observe_player(player_needed);
+        if !player_needed {
+            self.track = None;
+        } else if self.pressed.is_none()
+            && self.menu.is_none()
+            && (second || changed || self.media.player_changed() && !self.local.active())
+        {
+            self.track = if self.local.active() {
+                self.local.current(&self.media)
+            } else {
+                self.media.current()
+            };
+            redraw = true;
+        }
+        if self.pressed.is_none()
+            && let Some((message, seconds)) = self.widgets.poll_news()
+        {
+            let message = if self.writable {
+                message
+            } else {
+                format!("Session only · {message}")
+            };
+            self.notice = Some((
+                message,
+                Instant::now() + Duration::from_secs(seconds.clamp(1, 30)),
+            ));
+            redraw = true;
+        }
+        if self.pressed.is_none()
+            && let Some(result) = self.widgets.poll_edition()
+        {
+            if let Err(message) = result {
+                self.banner(message)
+            }
+            redraw = true;
+        }
+        if self.pressed.is_none()
+            && let Err(err) = self.persist()
+        {
+            self.banner(format!(
+                "Changes are temporary. Settings could not be saved · {err}"
+            ));
+            self.writable = false;
+            self.widgets.set_read_only();
+            redraw = true;
+        }
+        redraw | self.check_deadlines()
+    }
+}
+
+impl Application for Desktop {
+    fn cursor(&self, action: &str) -> glass_ui::view::Cursor {
+        self.control_cursor(action)
+    }
+
+    fn space_is_command(&self) -> bool {
+        self.game
+            || self.suspended
+            || self.menu.is_some()
+            || self.command_focused()
+            || self.focus.is_some()
+                && self.field.is_empty()
+                && self.edit.is_empty()
+                && !self.home.typing()
+                && !self.widgets.typing()
+    }
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.persist().and(self.writer.finish())
+    }
+
+    fn hits(&self) -> &[Hit] {
+        &self.actions
+    }
+
+    fn event(&mut self, event: Event) -> bool {
+        let observe = !matches!(event, Event::Move(..) | Event::Text(_));
+        let changed = (observe || self.pressed.is_some()) && self.refresh_game_visibility();
+        if changed
+            && matches!(
+                event,
+                Event::Access(..)
+                    | Event::Down(..)
+                    | Event::Context(..)
+                    | Event::Middle(_)
+                    | Event::Wheel(..)
+                    | Event::Horizontal(..)
+                    | Event::Pan(..)
+                    | Event::Caret(..)
+            )
+        {
+            // The coordinates were hit-tested against the layout being replaced.
+            return true;
+        }
+        let redraw = match event {
+            Event::Tick => self.tick(),
+            event => self.input(event),
+        };
+        if observe {
+            let monitoring = self.observer.watch.hardware;
+            self.observer.update(&self.cfg, &self.panel, Instant::now());
+            if monitoring && !self.observer.watch.hardware {
+                self.monitor.clear();
+            }
+        }
+        redraw || changed
+    }
+
+    fn interval_ms(&self) -> u32 {
+        if self.tray_buttons.pending() {
+            return 16;
+        }
+        if self
+            .observer
+            .refresh_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return 16;
+        }
+        if self.speaking_animation() || (self.pulse_visible && self.media_pulse.active()) {
+            return 34;
+        }
+        if self.pressed.is_some()
+            || self.replay_at.is_some()
+            || ((!self.hover.is_empty() || self.tooltip.is_some())
+                && self.hover_at.elapsed().as_millis() < 600)
+            || (self.cfg.text("hide") != "Never"
+                && !self.hidden
+                && self.last_seen.elapsed().as_millis() < 750)
+        {
+            50
+        } else if self.pulse_visible
+            || self.wallpapers.busy()
+            || self.widgets.news_busy()
+            || self.alerts.status() == glass_platform::alerts::Status::Pending
+            || self.sign_in.status() == glass_platform::startup::Status::Pending
+            || self.hidden_icons.pending()
+            || self.close_requests.pending()
+            || self.clip_history.as_ref().is_some_and(|h| h.busy())
+            || self.alerts.loading_icon()
+            || self.panel == "quick:Mixer" && !self.devices.preview
+            || self.player.spotify.busy()
+            || self.meter.is_some()
+            || self.shot.is_some()
+            || self.startup.elapsed().as_secs() < 2
+        {
+            150
+        } else {
+            1000
+        }
+    }
+
+    fn fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+    fn quit(&self) -> bool {
+        self.quit
+    }
+
+    fn draw(&mut self, v: &mut View) {
+        // Restore can draw before the first timer tick. This reads only the
+        // worker's published bit, independent of the window list and open menus.
+        self.refresh_game_visibility();
+        self.bar.clear();
+        self.widget_hits = 0;
+        self.focus_base = 0;
+        self.panel_bounds = None;
+        self.layout = None;
+        self.tip_bounds = None;
+        self.size = (v.width, v.height);
+        self.prepare_view(v);
+        self.tray_motion = (v.motion && !v.calm).then_some(v.speed);
+        self.draw_surface(v);
+    }
+}
+
+impl Desktop {
+    fn find_closed_launchers(&mut self, next: &[Window]) {
+        self.closed_launchers.clear();
+        if self
+            .windows
+            .iter()
+            .map(|w| w.id)
+            .eq(next.iter().map(|w| w.id))
+        {
+            return;
+        }
+        // Check the full list before filtering by display or scrolling the bar.
+        // A different window can become the representative of the same app.
+        for old in &self.windows {
+            if !next.iter().any(|w| w.id == old.id)
+                && !next.iter().any(|w| w.app.eq_ignore_ascii_case(&old.app))
+                && !self
+                    .pins
+                    .bar
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&old.app))
+            {
+                self.closed_launchers.push(old.id);
+            }
+        }
+    }
+
+    fn prepare_view(&mut self, v: &mut View) {
+        v.fullscreen_client = self.display.is_some_and(|display| {
+            Window::coverage(&self.windows, display.id) == sources::Coverage::FullScreen
+        });
+        if v.fullscreen_client {
+            self.bar.clear();
+            self.layout = None;
+        }
+        self.reduced_motion = !v.motion;
+        v.motion &= self.cfg.enabled("animate");
+        if v.motion && !v.fullscreen_client {
+            v.closed_launchers.clone_from(&self.closed_launchers);
+        }
+        v.rotate_live_preview = v.motion && self.cfg.enabled("rotateLive");
+        v.pressed = self
+            .pressed
+            .as_ref()
+            .filter(|p| !p.dragged)
+            .map(|p| p.hit.rect);
+        v.suppress_lens = self.suppress_lens || self.pressed.as_ref().is_some_and(|p| p.dragged);
+        v.blur = (self.backdrop_available && self.cfg.text("background") != "Solid")
+            .then(|| self.cfg.number("blur") as f32);
+        v.title_speed = (v.motion && self.cfg.enabled("scrollTitle"))
+            .then(|| self.cfg.number("scrollSpeed") as f32);
+        v.calm = self.cfg.text("style") == "Calm";
+        v.speed = self.motion_speed();
+        self.widgets.set_suppressed(|id| {
+            self.cfg.enabled("game") && (self.game_active || self.game) && self.gaming.hides(id)
+        });
+        let light = match self.cfg.text("theme") {
+            "Light" => true,
+            "System" => v.system_light,
+            _ => false,
+        };
+        if light {
+            v.base = 0xf9f8f5;
+            v.ink = 0x18181b;
+            v.dim = 0x45454c;
+        }
+        if let Ok(rgb) = u32::from_str_radix(self.cfg.text("accent").trim_start_matches('#'), 16) {
+            v.accent = rgb
+        }
+    }
+
+    fn draw_surface(&mut self, v: &mut View) {
+        if self.game {
+            let screen = Rect::new(0., 0., v.width, v.height);
+            v.layer("game", screen);
+            v.rect(screen, 0., 0x141522, 1.);
+            v.center(
+                screen,
+                "Full-screen game preview    ·    Esc",
+                19.,
+                0xffffff,
+                true,
+            );
+            self.widgets.draw(v, &self.cfg, &self.time, &self.windows);
+            bar::draw(self, v);
+            v.hits.clear();
+            v.clip(None);
+            v.hit(screen, "stopGame");
+            self.publish_hits(v);
+            return;
+        }
+        if !self.overlay
+            && let Some(bytes) = &self.wallpaper
+        {
+            let r = Rect::new(0., 0., v.width, v.height);
+            v.layer("wallpaper", r);
+            v.wallpaper(r, bytes.clone(), self.brightness, self.night);
+        }
+        if self.suspended {
+            let r = Rect::new((v.width - 146.).max(4.), 20., 126., 42.);
+            v.pressed = self.preview_held.then_some(r);
+            v.layer("resume", r);
+            v.glass(r, 21., 0.85, self.shadow());
+            let face = v.press_rect(r, "resume", 0.968);
+            let hover = v.fade("resume", v.over(r));
+            v.rect(face, 21., 0xffffff, hover * 0.12);
+            v.center(face, "Reopen Glass", 13., v.ink, true);
+            v.button_hit(r, "resume", 21.);
+            if self.focus.is_some() {
+                v.outline(r.inset(1.), 20., v.accent_text(), 1., 2.);
+            }
+            self.publish_hits(v);
+            return;
+        }
+        self.prepare_field(v);
+        if self.display.is_none_or(|display| display.primary) {
+            self.widgets.draw(v, &self.cfg, &self.time, &self.windows);
+        }
+        let click = self
+            .pressed
+            .as_mut()
+            .and_then(|p| std::mem::take(&mut p.ripple_pending).then_some(p.start));
+        if !self.widgets.active() {
+            self.widget_hits = v.hits.len();
+            v.click = click;
+            self.samples.draw(v, &self.cfg);
+            v.click = None;
+            if !self.panel.is_empty() || self.menu.is_some() {
+                self.widget_hits = 0;
+                // Keep the displaced bar interactive behind a non-modal page.
+                v.hits.clear();
+            }
+            if !v.fullscreen_client && !self.hidden && self.replay_at.is_none() {
+                bar::draw(self, v)
+            }
+            v.click = click;
+            if self.cfg.enabled("showTools")
+                && self.panel.is_empty()
+                && !(self.overlay && self.game_active)
+                && !glass_platform::guardian::supervised_desktop()
+            {
+                panels::tools(v, self.top(), self.fullscreen)
+            }
+            panels::draw(self, v);
+            if !v.fullscreen_client {
+                self.draw_hint(v);
+            }
+            self.tip_bounds = v
+                .layers
+                .iter()
+                .find(|l| l.key.starts_with("tip:"))
+                .map(|l| l.bounds);
+        }
+        if self.widgets.active() && self.menu.is_some() {
+            panels::draw(self, v);
+        }
+        if let Some((msg, until)) = &self.notice {
+            let w = (msg.chars().count() as f32 * 7.3 + 36.).min(v.width - 20.);
+            let r = Rect::new((v.width - w) / 2., 68., w, 40.);
+            v.layer("notice", r);
+            v.layers.last_mut().unwrap().revision =
+                until.saturating_duration_since(self.startup).as_nanos() as u64;
+            v.effect(glass_ui::view::Effect::Popup {
+                quick: false,
+                pivot: 0.5,
+            });
+            v.glass(r, 14., 0.96, 0.65);
+            v.center(r, msg.as_str(), 12.5, v.ink, false);
+        }
+        self.replace_icons(v);
+        crate::drag::decorate(self, v);
+        self.focus_layer(v);
+        self.publish_hits(v);
+    }
+
+    fn replace_icons(&self, v: &mut View) {
+        if !self.custom_icons.is_empty() {
+            for item in v.layers.iter_mut().flat_map(|layer| &mut layer.items) {
+                if let glass_ui::view::Paint::AppIcon(_, name, ..) = &item.paint
+                    && let Some(image) = self.custom_icons.get(name).or_else(|| {
+                        self.custom_icons
+                            .iter()
+                            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                            .map(|(_, image)| image)
+                    })
+                {
+                    item.paint = glass_ui::view::Paint::Image(image.clone());
+                }
+            }
+        }
+    }
+
+    fn focus_layer(&mut self, v: &mut View) {
+        if let Some(key) = self.pending_focus.take() {
+            self.focus = v
+                .hits
+                .iter()
+                .enumerate()
+                .skip(self.focus_base)
+                .find(|(_, hit)| hit.action == key)
+                .map(|(i, _)| i);
+        } else if self.panel.is_empty()
+            && !self.widgets.active()
+            && self.menu.is_none()
+            && let Some(opener) = self.opener.take()
+        {
+            self.focus = v.hits.iter().position(|hit| hit.action == opener);
+        } else if let Some(i) = self.focus
+            && let Some(previous) = self.actions.get(i)
+            && v.hits
+                .get(i)
+                .is_none_or(|current| current.action != previous.action)
+        {
+            self.focus = v
+                .hits
+                .iter()
+                .enumerate()
+                .skip(self.focus_base)
+                .find(|(_, h)| h.action == previous.action)
+                .map(|(index, _)| index);
+        }
+        if let Some(f) = self.focus.and_then(|i| v.hits.get(i)) {
+            let r = f.rect;
+            let field = f.action == self.field;
+            v.layer("keyboard-focus", r);
+            if field {
+                v.rect(
+                    r.at(2., r.height - 2., r.width - 4., 2.),
+                    1.,
+                    v.accent_text(),
+                    1.,
+                );
+            } else {
+                v.outline(r.inset(1.), 9., v.accent_text(), 1., 2.);
+            }
+        }
+    }
+}
+
+impl Desktop {
+    fn publish_hits(&mut self, v: &mut View) {
+        if v.collect_access {
+            self.describe_controls(v);
+        }
+        self.actions.clear();
+        std::mem::swap(&mut self.actions, &mut v.hits);
+        // Layout can move a different launcher under a stationary pointer,
+        // or game visibility can clear hover while the bar survives.
+        let (x, y) = v.cursor;
+        if self.overlay
+            && !self.game
+            && !self.suspended
+            && !self.suppress_lens
+            && glass_platform::Host::can_follow_pointer(self)
+            && self.panel_rect("apps").is_some_and(|r| r.contains(x, y))
+            && launcher_changed(&self.actions, (x, y), &self.hover)
+        {
+            self.input(Event::Move(x, y));
+        }
+    }
+
+    pub fn motion_speed(&self) -> f32 {
+        match self.cfg.text("speed") {
+            "Relaxed" => 0.72,
+            "Snappy" => 1.4,
+            _ => 1.,
+        }
+    }
+    pub fn top(&self) -> bool {
+        self.cfg.text("position") == "Top"
+    }
+
+    pub fn suppressed(&self, id: &str) -> bool {
+        self.cfg.enabled("game") && (self.game_active || self.game) && self.gaming.hides(id)
+    }
+    pub fn tray_count(&self) -> usize {
+        if self.devices.preview {
+            self.devices.tray_count()
+        } else {
+            self.pins.tray.len()
+        }
+    }
+    pub fn shadow(&self) -> f32 {
+        self.cfg.number("shadow") as f32 / 100.
+    }
+    pub fn panel_rect(&self, id: &str) -> Option<Rect> {
+        self.bar.iter().find(|(name, _)| name == id).map(|v| v.1)
+    }
+}
+
+fn launcher_changed(actions: &[Hit], (x, y): (f32, f32), previous: &str) -> bool {
+    glass_ui::view::target(actions, x, y).map_or("", |hit| hit.action.as_str()) != previous
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "offscreen desktop with Windows text metrics"]
+    fn trial_discord_popup_and_bar_recovery_when_all_pills_are_hidden() {
+        let mut d = Desktop::new();
+        d.cfg = Settings::default();
+        d.overlay = true;
+        let draw = |d: &mut Desktop| {
+            let mut view = View::new(1920., 1080., (-1., -1.), false);
+            d.draw(&mut view);
+        };
+        draw(&mut d);
+        assert!(d.actions.iter().any(|a| a.action == "openDiscord"));
+        d.open("discord");
+        draw(&mut d);
+        assert!(d.actions.iter().any(|a| a.action == "discord:connect"));
+        d.open("");
+        for id in d.cfg.order().to_vec() {
+            d.cfg.set_text(&format!("display.{id}"), "None");
+        }
+        draw(&mut d);
+        assert!(d.bar.is_empty());
+        assert!(d.actions.iter().any(|a| a.action == "settings:Bar"));
+        d.cfg.set_text("display.discord", "All");
+        draw(&mut d);
+        assert!(d.actions.iter().any(|a| a.action == "openDiscord"));
+    }
+
+    #[test]
+    #[ignore = "offscreen desktop with Windows text metrics"]
+    fn trial_pointer_targets_stay_put_as_meter_digits_and_units_change() {
+        let mut d = Desktop::new();
+        d.cfg = Settings::default();
+        let gb = 1_u64 << 30;
+        for (width, scale) in [(1920., 97), (2560., 100)] {
+            d.cfg.set_number("scale", scale);
+            let mut reference = None;
+            for n in [9_u64, 10, 99, 100, 0, 1] {
+                d.stats.cpu = Some(n as f32);
+                d.stats.memory = Some((100 * gb, (100 - n) * gb));
+                d.stats.disk = Some((n * gb, 256 * gb));
+                d.stats.network = Some((n << 10, if n < 10 { n << 10 } else { n << 20 }));
+                d.time.hour = if n == 9 { 9 } else { 10 };
+                let mut view = View::new(width, 1080., (-1., -1.), false);
+                d.draw(&mut view);
+                let network = view.layers.iter().find(|l| l.key == "bar:network").unwrap();
+                for item in &network.items {
+                    if let glass_ui::view::Paint::Text {
+                        value,
+                        size,
+                        bold,
+                        icon: false,
+                        ..
+                    } = &item.paint
+                    {
+                        let needed = glass_platform::text_width(value, *size, *bold);
+                        assert!(
+                            item.rect.width >= needed + 1.,
+                            "{value} needs rounding room at {scale}%"
+                        );
+                    }
+                }
+                let start = d.actions.iter().find(|h| h.action == "start").unwrap().rect;
+                let layout = (d.bar.clone(), start);
+                assert_eq!(
+                    &layout,
+                    reference.get_or_insert_with(|| layout.clone()),
+                    "reading {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "offscreen application using a local window only as a template"]
+    fn trial_close_animation_tracks_only_the_last_unpinned_window() {
+        let mut d = Desktop::new();
+        let template = sources::TaskList::default().windows().pop().unwrap();
+        d.pins.bar = vec!["Pinned".into()];
+        d.windows = ["pinned", "Browser", "browser", "Player", "Editor"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let mut w = template.clone();
+                w.id = index as isize + 1;
+                w.app = name.into();
+                w
+            })
+            .collect();
+        let mut next = vec![d.windows[2].clone(), d.windows[4].clone()];
+        next[1].display = Some(99);
+        d.find_closed_launchers(&next);
+        assert_eq!(d.closed_launchers, [4]);
+        d.windows = next;
+        d.find_closed_launchers(&[]);
+        assert_eq!(d.closed_launchers, [3, 5]);
+        d.windows.clear();
+        d.find_closed_launchers(&[]);
+        assert!(d.closed_launchers.is_empty());
+    }
+
+    #[test]
+    #[ignore = "offscreen taskbar using a local Window as a template, no live window commands"]
+    fn trial_grouped_previews_follow_one_launcher_and_keep_independent_targets() {
+        let mut d = Desktop::new();
+        d.cfg = Settings::default();
+        d.overlay = true;
+        let template = sources::TaskList::default().windows().pop().unwrap();
+        d.windows = (1..=3)
+            .map(|id| {
+                let mut w = template.clone();
+                w.app = if id == 3 { "Other" } else { "Firefox" }.into();
+                w.title = format!("Test {id}");
+                w.id = id;
+                w.foreground = id == 2;
+                w.secondary = Some(id == 1);
+                w.display = None;
+                w
+            })
+            .collect();
+        d.pins.bar = vec!["Firefox".into()];
+        d.pins.hidden.clear();
+        for width in [1920., 2560.] {
+            let draw = |d: &mut Desktop| {
+                let mut view = View::new(width, 1080., d.pointer, true);
+                d.draw(&mut view);
+                view
+            };
+            draw(&mut d);
+            let icon = d
+                .actions
+                .iter()
+                .find(|h| h.action == "activate:2")
+                .unwrap()
+                .rect;
+            d.input(Event::Move(icon.x + 8., icon.y + 8.));
+            d.hover_at = Instant::now() - Duration::from_millis(600);
+            d.check_deadlines();
+            let view = draw(&mut d);
+            assert_eq!(view.previews.len(), 2);
+            let pair = &view.previews;
+            assert_eq!(pair[0].bounds.y, pair[1].bounds.y);
+            assert!(pair[0].bounds.x + pair[0].bounds.width < pair[1].bounds.x);
+            for tile in [&pair[0], &pair[1], &pair[0]] {
+                d.input(Event::Move(tile.bounds.x + 24., tile.bounds.y + 24.));
+                let hover = draw(&mut d);
+                assert!(hover.layers.iter().any(|m| matches!(m.effect,
+                    glass_ui::view::Effect::Preview {focus:Some(rect),..}
+                        if (rect.x + m.bounds.x - tile.bounds.x + 6.).abs() < 0.01)));
+                assert_eq!(hover.previews, *pair);
+            }
+            for id in [1, 2] {
+                let card = pair.iter().find(|p| p.window == id).unwrap();
+                let hit = d
+                    .actions
+                    .iter()
+                    .find(|h| h.action == format!("preview:{id}"))
+                    .unwrap();
+                assert_eq!(hit.rect, card.bounds);
+                assert!(
+                    d.actions
+                        .iter()
+                        .any(|h| h.action == format!("closeApp:{id}")
+                            && h.rect.x > card.bounds.x
+                            && h.rect.x < card.bounds.x + card.bounds.width)
+                );
+            }
+            d.cfg.set_text("screenMode", "Only its own");
+            let one = draw(&mut d);
+            assert_eq!(one.previews.len(), 1);
+            assert_eq!(one.previews[0].window, 2);
+            d.cfg = Settings::default();
+            d.input(Event::Move(-1., -1.));
+            d.tooltip = None;
+        }
+    }
+
+    #[test]
+    #[ignore = "offscreen bar on both display roles using real Windows task metadata"]
+    fn trial_pointer_inactive_bar_recovers_labels_and_live_preview_without_activation() {
+        use glass_platform::{Display, Host};
+        let mut d = Desktop::new();
+        d.cfg = Settings::default();
+        d.overlay = true;
+        d.windows = sources::TaskList::default().windows();
+        assert!(!d.windows.is_empty(), "requires a visible application");
+        for (primary, w, h) in [(true, 2560., 1440.), (false, 1920., 1080.)] {
+            d.bind_display(Some(Display {
+                id: if primary { 1 } else { 2 },
+                primary,
+            }));
+            d.draw(&mut View::new(w, h, (-1., -1.), true));
+            for live in [false, true] {
+                let hit = d
+                    .actions
+                    .iter()
+                    .rev()
+                    .find(|hit| {
+                        if live {
+                            hit.action.starts_with("activate:")
+                        } else {
+                            hit.action == "start"
+                        }
+                    })
+                    .expect("missing launcher control");
+                let point = (
+                    hit.rect.x + hit.rect.width * 0.5,
+                    hit.rect.y + hit.rect.height * 0.5,
+                );
+                d.blur();
+                d.input(Event::Move(-1., -1.));
+                d.input(Event::Move(point.0, point.1));
+                d.hover_at = Instant::now() - Duration::from_millis(600);
+                assert!(d.check_deadlines());
+                let mut view = View::new(w, h, point, true);
+                d.draw(&mut view);
+                assert!(d.tip_bounds.is_some());
+                if live {
+                    let anchor = d.windows.iter().find(|w| Some(w.id) == d.tooltip).unwrap();
+                    let group = bar::preview_group(&d, &d.windows, &anchor.app);
+                    let limit = if primary || group.clone().count() <= 10 {
+                        10
+                    } else {
+                        9
+                    };
+                    let expected: Vec<_> = group.take(limit).map(|w| w.id).collect();
+                    assert!(!expected.is_empty());
+                    assert_eq!(
+                        view.previews.iter().map(|p| p.window).collect::<Vec<_>>(),
+                        expected
+                    );
+                } else {
+                    assert!(view.previews.is_empty());
+                }
+                assert!(d.focus.is_none() && d.panel.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_window_reply_ends_fast_polling_without_a_redraw() {
+        let now = Instant::now();
+        let mut observer = Observer {
+            ask: sync_channel(1).0,
+            refresh_until: Some(now + Duration::from_millis(200)),
+            observations: Arc::default(),
+            catalog: None,
+            due: now,
+            watch: Watch::default(),
+        };
+        assert!(observer.take_window_changes(&[]).is_none());
+        assert!(observer.refresh_until.is_some());
+        observer.observations.publish_windows(Vec::new());
+        assert!(observer.take_window_changes(&[]).is_none());
+        assert!(observer.refresh_until.is_none());
+    }
+
+    #[test]
+    fn launcher_reflow_recovers_stale_hover_without_restarting_dwell() {
+        let point = (65., 15.);
+        let mut v = View::new(200., 44., point, false);
+        v.hit(Rect::new(0., 0., 200., 44.), "start");
+        v.hit(Rect::new(50., 0., 50., 44.), "activate:4");
+        assert!(launcher_changed(&v.hits, point, ""));
+        assert!(launcher_changed(&v.hits, point, "launch:1"));
+        assert!(!launcher_changed(&v.hits, point, "activate:4"));
+    }
+
+    #[test]
+    fn hidden_pills_release_samplers_but_open_panels_keep_their_sources() {
+        let mut cfg = Settings::default();
+        cfg.toggle("island:hardware");
+        let mut watch = Watch::default();
+        assert!(watch.update(&cfg, ""));
+        assert!(watch.hardware && watch.codex && watch.meters.cpu);
+        assert!(watch.meters.memory && watch.meters.disk && watch.meters.network);
+        for id in ["memory", "cpu", "disk", "network", "hardware", "chatgpt"] {
+            cfg.set_text(&format!("display.{id}"), "None");
+        }
+        assert!(watch.update(&cfg, ""));
+        assert!(!watch.hardware && !watch.codex);
+        assert!(
+            watch.meters.network,
+            "the status connection icon still needs network data"
+        );
+        cfg.set_text("display.status", "None");
+        assert!(watch.update(&cfg, ""));
+        assert_eq!(watch.meters, sources::MeterDemand::default());
+        assert!(!watch.update(&cfg, ""));
+        assert!(watch.update(&cfg, "widget:network"));
+        assert!(watch.meters.network && !watch.meters.cpu);
+        assert!(watch.update(&cfg, "hardware"));
+        assert!(watch.hardware && watch.meters.cpu && !watch.meters.network);
+        assert!(watch.update(&cfg, "chatgpt"));
+        assert!(watch.codex && !watch.hardware && !watch.meters.cpu);
+        cfg.set_text("display.disk", "Secondary");
+        assert!(watch.update(&cfg, ""));
+        assert!(watch.meters.disk && !watch.codex);
+        cfg.toggle("island:disk");
+        assert!(watch.update(&cfg, ""));
+        assert!(!watch.meters.disk);
+    }
+
+    fn sample(cpu: f32, watch: Watch, at: Instant) -> Sample {
+        Sample {
+            codex_running: false,
+            collected: at,
+            stats: Stats {
+                cpu: Some(cpu),
+                ..Default::default()
+            },
+            hardware: watch.hardware.then_some(HardwareSample {
+                collected: at,
+                session: watch.hardware_session,
+                reading: Reading::default(),
+            }),
+        }
+    }
+
+    #[test]
+    fn switch_refresh_does_not_replace_or_repeat_a_meter_sample() {
+        let observations = Observations::default();
+        observations.publish(sample(42., Watch::default(), Instant::now()));
+        observations.publish_windows(Vec::new());
+        observations.publish_windows(Vec::new());
+        assert_eq!(observations.take().unwrap().stats.cpu, Some(42.));
+        assert!(observations.windows.try_lock().unwrap().take().is_some());
+        assert!(observations.windows.try_lock().unwrap().take().is_none());
+        assert!(observations.take().is_none());
+    }
+
+    #[test]
+    fn fullscreen_updates_do_not_wait_for_the_menu_or_a_window_sample() {
+        let observations = Observations::default();
+        let mut watch = Watch::default();
+        watch.configure(true, false);
+        observations.publish(sample(10., watch, Instant::now()));
+        observations.publish_game(watch, true);
+        assert!(observations.game_active(watch));
+        observations.publish_game(watch, false);
+        assert!(!observations.game_active(watch));
+        observations.publish_game(watch, true);
+        let _ = observations.take();
+        assert!(observations.game_active(watch));
+        observations.publish_game(watch, false);
+        assert!(!observations.game_active(watch));
+        assert!(observations.take().is_none());
+    }
+
+    #[test]
+    fn old_detections_cannot_restore_suppression_after_rapid_off_on() {
+        let observations = Observations::default();
+        let mut watch = Watch::default();
+        watch.configure(true, false);
+        let previous = watch;
+        observations.publish_game(previous, true);
+        watch.configure(false, false);
+        assert!(!observations.game_active(watch));
+        watch.configure(true, false);
+        observations.publish_game(previous, true);
+        assert!(!observations.game_active(watch));
+        observations.publish_game(watch, true);
+        watch.configure(true, true);
+        assert!(observations.game_active(watch));
+    }
+
+    #[test]
+    fn delayed_reader_gets_latest_measurement_with_its_original_time_and_session() {
+        let observations = Observations::default();
+        let mut watch = Watch::default();
+        watch.configure(false, true);
+        let start = Instant::now();
+        let next = start + Duration::from_secs(2);
+        observations.publish(sample(10., watch, start));
+        observations.publish(sample(20., watch, next));
+        let latest = observations.take().unwrap();
+        assert_eq!(latest.stats.cpu, Some(20.));
+        let reading = latest.hardware.unwrap();
+        assert_eq!(reading.collected, next);
+        assert!(watch.accepts(&reading));
+        watch.configure(true, true);
+        assert!(watch.accepts(&reading));
+        watch.configure(true, false);
+        assert!(!watch.accepts(&reading));
+        watch.configure(true, true);
+        assert!(!watch.accepts(&reading));
+    }
+}
