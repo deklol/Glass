@@ -34,6 +34,7 @@ pub(crate) const SPOTIFY_SIGN_IN: &str = "Spotify rejected the sign-in. Connect 
 pub(crate) const GMAIL_REVOKED: &str = "Gmail access expired. Connect again.";
 pub(crate) const GMAIL_LIMIT: &str = "Gmail is limiting requests. Try again later.";
 pub(crate) const GMAIL_ACCESS: &str = "Check Gmail API access and Google test users.";
+pub(crate) const GMAIL_HISTORY_GAP: &str = "Gmail history is no longer available.";
 static SPOTIFY_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
 const CRYPTO: &str = "Windows could not secure the sign-in.";
 
@@ -138,6 +139,12 @@ impl Drop for Handle {
 pub(crate) enum Endpoint<'a> {
     GoogleToken(&'a str),
     GmailUnread(&'a str),
+    GmailProfile(&'a str),
+    GmailHistory {
+        token: &'a str,
+        start: u64,
+        page: Option<&'a str>,
+    },
     SpotifyToken(&'a str),
     SpotifyPlaylists {
         token: &'a str,
@@ -218,16 +225,23 @@ impl<'a> Endpoint<'a> {
                 64 * 1024,
             )
         };
-        let (host, verb, path, headers, body, limit) = match self {
-            Self::GoogleToken(form) => form_post(w!("oauth2.googleapis.com"), "/token", form),
-            Self::GmailUnread(token) => (
+        let gmail = |token: &str, resource: &str, limit| {
+            (
                 w!("gmail.googleapis.com"),
                 w!("GET"),
-                HSTRING::from("/gmail/v1/users/me/labels/INBOX?fields=messagesUnread"),
+                HSTRING::from(format!("/gmail/v1/users/me/{resource}")),
                 format!("Authorization: Bearer {token}\r\n"),
                 None,
-                4096,
-            ),
+                limit,
+            )
+        };
+        let (host, verb, path, headers, body, limit) = match self {
+            Self::GoogleToken(form) => form_post(w!("oauth2.googleapis.com"), "/token", form),
+            Self::GmailUnread(token) => gmail(token, "labels/INBOX?fields=messagesUnread", 4096),
+            Self::GmailProfile(token) => gmail(token, "profile?fields=historyId", 4096),
+            Self::GmailHistory { token, start, page } => {
+                gmail(token, &history_path(start, page)?, 128 * 1024)
+            }
             Self::SpotifyToken(form) => form_post(w!("accounts.spotify.com"), "/api/token", form),
             Self::DiscordToken(form) => form_post(w!("discord.com"), "/api/v10/oauth2/token", form),
             Self::DiscordAvatar { id, hash } => (
@@ -350,7 +364,11 @@ impl<'a> Endpoint<'a> {
             Self::GoogleToken(_) if status == 401 => {
                 return Err("Check the Google Desktop app client ID.");
             }
-            Self::GoogleToken(_) | Self::GmailUnread(_) => google_status(status)?,
+            Self::GmailHistory { .. } if status == 404 => return Err(GMAIL_HISTORY_GAP),
+            Self::GoogleToken(_)
+            | Self::GmailUnread(_)
+            | Self::GmailProfile(_)
+            | Self::GmailHistory { .. } => google_status(status)?,
             Self::SpotifyToken(_) => spotify_status(status)?,
             _ if self.spotify_api() => self.spotify_status(status)?,
             _ if status == 429 => return Err(DISCORD_LIMIT),
@@ -377,6 +395,9 @@ impl<'a> Endpoint<'a> {
                 break;
             }
             if bytes.len() + count as usize > limit {
+                if matches!(self, Self::GmailHistory { .. }) {
+                    return Err(GMAIL_HISTORY_GAP);
+                }
                 return Err("Response too large.");
             }
             bytes.extend_from_slice(&buffer[..count as usize]);
@@ -390,6 +411,29 @@ impl<'a> Endpoint<'a> {
         }
         Ok(bytes)
     }
+}
+
+fn history_path(start: u64, page: Option<&str>) -> Outcome<String> {
+    use std::fmt::Write;
+
+    let mut path = format!(
+        "history?startHistoryId={start}&labelId=INBOX&historyTypes=messageAdded&maxResults=100\
+        &fields=historyId%2CnextPageToken%2Chistory%28id%2CmessagesAdded%28message%28id%2ClabelIds%29%29%29"
+    );
+    if let Some(token) = page {
+        if !(1..=1024).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("Unexpected Gmail page token.");
+        }
+        path.push_str("&pageToken=");
+        for b in token.bytes() {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                path.push(char::from(b));
+            } else {
+                write!(&mut path, "%{b:02X}").expect("writing to String");
+            }
+        }
+    }
+    Ok(path)
 }
 
 fn google_grant_error(bytes: &[u8]) -> &'static str {
@@ -438,6 +482,20 @@ fn spotify_status(status: u32) -> Outcome<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_only_requests_inbox_additions_and_escapes_the_opaque_page_token() {
+        let path = history_path(39, None).unwrap();
+        assert!(
+            path.starts_with("history?startHistoryId=39&labelId=INBOX&historyTypes=messageAdded&")
+        );
+        assert!(path.ends_with("historyId%2CnextPageToken%2Chistory%28id%2CmessagesAdded%28message%28id%2ClabelIds%29%29%29"));
+        let next = history_path(39, Some("abc+=&fields=*")).unwrap();
+        assert_eq!(next, format!("{path}&pageToken=abc%2B%3D%26fields%3D%2A"));
+        for bad in ["", "a\nb", &"a".repeat(1025)] {
+            assert!(history_path(39, Some(bad)).is_err());
+        }
+    }
 
     #[test]
     fn google_rejects_redirects_and_keeps_provider_error_text_private() {

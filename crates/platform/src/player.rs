@@ -7,7 +7,7 @@ use windows::{
 
 /// The installed guide is covered by the package signature and needs no web server.
 pub fn open_guide(section: &str) -> bool {
-    if !matches!(section, "spotify" | "discord" | "gmail") {
+    if !matches!(section, "spotify" | "discord" | "gmail" | "codex") {
         return false;
     }
     let Ok(exe) = std::env::current_exe() else {

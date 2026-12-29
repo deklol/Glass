@@ -12,39 +12,46 @@ pub(crate) struct Plugin {
     pub name: &'static str,
     pub description: &'static str,
     pub default_on: bool,
-    pill: Option<&'static str>,
+    pills: &'static [&'static str],
 }
 
 pub const SPOTIFY: Plugin = Plugin {
     key: "plugin.spotify",
     name: "Spotify",
     default_on: true,
-    pill: None,
+    pills: &[],
     description: "Browse and play playlists in Now Playing. Windows media controls work independently.",
 };
 pub const DISCORD: Plugin = Plugin {
     key: "plugin.discord",
     name: "Discord",
     default_on: true,
-    pill: Some("discord"),
+    pills: &["discord"],
     description: "See your voice channel, participants and who is speaking. Requires Discord desktop.",
 };
 pub const GMAIL: Plugin = Plugin {
     key: "plugin.gmail",
     name: "Gmail",
     default_on: false,
-    pill: Some("gmail"),
-    description: "Check the unread inbox count every two minutes while the pill is active. Connect in Accounts.",
+    pills: &["gmail"],
+    description: "See unread mail and optionally get new email alerts. Connect in Accounts.",
+};
+pub const CODEX: Plugin = Plugin {
+    key: "plugin.codex",
+    name: "Codex",
+    default_on: true,
+    pills: &["chatgpt", "ai"],
+    description: "Use the local Codex app for session status and AI limits. No second login. Live activity needs optional hooks.",
 };
 pub const LOCAL: Plugin = Plugin {
     key: "plugin.local",
     name: "Local pill data",
     default_on: false,
-    pill: None,
+    pills: &[],
     description: "Display text from a local helper. Pair a compatible custom pill under Pills → Customise. Glass never starts helpers.",
 };
 
-pub const ALL: [Plugin; 4] = [SPOTIFY, DISCORD, GMAIL, LOCAL];
+pub const ALL: [Plugin; 5] = [SPOTIFY, DISCORD, GMAIL, CODEX, LOCAL];
 
 pub fn find(key: &str) -> Option<Plugin> {
     key.starts_with("plugin.")
@@ -58,7 +65,7 @@ pub type Feeds = Vec<(Key, Snapshot)>;
 impl Settings {
     pub fn provider_enabled(&self, id: &str) -> bool {
         ALL.iter()
-            .find(|p| p.pill == Some(id))
+            .find(|p| p.pills.contains(&id))
             .is_none_or(|p| self.enabled(p.key))
     }
 }
@@ -81,21 +88,43 @@ impl Desktop {
                 || self.cfg.pill_active("gmail") && !self.suppressed("gmail"));
         if wanted {
             if self.cfg.enabled("gmailLink") {
-                self.gmail.resume(self.cfg.text("gmailApp"));
+                self.gmail
+                    .resume(self.cfg.text("gmailApp"), self.cfg.enabled("gmailAlerts"));
             }
             let interactive = self.gmail.interactive();
             if self.gmail.poll() {
                 self.remember_gmail(self.gmail.remembered());
+                let arrivals = self.gmail.take_arrivals();
+                if arrivals > 0 && self.cfg.enabled("gmailAlerts") {
+                    self.notify_gmail(arrivals);
+                }
                 if interactive && self.panel == "settings" {
                     self.banner(self.gmail.message());
                 }
                 changed = true;
             }
-        } else if self.gmail.busy() || self.gmail.connected() {
+        } else if self.gmail.busy() || self.gmail.connected() || self.gmail.unseen() {
             self.gmail.pause();
+            self.clear_gmail_alerts();
             changed = true;
         }
         changed
+    }
+
+    fn notify_gmail(&mut self, arrivals: u32) {
+        let message = match arrivals {
+            0 => return,
+            1 => "1 new email".to_owned(),
+            n => format!("{n} new emails"),
+        };
+        self.notify("Gmail", &message);
+    }
+
+    fn clear_gmail_alerts(&mut self) {
+        self.home.clear_alerts_from("Gmail");
+        self.toast.take_if(|(title, ..)| *title == "Gmail");
+        self.notice
+            .take_if(|(text, _)| text.starts_with("Gmail · "));
     }
 
     pub fn stop_plugin(&mut self, key: &str) {
@@ -111,8 +140,11 @@ impl Desktop {
             }
         } else if key == DISCORD.key {
             self.discord = Default::default();
+        } else if key == CODEX.key {
+            self.stop_codex();
         } else if key == GMAIL.key {
             self.gmail.pause();
+            self.clear_gmail_alerts();
         } else if key == LOCAL.key {
             self.feeds.clear();
         }
@@ -131,6 +163,7 @@ impl Desktop {
         match action {
             "disconnect" if settings => {
                 self.remember_gmail(false);
+                self.clear_gmail_alerts();
                 self.gmail.disconnect()?;
                 self.banner("Disconnected on this PC. Revoke access in your Google Account.");
             }
@@ -147,7 +180,8 @@ impl Desktop {
                 if !self.cfg.pill_active("gmail") {
                     return Err("Show the Gmail pill on a display under Pills first.");
                 }
-                self.gmail.connect(self.cfg.text("gmailApp"))?;
+                self.gmail
+                    .connect(self.cfg.text("gmailApp"), self.cfg.enabled("gmailAlerts"))?;
                 self.banner(self.gmail.message());
             }
             "refresh" if self.panel == "gmail" => self.gmail.refresh()?,
@@ -155,6 +189,7 @@ impl Desktop {
                 if !gmail::open_inbox() {
                     return Err("Could not open Gmail.");
                 }
+                self.gmail.acknowledge();
                 self.open("");
             }
             _ => return Err("This Gmail action is unavailable."),

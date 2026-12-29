@@ -253,7 +253,11 @@ impl Home {
     }
 
     pub fn clear_windows_alerts(&mut self) {
-        self.notes.retain(|note| note.source != "Windows");
+        self.clear_alerts_from("Windows");
+    }
+
+    pub fn clear_alerts_from(&mut self, source: &str) {
+        self.notes.retain(|note| note.source != source);
     }
 
     pub fn focus(&self) -> bool {

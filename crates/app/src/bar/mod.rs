@@ -505,6 +505,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
             }) as f32;
         let action = match name.as_str() {
             "apps" => "start".to_owned(),
+            "pill" if matches!(d.toast, Some(("Gmail", ..))) => "openGmail".into(),
             "pill" if d.toast.is_some() => "notifications".into(),
             "pill" if d.shot.is_some() => "editShot".into(),
             "pill" => media_destination(cfg.enabled("media"), d.home.has_timer()).into(),

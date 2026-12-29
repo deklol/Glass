@@ -1,12 +1,13 @@
-//! Opt-in Gmail unread count. The application drives poll while a consumer
+//! Opt-in Gmail unread count and inbox arrival notifications. The application drives poll while a consumer
 //! is visible. There is no resident thread, notification relay or message cache.
 mod account;
+mod history;
 
 use crate::{
     public_web::{GMAIL_INBOX, GOOGLE_CLIENTS, open_account_link},
     service_web::{
         GMAIL_LIMIT, GMAIL_REVOKED, NETWORK, TIMEOUT,
-        vault::{GMAIL, commit},
+        vault::{GMAIL, GMAIL_ALERTS, commit},
     },
 };
 use account::{Login, Session, Update};
@@ -23,6 +24,7 @@ type Outcome<T> = Result<T, &'static str>;
 const INVALID: &str = "Unexpected Gmail response.";
 const SIGN_IN: &str = "Connect Gmail to see the unread count.";
 const INTERVAL: Duration = Duration::from_secs(120);
+const ALERT_INTERVAL: Duration = Duration::from_secs(30);
 
 pub fn valid_client_id(id: &str) -> bool {
     let Some(key) = id.strip_suffix(".apps.googleusercontent.com") else {
@@ -68,6 +70,9 @@ pub struct Gmail {
     session: Option<Session>,
     job: Option<Job>,
     unread: Option<u32>,
+    alerts: bool,
+    arrivals: u32,
+    unseen: bool,
     remembered: bool,
     next: Option<Instant>,
     failures: u8,
@@ -95,12 +100,25 @@ impl Gmail {
         self.unread.filter(|_| self.connected())
     }
 
+    /// Drain a completed batch only once, regardless of the number of displays.
+    pub fn take_arrivals(&mut self) -> u32 {
+        std::mem::take(&mut self.arrivals)
+    }
+
+    pub fn unseen(&self) -> bool {
+        self.unseen
+    }
+
+    pub fn acknowledge(&mut self) {
+        self.unseen = false;
+    }
+
     pub fn message(&self) -> &'static str {
         self.message
     }
 
     /// Only a user action can create a listener or open a browser.
-    pub fn connect(&mut self, client_id: &str) -> Outcome<()> {
+    pub fn connect(&mut self, client_id: &str, alerts: bool) -> Outcome<()> {
         let id = client_id.trim();
         if !valid_client_id(id) {
             return Err("Enter the Google Desktop app client ID.");
@@ -108,16 +126,17 @@ impl Gmail {
         if self.busy() {
             return Err("A Gmail request is still finishing.");
         }
-        if (self.remembered || self.connected()) && !self.client.is_empty() && id != self.client {
-            return Err("Disconnect Gmail before changing client ID.");
+        if self.remembered || self.connected() {
+            return Err("Disconnect Gmail before signing in again.");
         }
-        let (login, url) = Login::prepare(id)?;
+        let (login, url) = Login::prepare(id, alerts)?;
+        self.alerts = alerts;
         self.start(id.to_owned(), Some(login))?;
         if !open_account_link(&url) {
             self.cancel();
             return Err("Could not open the Google sign-in page.");
         }
-        self.message = "Approve Gmail label access in your browser.";
+        self.message = "Check the requested access in your Google sign-in window.";
         Ok(())
     }
 
@@ -125,11 +144,12 @@ impl Gmail {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let current = self.session.clone();
+        let alerts = self.alerts;
         let interactive = login.is_some();
         let id = client.clone();
         let thread = thread::Builder::new()
             .name("gmail".into())
-            .spawn(move || account::check(&id, login, current, &flag))
+            .spawn(move || account::check(&id, login, current, alerts, &flag))
             .map_err(|_| "Could not start the Gmail worker.")?;
         self.client = client;
         self.next = None;
@@ -141,7 +161,7 @@ impl Gmail {
         Ok(())
     }
 
-    pub fn resume(&mut self, client_id: &str) {
+    pub fn resume(&mut self, client_id: &str, alerts: bool) {
         // Resume only an uninitialised or paused client. A permanent error
         // stays idle until a manual retry, regardless of frame rate.
         if !self.client.is_empty()
@@ -151,6 +171,7 @@ impl Gmail {
         {
             return;
         }
+        self.alerts = alerts;
         self.client = client_id.to_owned();
         self.remembered = true;
         if let Err(error) = self.refresh() {
@@ -190,14 +211,28 @@ impl Gmail {
     }
 
     fn accept(&mut self, update: Update) {
+        self.alerts = update.session.alerts();
+        if self.alerts && !update.reset && update.arrivals > 0 {
+            self.arrivals = self.arrivals.saturating_add(update.arrivals);
+            self.unseen = true;
+        }
         self.remembered = update.session.remembered;
         self.session = Some(update.session);
         match update.count {
             Ok(count) => {
                 self.unread = Some(count);
                 self.failures = 0;
-                self.next = Some(Instant::now() + INTERVAL);
-                self.message = if self.remembered {
+                let interval = if self.alerts {
+                    ALERT_INTERVAL
+                } else {
+                    INTERVAL
+                };
+                self.next = Some(Instant::now() + interval);
+                self.message = if update.reset {
+                    "Gmail history reset. Earlier alerts may be missing."
+                } else if self.alerts && self.remembered {
+                    "New email alerts on. Checking every 30 seconds."
+                } else if self.remembered {
                     "Connected to Gmail."
                 } else {
                     "Connected for this session only."
@@ -211,6 +246,8 @@ impl Gmail {
         if matches!(error, GMAIL_REVOKED | SIGN_IN) {
             self.remembered = false;
             self.session = None;
+            self.arrivals = 0;
+            self.unseen = false;
         }
         self.unread = None;
         self.message = error;
@@ -230,6 +267,9 @@ impl Gmail {
     pub fn pause(&mut self) {
         self.cancel();
         self.client.clear();
+        self.arrivals = 0;
+        self.unseen = false;
+        self.alerts = false;
         self.next = None;
         self.session = None;
         self.unread = None;
@@ -246,7 +286,12 @@ impl Gmail {
         self.pause();
         self.remembered = false;
         self.message = "Disconnected.";
-        commit(&AtomicBool::new(false), || GMAIL.clear()).inspect_err(|&error| self.message = error)
+        commit(&AtomicBool::new(false), || {
+            let labels = GMAIL.clear();
+            let alerts = GMAIL_ALERTS.clear();
+            labels.and(alerts)
+        })
+        .inspect_err(|&error| self.message = error)
     }
 }
 
@@ -275,8 +320,8 @@ mod tests {
             "123\n.apps.googleusercontent.com",
             &"0".repeat(193),
         ] {
-            assert!(gmail.connect(input).is_err());
-            gmail.resume(input);
+            assert!(gmail.connect(input, false).is_err());
+            gmail.resume(input, false);
             assert!(!gmail.busy() && !gmail.connected());
         }
         assert_eq!(gmail.refresh(), Err(SIGN_IN));
@@ -294,16 +339,47 @@ mod tests {
         assert_eq!(gmail.unread, None);
         gmail.failure(GMAIL_LIMIT);
         assert!(gmail.next.unwrap() >= before + INTERVAL * 2);
-        gmail.resume(ID);
+        gmail.resume(ID, false);
         assert!(!gmail.busy() && !gmail.poll());
         gmail.pause();
         assert!(gmail.remembered() && gmail.next.is_none() && !gmail.poll());
         gmail.client.push_str(ID);
         gmail.failure(crate::service_web::GMAIL_ACCESS);
-        gmail.resume(ID);
+        gmail.resume(ID, false);
         assert!(gmail.next.is_none() && !gmail.busy());
         gmail.failure(GMAIL_REVOKED);
         assert!(!gmail.remembered() && !gmail.connected());
+    }
+
+    #[test]
+    fn alerts_follow_history_even_when_the_unread_total_does_not_rise() {
+        let mut gmail = Gmail::default();
+        let update = |alerts, arrivals, reset| Update {
+            session: Session::synthetic(alerts),
+            count: Ok(7),
+            arrivals,
+            reset,
+        };
+        gmail.accept(update(false, 5, false));
+        assert_eq!(gmail.take_arrivals(), 0);
+        let before = Instant::now();
+        gmail.accept(update(true, 0, false));
+        assert!(!gmail.unseen());
+        assert!(gmail.next.unwrap() >= before + ALERT_INTERVAL);
+        assert!(gmail.next.unwrap() < before + INTERVAL);
+        gmail.accept(update(true, 2, false));
+        assert_eq!(gmail.unread(), Some(7));
+        assert_eq!(gmail.take_arrivals(), 2);
+        assert_eq!(gmail.take_arrivals(), 0);
+        assert!(gmail.unseen());
+        gmail.acknowledge();
+        gmail.accept(update(true, 1, true));
+        assert!(!gmail.unseen());
+        assert_eq!(gmail.take_arrivals(), 0);
+        gmail.accept(update(true, 1, false));
+        gmail.pause();
+        assert_eq!(gmail.take_arrivals(), 0);
+        assert!(!gmail.unseen());
     }
 
     #[test]

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.29 · Windows 11 x64 · Rust · MIT licence" />
+  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.30 · Windows 11 x64 · Rust · MIT licence" />
 </p>
 
 <p align="center">
@@ -64,9 +64,9 @@ Right-click the bar and open **Settings**. Search by name or description, or sta
 
 ### Plugins and custom pills
 
-**Built-in plugins** · Open **Settings → Plugins** to turn Spotify, Discord or Gmail on or off. Use **Accounts** to connect or disconnect. Turning a plugin off pauses its work and keeps the saved connection.
+**Built-in plugins** · Open **Settings → Plugins** to manage Spotify, Discord, Gmail and Codex. Choose **Codex setup and usage** for local sessions and AI limits.
 
-**Gmail** · To see your unread inbox count, enable Gmail in **Plugins** and follow the [illustrated setup guide](docs/accounts.html#gmail). Google’s permission includes editing labels. Glass reads only the count and makes no changes.
+**Gmail** · See your unread count or turn on **New email alerts** before connecting in **Accounts**. [Illustrated setup guide](docs/accounts.html#gmail)
 
 **On the bar** · Want CPU and memory in one pill? Start with **Pills → Copy template**, save it as a JSON file and select **Import pill**. A pill can show live readings and open an existing Glass panel. Glass accepts up to eight custom definitions. For a live value from another app, [pair a local data file](docs/plugin-feed.md). Templates cannot execute code or sign in to accounts.
 
@@ -113,11 +113,11 @@ Setup never imports certificates or relaxes Windows security settings. A public 
 <summary><strong>Account access and local data</strong></summary>
 
 - **Spotify** requests playlist access through your browser. **Enable playback** adds [Spotify playback permission](https://developer.spotify.com/personal/documentation/web-api/reference/start-a-users-playback) separately. **Discord** uses the desktop client for voice activity and controls. Each integration needs its own public application ID and provider permission. Earlier Discord test builds used a fixed ID. Enter your own ID and reconnect once after upgrading. Never enter tokens, passwords or client secrets.
-- **Gmail** uses a public desktop client ID and Google’s [labels permission](https://developers.google.com/workspace/gmail/api/auth/scopes). While active, the pill checks the inbox count about every two minutes. Glass never fetches email bodies, headers, senders or subjects. You can [remove Google access](https://myaccount.google.com/connections) separately.
+- **Gmail** checks the inbox every two minutes or checks for new arrivals every 30 seconds with optional [metadata access](https://developers.google.com/workspace/gmail/api/auth/scopes). Count-only access permits label edits. Metadata access permits headers. Glass requests IDs, labels and counts, skips message contents and makes no mailbox changes. [Remove Google access](https://myaccount.google.com/connections).
 - **Saved connections** · Windows protects Spotify and Gmail refresh tokens for your account in the installed app’s local cache. Glass Setup excludes that cache from recovery copies. Discord handles its own authorisation. Glass can reconnect when the integration is active. Choose **Disconnect** or **Unlink** in **Accounts** to stop reconnection on this PC.
 - **Local pill data** · A paired helper writes a plain-text snapshot. The file may outlast the reading or the pairing. Keep sensitive information out of it and share the copied path only with a trusted helper.
 - **News, weather and GitHub** contact their providers when requested. Weather uses Open-Meteo and GeoNames. Review [Open-Meteo’s terms](https://open-meteo.com/en/terms) before commercial use. The public GitHub panel covers recent public events only.
-- **Codex** can display locally available usage and session status. The optional local hook has a separate installation and removal path. **Clipboard history** reads Windows history or local ShareX records on demand.
+- **Codex** can display locally available usage and session status. The [optional status helper](docs/accounts.html#codex) has a separate installation and removal path. **Clipboard history** reads Windows history or local ShareX records on demand.
 - The installed desktop records local errors. Diagnostic trials are separate. See [Windows permissions and data handling](crates/platform/README.md).
 
 </details>

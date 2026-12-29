@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-Xkro+wFessm+1tu+owmEXpnTeNLOrRev4z+w1J7dZO8='; base-uri 'none'; form-action 'none'">
-<title>Glass · Spotify, Discord and Gmail setup</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-fGxBYJrqOEj0hQpM2LOW4xfKpAOfHa3rq03EcHGuUmg='; base-uri 'none'; form-action 'none'">
+<title>Glass · Spotify, Discord, Gmail and Codex setup</title>
 <style>
 :root {
   color-scheme: dark;
@@ -27,6 +27,7 @@ body {
 }
 body:has(#discord:target, #discord :target) { --accent: var(--iris); --wash: #939dff1f }
 body:has(#gmail:target, #gmail :target) { --accent: #ffbd9b; --wash: #fa90631c }
+body:has(#codex:target, #codex :target) { --accent: #9bd8ff; --wash: #569fee1d }
 a { color: var(--accent); text-underline-offset: .2em }
 a:hover { text-decoration-thickness: 2px }
 strong { color: var(--ink); font-weight: 600 }
@@ -45,15 +46,15 @@ nav { border-radius: 999px; padding: .25rem; gap: .15rem; background: #ffffff08;
 nav a { padding: .55rem 1.2rem; gap: .55rem; font-size: .94rem; text-decoration: none; font-weight: 600; color: var(--sub); border-radius: inherit; justify-content: center }
 nav svg { width: 1.18rem; height: 1.18rem }
 nav a:hover, summary:hover, button:hover { background: #ffffff0e; color: var(--ink) }
-body:not(:has(#discord:target, #discord :target, #gmail:target, #gmail :target)) nav a[href="#spotify"],
+body:not(:has(article:not(#spotify):target, article:not(#spotify) :target)) nav a[href="#spotify"],
 body:has(#discord:target, #discord :target) nav a[href="#discord"],
+body:has(#codex:target, #codex :target) nav a[href="#codex"],
 body:has(#gmail:target, #gmail :target) nav a[href="#gmail"] {
   background: var(--wash); color: var(--accent); box-shadow: inset 0 0 0 1px var(--line);
 }
 @supports selector(:has(*)) {
-  body:not(:has(#discord:target, #discord :target)) #discord,
-  body:not(:has(#gmail:target, #gmail :target)) #gmail,
-  body:has(#discord:target, #discord :target, #gmail:target, #gmail :target) #spotify { display: none }
+  body:not(:has(article:target, article :target)) article:not(#spotify),
+  body:has(article:target, article :target) article:not(:target):not(:has(:target)) { display: none }
 }
 article { scroll-margin-top: 18rem; margin-bottom: 3rem }
 article > section { margin-top: 2.5rem }
@@ -90,6 +91,7 @@ li::before {
 li > div { align-self: start; margin-top: .2rem }
 .address { flex-wrap: wrap; margin-top: .85rem; gap: .65rem; justify-content: space-between }
 code { font: .91em/1.5 Consolas, monospace; color: var(--ink); overflow-wrap: anywhere; user-select: all }
+pre { margin: 0 1.2rem 1rem; padding: .8rem; background: #090a0c; border-radius: .6rem; white-space: pre-wrap; overflow-wrap: anywhere }
 .address code { padding: .55rem .7rem; background: #090a0c; border: 1px solid var(--line); border-radius: .6rem; color: var(--accent) }
 button { line-height: 1.5; font-family: inherit; font-size: .88rem; font-weight: 600; padding: .66rem .92rem; color: var(--ink); background: #ffffff09; border: 1px solid var(--line); border-radius: 99px; cursor: pointer }
 details { background: #ffffff04; margin-top: .6rem; border: 1px solid var(--line); border-radius: 1rem }
@@ -146,9 +148,9 @@ figure .provider { font-size: .79rem; color: var(--accent) }
   .address { justify-content: flex-start }
   .address code { font-size: .81rem }
 }
-@media (max-width: 23rem) {
-  nav svg { display: none }
-  nav a { padding-inline: .2rem }
+@media (max-width: 30rem) {
+  nav { display: grid; grid-template-columns: 1fr 1fr; border-radius: 1.35rem }
+  nav a { padding-inline: .2rem; min-height: 2.75rem }
 }
 @media print {
   :root, body { background: white; color-scheme: light; --ink: black; --sub: #222; --accent: #17415d; --line: #777 }
@@ -176,11 +178,25 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     <symbol id="voice" viewBox="0 0 24 24">
       <path d="M2 10v4m5-8v12m5-15v18m5-15v12m5-8v4" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>
     </symbol>
-    <symbol id="mail" viewBox="0 0 24 24">
-      <g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round">
-        <rect x="2" y="4.5" width="20" height="15" rx="3.5"/>
-        <path d="m3 6 9 7 9-7"/>
+    <!-- Offline illustration of the app’s circular Gmail icon. -->
+    <linearGradient id="mail-fold">
+      <stop stop-color="#ff63a1"/><stop offset=".36" stop-color="#fc423f"/>
+      <stop offset=".62" stop-color="#fc423f"/><stop offset="1" stop-color="#ffdb00"/>
+    </linearGradient>
+    <linearGradient id="mail-edge" x2="0" y2="1">
+      <stop stop-color="#41c65a"/><stop offset=".37" stop-color="#10bb64"/>
+      <stop offset=".61" stop-color="#00aaae"/><stop offset=".9" stop-color="#388fff"/>
+    </linearGradient>
+    <symbol id="mail" viewBox="0 0 184 184">
+      <circle cx="92" cy="92" r="92" fill="white"/>
+      <g transform="translate(28 28)">
+        <path fill="#fc423f" d="M4 30v76q0 6 6 6h22V46Z"/>
+        <path fill="url(#mail-edge)" d="M124 30v76q0 6-6 6H96V46Z"/>
+        <path fill="url(#mail-fold)" d="M4 30a14 14 0 0 1 22.4-11.2L64 51l37.6-32.2A14 14 0 0 1 124 30q0 6.6-5 11L70 82q-6 5-12 0L9 41Q4 36.6 4 30Z"/>
       </g>
+    </symbol>
+    <symbol id="terminal" viewBox="0 0 24 24">
+      <path d="m5 6 6 6-6 6m8 0h6" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
     </symbol>
     <symbol id="shield" viewBox="0 0 24 24">
       <path d="M12 2 3 5v6q0 7 9 11 9-4 9-11V5ZM8 12l3 3 5-6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
@@ -199,6 +215,7 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     <a href="#spotify"><svg aria-hidden="true"><use href="#music"/></svg>Spotify</a>
     <a href="#discord"><svg aria-hidden="true"><use href="#voice"/></svg>Discord</a>
     <a href="#gmail"><svg aria-hidden="true"><use href="#mail"/></svg>Gmail</a>
+    <a href="#codex"><svg aria-hidden="true"><use href="#terminal"/></svg>Codex</a>
   </nav>
 </header>
 <main>
@@ -471,11 +488,13 @@ figure .provider { font-size: .79rem; color: var(--accent) }
   </section>
 </article>
 <article id="gmail" aria-labelledby="gmail-title">
-  <h1 id="gmail-title">Show your Gmail unread count</h1>
-  <p class="intro">The Gmail pill shows how many unread messages are in your inbox. To set it up for your own account, create a Google Cloud project and give Glass its public desktop client ID.</p>
+  <h1 id="gmail-title">Gmail count and new email alerts</h1>
+  <p class="intro">See your unread inbox count on the taskbar. Turn on alerts if you’d also like a dot on the pill and a notification when new mail arrives, even when the count stays the same.</p>
   <div class="info">
     <svg aria-hidden="true"><use href="#shield"/></svg>
-    <p><strong>Check the permission</strong> · Google’s <a href="https://developers.google.com/workspace/gmail/api/auth/scopes" target="_blank" rel="noopener">Gmail labels permission</a> allows viewing <strong>and editing</strong> labels. Glass requests only the unread count for <code>INBOX</code>. It makes no label changes and fetches no messages, headers, subjects or senders. Leave Gmail disconnected if you don’t want to grant that permission.</p>
+    <p><strong>Choose one <a href="https://developers.google.com/workspace/gmail/api/auth/scopes" target="_blank" rel="noopener">Google permission</a></strong><br>
+      <strong>Count only</strong> · Google allows viewing and editing labels. Glass reads the inbox count and makes no changes.<br>
+      <strong>Count and alerts</strong> · Google allows reading metadata, including headers. Glass checks the count and tracks inbox arrivals using IDs and labels in memory. It never requests senders, subjects, headers or message bodies.</p>
   </div>
   <p class="hint">These pictures are examples. Follow the steps in Glass and Google Cloud. <strong>Keep passwords, tokens, client secrets and credential files out of Glass.</strong></p>
   <ol role="list">
@@ -483,13 +502,14 @@ figure .provider { font-size: .79rem; color: var(--accent) }
       <div>
         <h2>Enable the Gmail plugin</h2>
         <p>Right-click the Glass clock and open <strong>Settings → Plugins → Gmail</strong>. Turn Gmail on, then go to <strong>Settings → Accounts → Gmail</strong>.</p>
-        <p>Google access starts only after you approve the connection. Already have a desktop client ID for a project you trust? <a href="#gmail-connect">Go to Connect in Glass</a>.</p>
+        <p>Leave <strong>New email alerts</strong> off for the count alone, or switch it on for alerts. Already connected? Choose <strong>Disconnect</strong> first, change the setting, then <a href="#gmail-scope">update the permission</a> and sign in again.</p>
       </div>
       <figure aria-hidden="true">
         <div class="panel">
           <b>Glass · Settings</b>
           <div class="row"><span class="provider">Plugins</span><span>Gmail</span><span class="button">On</span></div>
-          <div class="row field focus"><span>Accounts</span><span>Gmail ›</span></div>
+          <div class="row"><span>Accounts</span><span>Gmail ›</span></div>
+          <div class="row field focus"><span>New email alerts</span><span>Off</span></div>
           <svg class="pointer"><use href="#pointer"/></svg>
         </div>
       </figure>
@@ -526,15 +546,16 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     </li>
     <li id="gmail-scope">
       <div>
-        <h2>Choose the labels permission</h2>
-        <p>Open <strong>Data Access → Add or remove scopes</strong>. Find the Gmail API entry ending in <code>gmail.labels</code>. Select that one scope, apply the selection and save. The full permission name is <code>https://www.googleapis.com/auth/gmail.labels</code>.</p>
-        <p>Glass uses the <a href="https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.labels/get" target="_blank" rel="noopener">label lookup</a> to read the <code>messagesUnread</code> number. It doesn’t need access to read, send or delete email.</p>
+        <h2>Match the permission to your setting</h2>
+        <p>Open <strong>Data Access → Add or remove scopes</strong>. Under Gmail API, select the entry ending in <code>gmail.labels</code> for count only or <code>gmail.metadata</code> for alerts. Glass needs just one. Apply the selection and save.</p>
+        <p>Google classifies metadata as restricted. Public apps generally need <a href="https://developers.google.com/identity/protocols/oauth2/production-readiness/restricted-scope-verification" target="_blank" rel="noopener">verification</a>. Personal testing can qualify for an exception.</p>
       </div>
       <figure aria-hidden="true">
         <div class="panel">
-          <b>Data Access</b>
-          <div class="row field focus"><span>✓ Gmail API</span><span>gmail.labels</span></div>
-          <div class="row"><span class="muted">View and edit labels</span><span class="button">Save</span></div>
+          <b>Data Access · Alerts example</b>
+          <div class="row field"><span>Count only</span><span>gmail.labels</span></div>
+          <div class="row field focus"><span>✓ Alerts</span><span>gmail.metadata</span></div>
+          <div class="row"><span class="muted">One permission</span><span class="button">Save</span></div>
           <svg class="pointer"><use href="#pointer"/></svg>
         </div>
       </figure>
@@ -557,32 +578,34 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     <li id="gmail-connect">
       <div>
         <h2>Connect in Glass</h2>
-        <p>Return to <strong>Settings → Accounts → Gmail</strong>. Paste the public ID into <strong>Desktop app client ID</strong> and press <strong>Enter</strong> to save it. Choose <strong>Connect</strong> beside <strong>Gmail inbox count</strong>. Leave Glass running while Google opens in your browser.</p>
+        <p>In <strong>Settings → Accounts → Gmail</strong>, paste the public ID into <strong>Desktop app client ID</strong> and press <strong>Enter</strong>. Check that <strong>New email alerts</strong> matches step 4. Choose <strong>Connect</strong> beside <strong>Gmail</strong> and leave Glass running while Google opens in your browser.</p>
       </div>
       <figure aria-hidden="true">
         <div class="panel">
           <b>Glass · Accounts · Gmail</b>
           <span class="muted">Desktop app client ID</span>
           <div class="field focus">….apps.googleusercontent.com</div>
-          <div class="row"><span>Gmail inbox count</span><span class="button">Connect</span></div>
+          <div class="row"><span>New email alerts</span><span class="provider">On</span></div>
+          <div class="row"><span>Gmail</span><span class="button">Connect</span></div>
           <svg class="pointer"><use href="#pointer"/></svg>
         </div>
       </figure>
     </li>
     <li id="gmail-consent">
       <div>
-        <h2>Review access and check the count</h2>
-        <p>Choose the Google account you added as a tester. Check the app name and the Gmail labels permission. Cancel if the project is unfamiliar or you see a request for wider mail access. If everything matches, approve the request and return to Glass.</p>
-        <p>The pill checks the inbox about every two minutes while active. The number counts unread messages, so Gmail’s conversation count can differ. Select the pill and choose <strong>Refresh</strong> or <strong>Open Gmail</strong>. Your browser may have a different Google account selected.</p>
+        <h2>Approve access and check the pill</h2>
+        <p>Choose your test account. Approve only if the app name and permission match your choices. Return to Glass. The number counts unread messages, so Gmail’s conversation count can differ.</p>
+        <p>While active, Glass checks about every two minutes for count only or every 30 seconds for alerts. The first check after connecting or resuming sets a starting point. Only later arrivals trigger alerts. Delivery can take longer if Google is busy or you’re offline.</p>
+        <p>Click the pill to <strong>Refresh</strong> or <strong>Open Gmail</strong>. Your browser may open a different Google account.</p>
       </div>
       <figure aria-hidden="true">
         <div class="panel">
           <span class="provider">Google · Your app</span>
-          <b>View and edit Gmail labels</b>
+          <b>View Gmail metadata</b>
           <div class="row"><span class="muted">Cancel</span><span class="button">Continue</span></div>
         </div>
         <div class="row" style="margin-top:.7rem">
-          <div class="pill"><svg><use href="#mail"/></svg><strong>3</strong></div>
+          <div class="pill"><svg style="width:26px;height:26px" viewBox="0 0 26 26"><use href="#mail" width="26" height="26"/><circle cx="22" cy="4" r="3.5" fill="var(--accent)" stroke="#18191d" stroke-width="1.5"/></svg><strong>3</strong></div>
           <span>3 unread emails</span>
         </div>
       </figure>
@@ -609,12 +632,104 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     <p class="hint">Google documentation · <a href="https://developers.google.com/workspace/guides/configure-oauth-consent" target="_blank" rel="noopener">Consent and test accounts</a> · <a href="https://developers.google.com/identity/protocols/oauth2/native-app" target="_blank" rel="noopener">Desktop authorisation</a> · <a href="https://support.google.com/accounts/answer/13533235?hl=en-GB" target="_blank" rel="noopener">Remove access</a></p>
   </section>
 </article>
+<article id="codex" aria-labelledby="codex-title">
+  <h1 id="codex-title">See Codex on your taskbar</h1>
+  <p class="intro">Choose a recent thread, open it in Codex and check your available usage and reset times. Live turn status is optional.</p>
+  <div class="info">
+    <svg aria-hidden="true"><use href="#shield"/></svg>
+    <p><strong>Sign in through Codex.</strong> Glass asks the local Codex CLI for recent thread titles, previews and usage. These may be visible on your screen. Keep passwords and API keys out of Glass.</p>
+  </div>
+  <ol role="list">
+    <li id="codex-plugin">
+      <div>
+        <h2>Open Codex and enable the plugin</h2>
+        <p>Sign in to the Windows Codex desktop app and the official standalone Codex CLI. Keep the desktop app running, even in the tray. The CLI alone won’t show the ChatGPT pill.</p>
+        <p>In Glass, open <strong>Settings → Plugins</strong>. Turn on <strong>Codex</strong> and choose <strong>Codex setup and usage</strong> to open the Codex page.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <b>Glass · Plugins</b>
+          <div class="row"><span>Codex</span><span class="provider">On</span></div>
+          <div class="row field focus"><span>Codex setup and usage</span><span>›</span></div>
+          <svg class="pointer"><use href="#pointer"/></svg>
+        </div>
+      </figure>
+    </li>
+    <li id="codex-pills">
+      <div>
+        <h2>Choose what appears</h2>
+        <p>Under <strong>Settings → Pills</strong>, enable <strong>ChatGPT</strong> for sessions or <strong>AI limits</strong> for usage. Choose <strong>Customise → Show on</strong> for each display.</p>
+        <p>Click the ChatGPT pill and refresh. Select a thread to show its title or use its arrow to open it. Under <strong>Settings → Codex</strong>, choose how often to check for changes. Missing limits stay blank.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <b>Glass · Pills</b>
+          <div class="row"><span>ChatGPT</span><span class="button">Customise</span></div>
+          <div class="row"><span>AI limits</span><span class="button">Customise</span></div>
+          <div class="row field focus"><span>Show on</span><span>All</span></div>
+        </div>
+      </figure>
+    </li>
+    <li id="codex-live">
+      <div>
+        <h2>Optional · Show live activity</h2>
+        <p>For start, completion and interruption events, <a href="#codex-helper">set up the separate helper below</a>. The setup kit leaves your hooks alone. The helper can receive prompt and reply text from Codex. It forwards only session and turn IDs and the event type to Glass in memory.</p>
+        <p>After review, turn on <strong>Show live Codex hook status</strong> in Glass. Start a new turn to check the status. The switch controls only the receiver.</p>
+      </div>
+      <figure aria-hidden="true">
+        <div class="panel">
+          <b>Codex CLI · /hooks</b>
+          <div class="row"><code>UserPromptSubmit</code><span class="provider">Started</span></div>
+          <div class="row"><code>Stop</code><span class="provider">Finished</span></div>
+          <div class="row"><code>Interrupt</code><span class="provider">Interrupted</span></div>
+        </div>
+      </figure>
+    </li>
+  </ol>
+  <section aria-labelledby="codex-helper">
+    <h2 id="codex-helper">Optional helper and troubleshooting</h2>
+    <details>
+      <summary>Build and verify the helper</summary>
+      <p>Use the matching reviewed Glass source, its Rust toolchain and dependencies. Run the following in the source folder with PowerShell 7.2 or later as your normal Windows user.</p>
+      <pre><code>cargo build --release --frozen -p glass --example glass-codex</code></pre>
+      <p>Continue only after the build succeeds. Scan the executable, verify its origin and record the SHA-256 of this reviewed build privately. A hash alone does not establish trust. Keep it for removal.</p>
+      <pre><code>$exe = (Resolve-Path .\target\release\examples\glass-codex.exe).Path
+Get-FileHash -LiteralPath $exe -Algorithm SHA256</code></pre>
+    </details>
+    <details>
+      <summary>Register and review the three hooks</summary>
+      <p>Use the same shell. Check that <code>CODEX_HOME</code> points to your actual Codex folder. If it’s unset and you use the default location, set <code>$env:CODEX_HOME = "$HOME\.codex"</code> in this shell. The tool requires an unused <code>hooks.json</code> path and helper folder. If either exists, stop and preserve it.</p>
+      <pre><code>$verifiedHash = Read-Host 'Verified helper SHA-256'
+.\tools\Set-GlassCodexHook.ps1 -Action Enable -Executable $exe -Hash $verifiedHash</code></pre>
+      <p>This creates <code>$env:CODEX_HOME\hooks.json</code> and copies the helper to <code>%LOCALAPPDATA%\Programs\Glass-Codex\glass-codex.exe</code>. Open the Codex CLI using that home and enter <code>/hooks</code>. Review the three events above. Trust them only if the command points to that verified helper. Each runs asynchronously with a two-second timeout. <a href="https://developers.openai.com/codex/hooks/" target="_blank" rel="noopener">Codex hook reference</a></p>
+    </details>
+    <details>
+      <summary>Disable or remove the helper</summary>
+      <p>Disable the three hooks in <code>/hooks</code> to stop helper launches. Normal Glass removal leaves them in place. To remove the helper and registration, use the original Windows account, Codex home, Glass source folder and recorded hash. If the tool reports a mismatch, leave the files intact for review.</p>
+      <pre><code>$verifiedHash = Read-Host 'Original verified helper SHA-256'
+.\tools\Set-GlassCodexHook.ps1 -Action Remove -Hash $verifiedHash</code></pre>
+    </details>
+    <details>
+      <summary>Why are my threads or usage missing?</summary>
+      <p>Glass looks for the standalone CLI at <code>%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe</code>, including its standard link to <code>packages\standalone\current\bin</code> under your Codex home. Check that the CLI and desktop app use the same account, then refresh the pill. Live status also requires the reviewed helper.</p>
+    </details>
+  </section>
+</article>
 </main>
 <footer>
-  <a href="#spotify">Spotify guide</a>　·　<a href="#discord">Discord guide</a>　·　<a href="#gmail">Gmail guide</a>
+  <a href="#spotify">Spotify guide</a>　·　<a href="#discord">Discord guide</a>　·　<a href="#gmail">Gmail guide</a>　·　<a href="#codex">Codex guide</a>
   <p>This guide works offline. Provider links open in your browser and require internet access. Enter account details only on the provider’s sign-in screen.</p>
 </footer>
 <script>
+function markGuide() {
+  const active = document.querySelector(':target')?.closest('article')?.id ?? 'spotify'
+  for (const link of document.querySelectorAll('nav a')) {
+    if (link.hash === '#' + active) link.setAttribute('aria-current', 'page')
+    else link.removeAttribute('aria-current')
+  }
+}
+markGuide()
+addEventListener('hashchange', markGuide)
 for (const button of document.querySelectorAll('.address button')) {
   if (!navigator.clipboard?.writeText) continue
   button.hidden = false

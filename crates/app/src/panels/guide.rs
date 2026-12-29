@@ -11,6 +11,7 @@ const ACTIONS: &[(&str, char, &str)] = &[
     ("accounts:spotify", '\u{e8d6}', "Spotify setup guide"),
     ("accounts:discord", '\u{e720}', "Discord setup guide"),
     ("accounts:gmail", '\u{e715}', "Gmail setup guide"),
+    ("accounts:codex", '\u{e756}', "Codex setup guide"),
     ("clips", '\u{e77f}', "Stash"),
     ("settings:Bar", '\u{e713}', "Customise the bar"),
     ("settings:Pills", '\u{e8a9}', "Customise pills"),
@@ -57,6 +58,8 @@ fn option(v: &mut View, row: Rect, action: &str, glyph: char, label: &str, hint:
     let icon = face.at(11., (face.height - 16.) * 0.5, 16., 16.);
     if action == "start" {
         v.windows_mark(icon);
+    } else if action == "accounts:gmail" {
+        super::gmail::logo(v, face.at(8., (face.height - 22.) * 0.5, 22., 22.), 3.);
     } else {
         v.icon(icon, glyph, 16., v.accent_text());
     }
@@ -225,6 +228,7 @@ mod tests {
         guide(&mut v, panel, &Settings::default(), &mut 0., true);
         let shows = |action| v.hits.iter().any(|hit| hit.action == action);
         assert!(shows("accounts:spotify") && shows("accounts:discord") && shows("accounts:gmail"));
+        assert!(shows("accounts:codex"));
         assert!(shows("settings:Pills") && shows("settings:Bar"));
         assert!(!shows("desktop") && !shows("suspend") && !shows("reveal"));
     }

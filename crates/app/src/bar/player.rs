@@ -166,7 +166,11 @@ impl Pill {
         }
 
         if let Some((title, msg, _)) = &d.toast {
-            v.icon(slot(0., 16.), '\u{EA8F}', 16., v.ink);
+            if *title == "Gmail" {
+                crate::panels::gmail::logo(v, row.at(-2., (row.height - 22.) * 0.5, 22., 22.), 3.);
+            } else {
+                v.icon(slot(0., 16.), '\u{EA8F}', 16., v.ink);
+            }
             let (first, second) = lines(slot(26., row.width - 26.));
             v.text(first, *title, 13., v.ink, true);
             v.text(second, msg, 11.5, v.dim, false);

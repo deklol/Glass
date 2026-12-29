@@ -153,6 +153,15 @@ impl Desktop {
     }
 
     pub(crate) fn open(&mut self, panel: &str) {
+        if matches!(panel, "chatgpt" | "widget:ai") && !self.cfg.enabled(crate::plugins::CODEX.key)
+        {
+            self.banner("Enable Codex in Plugins first.");
+            return;
+        }
+        if panel == "gmail" {
+            self.gmail.acknowledge();
+            self.toast.take_if(|(title, ..)| *title == "Gmail");
+        }
         self.review_removal = false;
         self.selected_pill = None;
         self.selected_display = None;
@@ -827,7 +836,9 @@ impl Desktop {
             }
             "accounts" if matches!(self.panel.as_str(), "settings" | "player" | "guide") => {
                 match arg {
-                    "spotify" | "discord" | "gmail" if !glass_platform::player::open_guide(arg) => {
+                    "spotify" | "discord" | "gmail" | "codex"
+                        if !glass_platform::player::open_guide(arg) =>
+                    {
                         self.banner("Open docs/accounts.html from the Glass release.");
                     }
                     "disconnect" if self.panel == "settings" => match self.disconnect_spotify() {
@@ -902,11 +913,13 @@ impl Desktop {
                     "chatgpt"
                 });
             }
-            "chatgpt" if self.panel == "chatgpt" => match self.chatgpt.command(arg) {
-                Ok(()) if arg.starts_with("open:") => self.open(""),
-                Ok(()) => {}
-                Err(message) => self.banner(message),
-            },
+            "chatgpt" if self.panel == "chatgpt" && self.cfg.enabled(crate::plugins::CODEX.key) => {
+                match self.chatgpt.command(arg) {
+                    Ok(()) if arg.starts_with("open:") => self.open(""),
+                    Ok(()) => {}
+                    Err(message) => self.banner(message),
+                }
+            }
             "hardware" => {
                 if let Some(index) = index {
                     self.scroll = self.monitor.expand(index);
@@ -1088,6 +1101,15 @@ impl Desktop {
                     self.changed = true;
                 }
             }
+            "toggle"
+                if arg == "gmailAlerts"
+                    && (self.cfg.enabled("gmailLink")
+                        || self.gmail.connected()
+                        || self.gmail.busy()
+                        || self.gmail.remembered()) =>
+            {
+                self.banner("Disconnect Gmail first, then change alerts and reconnect.");
+            }
             "toggle" => {
                 self.cfg.toggle(arg);
                 if crate::plugins::find(arg).is_some() {
@@ -1117,7 +1139,11 @@ impl Desktop {
                 self.stop_alerts();
                 self.banner("Windows alerts off · Cleared from Glass");
             }
-            "usageDetails" if self.panel == "widget:ai" && self.codex_running => {
+            "usageDetails"
+                if self.panel == "widget:ai"
+                    && self.codex_running
+                    && self.cfg.enabled(crate::plugins::CODEX.key) =>
+            {
                 self.open("chatgpt")
             }
             "refreshPublic" if self.panel.strip_prefix("widget:") == Some(arg) => {
@@ -2714,6 +2740,40 @@ mod tests {
         d.notify("Glass", "hidden");
         assert!(d.toast.is_none());
         assert_eq!(d.notice.as_ref().unwrap().0, "hidden");
+    }
+
+    #[test]
+    #[ignore = "offscreen plugin settings and synthetic connection flags only"]
+    fn trial_codex_plugin_and_gmail_alert_controls() {
+        let mut d = Desktop::new();
+        d.cfg = crate::settings::Settings::default();
+        d.command("settings:Plugins");
+        let rows = d.cfg.rows(d.page);
+        assert!(
+            rows.iter()
+                .any(|r| r.key == "toggle:plugin.codex" || r.key == "plugin.codex")
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.key == "settings:Codex" && r.button() == "Open")
+        );
+        d.command("settings:Codex");
+        assert_eq!(PAGES[d.page], "Codex");
+        assert!(d.cfg.rows(d.page).iter().any(|r| r.key == "accounts:codex"));
+        d.command("toggle:plugin.codex");
+        d.open("widget:ai");
+        assert_eq!(d.panel, "settings");
+        d.open("chatgpt");
+        assert_eq!(d.panel, "settings");
+        d.command("settings:Accounts");
+        assert!(!d.cfg.enabled("gmailAlerts"));
+        d.command("toggle:gmailAlerts");
+        d.cfg.toggle("gmailLink");
+        d.command("toggle:gmailAlerts");
+        assert!(d.cfg.enabled("gmailAlerts"));
+        d.cfg.toggle("gmailLink");
+        d.command("toggle:gmailAlerts");
+        assert!(!d.cfg.enabled("gmailAlerts") && !d.gmail.busy());
     }
 
     #[test]

@@ -553,6 +553,24 @@ mod tests {
     }
 
     #[test]
+    fn codex_gates_both_pills_and_gmail_alert_consent_is_separate() {
+        let mut cfg = Settings::default();
+        assert!(cfg.enabled("plugin.codex") && !cfg.enabled("gmailAlerts"));
+        cfg.toggle("island:ai");
+        cfg.set_text("display.chatgpt", "Primary");
+        cfg.set_text("display.ai", "Secondary");
+        cfg.toggle("gmailAlerts");
+        cfg.toggle("plugin.codex");
+        let mut restored = decode_preferences(cfg).unwrap();
+        assert!(!restored.pill_active("chatgpt") && !restored.pill_active("ai"));
+        assert!(restored.enabled("gmailAlerts") && !restored.enabled("gmailLink"));
+        restored.toggle("plugin.codex");
+        assert!(restored.pill_active("chatgpt") && restored.pill_active("ai"));
+        assert_eq!(restored.text("display.chatgpt"), "Primary");
+        assert_eq!(restored.text("display.ai"), "Secondary");
+    }
+
+    #[test]
     fn service_switches_never_forget_accounts_or_change_display_choices() {
         let mut cfg = Settings::default();
         assert!(!cfg.pill_active("gmail"));

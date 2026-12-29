@@ -48,12 +48,15 @@ To make a pill, select **Pills → Copy template**, paste the JSON into a plain 
 
 ## Connect accounts
 
-Choose which integrations to use under **Settings → Plugins**. Spotify and Discord start enabled. Gmail and Local pill data start disabled. Open **Settings → Accounts** and choose **Open guide** under Spotify, Discord voice or Gmail. Enter a public application ID and press **Enter** to save it locally. Never enter a password, token or client secret.
+Choose which integrations to use under **Settings → Plugins**. Spotify, Discord and Codex start enabled. Gmail and Local pill data start disabled. Open **Settings → Accounts** and choose **Open guide** under Spotify, Discord voice or Gmail. Enter a public application ID and press **Enter** to save it locally. Never enter a password, token or client secret.
 
 - [Spotify playlists](../../docs/accounts.html#spotify) → **Connect** asks for permission to read your playlists. Installed Glass tries to reconnect after restart without opening your browser. Windows media controls work without connecting. **Enable playback** requests separate permission to start tracks on the active Spotify device.
 - **Settings → Accounts → Spotify → Disconnect** stops automatic reconnection and clears the saved refresh token while keeping manually pinned playlists. Changing the Spotify client ID also clears the token.
 - [Discord desktop](../../docs/accounts.html#discord) → **Connect** requests control of the local Discord desktop app for voice events and controls. Discord restricts access. Glass saves the application ID and your choice to connect. It asks Discord desktop for silent approval on restart and saves no Discord token. **Unlink** stops reconnection and updates, clears portraits and leaves the call running.
-- [Gmail](../../docs/accounts.html#gmail) → **Connect** uses a public Google **Desktop app** client ID. Google's permission includes editing labels. Glass only reads the unread message count for your inbox, about every two minutes while the pill is active. It never fetches messages or headers or changes labels. **Disconnect** clears the local connection. You can also [remove Google access](https://myaccount.google.com/connections).
+- [Gmail](../../docs/accounts.html#gmail) uses a Google Desktop app client ID. Count only checks unread mail every two minutes. Enable **New email alerts** before connecting to check for new inbox messages every 30 seconds. To switch modes, disconnect and reconnect. You can also [remove Google access](https://myaccount.google.com/connections).
+- [Codex](../../docs/accounts.html#codex) uses your local Codex installation. **Plugins → Codex setup and usage** covers the ChatGPT and AI limits pills and the separate live activity helper. Disabling the plugin leaves external hooks in place.
+
+The Gmail product icon in `assets/gmail.png` identifies the [Google service](https://about.google/intl/account/products/). Gmail and its logo are trademarks of Google LLC. The code licence does not grant rights to Google’s marks.
 
 To hide Discord or Gmail, choose **Pills → Customise → Show on → None** beside that pill. Turning off a plugin pauses its work and keeps the saved connection. To stop reconnection, choose **Disconnect** or **Unlink** in **Accounts**.
 

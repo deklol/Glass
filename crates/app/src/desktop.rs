@@ -33,7 +33,7 @@ use std::{
 
 struct Sample {
     feeds: crate::plugins::Feeds,
-    codex_running: bool,
+    codex_detection: Option<u64>,
     collected: Instant,
     stats: Stats,
     hardware: Option<HardwareSample>,
@@ -55,6 +55,7 @@ struct Watch {
     feeds: crate::plugins::FeedKeys,
     meters: sources::MeterDemand,
     codex: bool,
+    codex_session: u64,
     gaming: bool,
     hardware: bool,
     game_session: u64,
@@ -66,7 +67,7 @@ impl Watch {
         let details = panel.strip_prefix("widget:").unwrap_or(panel);
         let active = |id: &str| details == id || cfg.pill_active(id);
         let hardware = active("hardware");
-        let codex = active("chatgpt") || active("ai");
+        let codex = cfg.enabled(crate::plugins::CODEX.key) && (active("chatgpt") || active("ai"));
         let mut meters = sources::MeterDemand {
             cpu: hardware || active("cpu"),
             memory: active("memory"),
@@ -87,6 +88,9 @@ impl Watch {
             || self.codex != codex
             || self.meters != meters;
         self.feeds = feeds;
+        self.codex_session = self
+            .codex_session
+            .wrapping_add(u64::from(self.codex != codex));
         self.codex = codex;
         self.meters = meters;
         changed
@@ -109,6 +113,10 @@ impl Watch {
 
     fn accepts(self, sample: &HardwareSample) -> bool {
         self.hardware && self.hardware_session == sample.session
+    }
+
+    fn codex_running(self, detection: Option<u64>) -> bool {
+        self.codex && detection == Some(self.codex_session)
     }
 }
 
@@ -212,7 +220,7 @@ impl Observer {
                     if watch.hardware_session != next.hardware_session {
                         hardware = None;
                     }
-                    if watch.codex && !next.codex {
+                    if watch.codex_session != next.codex_session {
                         codex = Default::default();
                     }
                     watch = next;
@@ -239,7 +247,8 @@ impl Observer {
                             .flatten()
                             .filter_map(|key| Some((key, glass_platform::pill_feed::read(key)?)))
                             .collect(),
-                        codex_running: watch.codex && codex.running(),
+                        codex_detection: (watch.codex && codex.running())
+                            .then_some(watch.codex_session),
                         collected,
                         stats,
                         hardware: reading,
@@ -651,7 +660,11 @@ impl Desktop {
             ));
         } else {
             self.toast = None;
-            self.banner(text)
+            if title == "Gmail" {
+                self.banner(format!("Gmail · {text}"));
+            } else {
+                self.banner(text);
+            }
         }
     }
 
@@ -726,6 +739,14 @@ impl Desktop {
 
     pub fn catalog_ready(&self) -> bool {
         self.observer.catalog.is_none()
+    }
+
+    pub(crate) fn stop_codex(&mut self) {
+        self.codex_running = false;
+        self.chatgpt = Default::default();
+        if matches!(self.panel.as_str(), "chatgpt" | "widget:ai") {
+            self.open("");
+        }
     }
 
     pub fn stop_local(&mut self) {
@@ -911,7 +932,7 @@ impl Desktop {
             && let Some(sample) = self.observer.observations.take()
         {
             self.sampled_at = Some(sample.collected);
-            self.codex_running = sample.codex_running;
+            self.codex_running = self.observer.watch.codex_running(sample.codex_detection);
             if !self.codex_running && self.panel == "chatgpt" {
                 self.open("");
             }
@@ -1690,6 +1711,24 @@ mod observation_tests {
     }
 
     #[test]
+    fn disabled_codex_rejects_stale_panels_and_old_process_detections_after_reenable() {
+        let mut cfg = Settings::default();
+        let mut watch = Watch::default();
+        watch.update(&cfg, "", None);
+        let previous = Some(watch.codex_session);
+        assert!(watch.codex_running(previous));
+        cfg.toggle(crate::plugins::CODEX.key);
+        assert!(watch.update(&cfg, "chatgpt", None));
+        assert!(!watch.codex_running(previous) && !watch.codex);
+        watch.update(&cfg, "widget:ai", None);
+        assert!(!watch.codex);
+        cfg.toggle(crate::plugins::CODEX.key);
+        assert!(watch.update(&cfg, "widget:ai", None));
+        assert!(watch.codex && !watch.codex_running(previous));
+        assert!(watch.codex_running(Some(watch.codex_session)));
+    }
+
+    #[test]
     fn hidden_pills_release_samplers_but_open_panels_keep_their_sources() {
         let mut cfg = Settings::default();
         cfg.toggle("island:hardware");
@@ -1764,7 +1803,7 @@ mod observation_tests {
     fn sample(cpu: f32, watch: Watch, at: Instant) -> Sample {
         Sample {
             feeds: Vec::new(),
-            codex_running: false,
+            codex_detection: None,
             collected: at,
             stats: Stats {
                 cpu: Some(cpu),

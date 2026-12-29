@@ -60,7 +60,7 @@ pub(super) fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
     let id = id(d);
     let body = r.at(18., -d.scroll, r.width - 36., r.height);
     let settings = match id {
-        "ai" => "settings:AI limits".to_owned(),
+        "ai" => "settings:Codex".to_owned(),
         "github" => "settings:Accounts".to_owned(),
         "weather" => "settings:Weather".to_owned(),
         _ => format!("configurePill:{id}"),

@@ -12,7 +12,7 @@ pub const PAGES: [&str; 16] = [
     "Start and search",
     "Notifications",
     "Shortcuts",
-    "AI limits",
+    "Codex",
     "Plugins",
     "Accounts",
     "Weather",
@@ -405,11 +405,25 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ),
     ],
     &[
-        ("", "ChatGPT", Heading),
+        ("", "Connect Codex", Heading),
+        ("settings:Plugins", "Plugins", Action("Open")),
+        (
+            "",
+            "1. Turn on Codex under Plugins. Sign in to the Codex desktop app and keep it running. Install the official Codex CLI for local usage and thread details.",
+            Note,
+        ),
+        (
+            "",
+            "2. Under Pills, enable ChatGPT for sessions and AI limits for usage. Choose where to show each. Glass uses your local session.",
+            Note,
+        ),
+        ("settings:Pills", "Pills", Action("Open")),
+        ("", "Optional live activity", Heading),
+        ("accounts:codex", "Codex setup guide", Action("Open guide")),
         ("codexBridge", "Show live Codex hook status", Toggle(true)),
         (
             "",
-            "The pill appears while the Codex desktop app is running, including in the tray. Live status needs the Glass hooks reviewed in Codex. This switch controls the receiver only.",
+            "3. For Thinking and completion events, install the separate Glass helper using the Codex guide. Review its three hooks with /hooks in Codex. This switch only controls the receiver.",
             Note,
         ),
         (
@@ -480,12 +494,13 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ("accounts:gmail", "Step-by-step guide", Action("Open guide")),
         ("gmail:console", "Google Cloud clients", Action("Open")),
         ("gmailApp", "Desktop app client ID", Text("")),
+        ("gmailAlerts", "New email alerts", Toggle(false)),
         (
             "",
-            "Google allows reading and changing labels. Glass only reads the unread inbox count. It never retrieves emails.",
+            "Count only uses label access, which also permits edits. Alerts use metadata access, which allows headers. Glass checks IDs, labels and counts without reading headers or changing mail.",
             Note,
         ),
-        ("gmail:connect", "Gmail inbox count", Action("Connect")),
+        ("gmail:connect", "Gmail", Action("Connect")),
         ("gmail:disconnect", "Gmail on this PC", Action("Disconnect")),
         ("", "GitHub", Heading),
         ("githubUser", "GitHub username", Text("")),
@@ -620,6 +635,7 @@ fn indexed_defaults_match_the_first_declared_field() {
 impl Row {
     pub fn button(&self) -> &'static str {
         match self.key.as_str() {
+            "settings:Codex" => return "Open",
             "accounts:library" if self.label == "Saved Spotify connection" => return "Playlists",
             "system:startup" => return "Open Windows",
             key if key.starts_with("configurePill:") => return "Customise",
@@ -673,6 +689,14 @@ impl Settings {
                         key: key.into(),
                         label: label.into(),
                         kind,
+                        unavailable: None,
+                    });
+                }
+                if plugin.key == crate::plugins::CODEX.key {
+                    rows.push(Row {
+                        key: "settings:Codex".into(),
+                        label: "Codex setup and usage".into(),
+                        kind: Kind::Action,
                         unavailable: None,
                     });
                 }
@@ -739,6 +763,12 @@ impl Settings {
                 label: label.into(),
                 kind,
                 unavailable: match key {
+                    "widget:ai" if !self.enabled(crate::plugins::CODEX.key) => {
+                        Some("Enable Codex in Plugins first")
+                    }
+                    "gmailAlerts" if self.enabled("gmailLink") => {
+                        Some("Disconnect Gmail before changing alerts")
+                    }
                     "gmail:connect" if !self.enabled(crate::plugins::GMAIL.key) => {
                         Some("Enable Gmail in Plugins first")
                     }

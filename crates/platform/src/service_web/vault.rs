@@ -49,6 +49,10 @@ pub(crate) const GMAIL: Vault = Vault {
     file: "Glass.Gmail.v1",
     valid_client: crate::gmail::valid_client_id,
 };
+pub(crate) const GMAIL_ALERTS: Vault = Vault {
+    file: "Glass.Gmail.Alerts.v1",
+    valid_client: crate::gmail::valid_client_id,
+};
 static STORAGE: Mutex<()> = Mutex::new(());
 
 // Serialize vault changes with cancellation. A late response cannot undo Disconnect.
@@ -362,6 +366,10 @@ mod tests {
         assert!(GMAIL.binding("Glass.Desktop_test", &client).is_err());
         let gmail = GMAIL.binding("Glass.Desktop_test", google).unwrap();
         assert_ne!(context, gmail);
+        assert_ne!(
+            gmail,
+            GMAIL_ALERTS.binding("Glass.Desktop_test", google).unwrap()
+        );
         assert!(gmail.starts_with("Glass.Gmail.v1\0"));
     }
 

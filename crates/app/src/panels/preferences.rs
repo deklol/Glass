@@ -504,6 +504,9 @@ fn hint(row: &Row) -> Option<&'static str> {
         "scale" => "Applies to the bar and menus",
         "discordApp" => "Public numeric ID only. Press Enter to save.",
         "spotifyApp" | "gmailApp" => "Public ID only. Never paste a secret. Press Enter to save.",
+        "gmailAlerts" => {
+            "Check for new inbox messages every 30 seconds while active. Disconnect first to change this, then sign in again."
+        }
         "changeStartup" => "Start automatically when you sign in to Windows.",
         "system:startup" => "Manage startup in Windows Settings, then reopen Glass settings.",
         "uninstall" => "Review how to restore Windows and remove Glass.",

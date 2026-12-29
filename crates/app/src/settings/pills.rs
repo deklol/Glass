@@ -239,7 +239,7 @@ impl Settings {
         let link = match id {
             "discord" | "gmail" | "github" => Some("Accounts"),
             "weather" => Some("Weather"),
-            "chatgpt" | "ai" => Some("AI limits"),
+            "chatgpt" | "ai" => Some("Codex"),
             "apps" | "tray" => Some("Bar"),
             "status" => Some("General"),
             _ => None,

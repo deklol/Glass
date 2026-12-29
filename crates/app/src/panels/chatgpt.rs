@@ -22,6 +22,7 @@ const LOOKUP_DELAY: Duration = Duration::from_secs(60);
 const HISTORY: usize = 32;
 const REFRESH: &str = "chatgpt:refresh";
 type Response = Result<Snapshot, &'static str>;
+type Pending = (Receiver<Response>, codex::SnapshotRequest);
 
 struct Turn {
     event: Event,
@@ -152,7 +153,7 @@ pub(crate) struct State {
     inbox: Option<ReceiverState>,
     activity: Activity,
     lookup: bool,
-    pending: Option<Receiver<Response>>,
+    pending: Option<Pending>,
     snapshot: Option<Snapshot>,
     checked: Option<Instant>,
     stamp: String,
@@ -177,12 +178,13 @@ impl State {
         }
         self.lookup = false;
         let (send, result) = sync_channel(1);
-        self.pending = Some(result);
+        let (request, read) = codex::snapshot_request();
+        self.pending = Some((result, request));
         // A failed spawn or interrupted worker disconnects the channel.
         let _ = thread::Builder::new()
             .name("Glass Codex".into())
             .spawn(move || {
-                let _ = send.send(codex::snapshot());
+                let _ = send.send(read());
             });
     }
 
@@ -193,6 +195,11 @@ impl State {
         background: bool,
         running: bool,
     ) -> bool {
+        if !cfg.enabled(crate::plugins::CODEX.key) {
+            // A stale panel must not keep a receiver alive or start a new read.
+            let subscribed = self.inbox.take().is_some();
+            return self.tick(false, false) || subscribed;
+        }
         let chat = cfg.pill_active("chatgpt");
         let usage = cfg.pill_active("ai");
         let enabled = open || chat || usage;
@@ -296,7 +303,7 @@ impl State {
         if entered && self.checked.is_none_or(|at| at.elapsed() >= CACHE) {
             self.refresh();
         }
-        let Some(pending) = &self.pending else {
+        let Some((pending, _request)) = &self.pending else {
             return false;
         };
         let result = match pending.try_recv() {
@@ -838,11 +845,15 @@ mod tests {
     use super::*;
     use glass_ui::view::{Paint, target};
 
+    fn synthetic(receiver: Receiver<Response>) -> Pending {
+        (receiver, codex::snapshot_request().0)
+    }
+
     fn ready(snapshot: Snapshot) -> State {
         let (send, receive) = sync_channel(1);
         send.send(Ok(snapshot)).unwrap();
         let mut state = State {
-            pending: Some(receive),
+            pending: Some(synthetic(receive)),
             ..Default::default()
         };
         assert!(state.tick(true, true));
@@ -1038,7 +1049,7 @@ mod tests {
             ..Default::default()
         }))
         .unwrap();
-        state.pending = Some(receive);
+        state.pending = Some(synthetic(receive));
         assert!(state.tick(true, true));
         assert!(state.selected.is_none() && !state.expanded);
         assert_eq!(state.pill_text().0, "Glass");
@@ -1058,7 +1069,7 @@ mod tests {
         for (time, unseen) in [(10, false), (11, true), (11, true)] {
             let (send, receive) = sync_channel(1);
             send.send(Ok(snapshot(time))).unwrap();
-            state.pending = Some(receive);
+            state.pending = Some(synthetic(receive));
             assert!(state.tick(true, false));
             assert_eq!(state.unseen, unseen);
         }
@@ -1133,12 +1144,39 @@ mod tests {
     fn a_failed_worker_clears_stale_account_data_and_no_polling_starts() {
         let mut state = ready(Snapshot::default());
         let (sender, pending) = sync_channel(1);
-        state.pending = Some(pending);
+        state.pending = Some(synthetic(pending));
         drop(sender);
         assert!(state.tick(true, true));
         assert_eq!(state.status(), "Unavailable");
         assert!(state.snapshot.is_none());
         assert!(!state.tick(true, true));
         assert!(state.pending.is_none());
+    }
+
+    #[test]
+    fn disabled_plugin_discards_an_open_panel_its_cache_and_late_replies() {
+        let mut cfg = crate::settings::Settings::default();
+        cfg.toggle(crate::plugins::CODEX.key);
+        assert!(!cfg.enabled(crate::plugins::CODEX.key));
+        let mut state = ready(Snapshot {
+            primary: Some(Limit {
+                used_percent: 31,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(state.limits(), [Some(31), None]);
+        let (send, receive) = sync_channel(1);
+        state.pending = Some(synthetic(receive));
+        state
+            .activity
+            .record(event("a", "1", Kind::Start), Instant::now());
+        assert!(state.sync(&cfg, true, true, true));
+        assert!(!state.open && state.inbox.is_none() && state.pending.is_none());
+        assert!(state.activity.0.is_empty() && state.stamp.is_empty());
+        assert!(send.try_send(Ok(Snapshot::default())).is_err());
+        assert_eq!(state.limits(), [None; 2]);
+        assert!(state.command("refresh").is_err());
+        assert!(!state.sync(&cfg, true, true, true));
     }
 }

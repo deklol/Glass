@@ -11,7 +11,7 @@ use std::{
     os::windows::{io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc::sync_channel,
+    sync::mpsc::{Receiver, SyncSender, sync_channel},
     thread,
     time::Duration,
 };
@@ -203,11 +203,40 @@ fn link(path: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(path)))
 }
 
+/// Dropping the UI request wakes only its own worker. It never waits on a
+/// child or needs a timer on the UI thread.
+pub struct SnapshotRequest(SyncSender<Option<Snapshot>>);
+
+impl Drop for SnapshotRequest {
+    fn drop(&mut self) {
+        let _ = self.0.try_send(None);
+    }
+}
+
+pub fn snapshot_request() -> (
+    SnapshotRequest,
+    impl FnOnce() -> Result<Snapshot, &'static str>,
+) {
+    let (send, receive) = sync_channel(1);
+    (SnapshotRequest(send.clone()), move || {
+        snapshot(send, receive)
+    })
+}
+
 /// Worker only. A separate stdio server cannot infer another client's active
 /// turn. Preserve "notLoaded" as unknown, never infer activity from timestamps.
-pub fn snapshot() -> Result<Snapshot, &'static str> {
+fn snapshot(
+    send: SyncSender<Option<Snapshot>>,
+    receive: Receiver<Option<Snapshot>>,
+) -> Result<Snapshot, &'static str> {
+    if receive.try_recv().is_ok() {
+        return Err(FAILED);
+    }
     let exe = installed_cli().ok_or(MISSING)?;
     let (_file, _) = open_file(&exe, FileKind::App).map_err(|_| MISSING)?;
+    if receive.try_recv().is_ok() {
+        return Err(FAILED);
+    }
     let mut session = Session(
         Command::new(&exe)
             .args(["app-server", "--stdio"])
@@ -221,11 +250,13 @@ pub fn snapshot() -> Result<Snapshot, &'static str> {
     );
     let input = session.0.stdin.take().ok_or(FAILED)?;
     let output = session.0.stdout.take().ok_or(FAILED)?;
-    let (send, receive) = sync_channel(1);
+    if receive.try_recv().is_ok() {
+        return Err(FAILED);
+    }
     let reader = thread::Builder::new()
         .name("Glass Codex protocol".into())
         .spawn(move || {
-            let _ = send.send(query(input, output));
+            let _ = send.try_send(query(input, output));
         })
         .map_err(|_| FAILED)?;
     let reply = receive.recv_timeout(Duration::from_secs(7));
@@ -320,9 +351,22 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_one_read_wakes_only_its_worker_without_waiting_for_space() {
+        let (first, first_reply) = sync_channel(1);
+        let (second, second_reply) = sync_channel(1);
+        drop(SnapshotRequest(first));
+        assert_eq!(first_reply.try_recv(), Ok(None));
+        assert!(second_reply.try_recv().is_err());
+        second.try_send(Some(Snapshot::default())).unwrap();
+        drop(SnapshotRequest(second));
+        assert_eq!(second_reply.try_recv(), Ok(Some(Snapshot::default())));
+    }
+
+    #[test]
     #[ignore = "reads signed-in Codex metadata via an on-demand local CLI"]
     fn installed_codex_snapshot() {
-        let data = snapshot().expect("local protocol snapshot");
+        let (_request, read) = snapshot_request();
+        let data = read().expect("local protocol snapshot");
         assert!(data.threads.len() <= COUNT);
         assert!(data.threads.iter().all(|t| valid_id(&t.id)));
         println!(
