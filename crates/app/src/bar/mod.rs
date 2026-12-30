@@ -250,6 +250,14 @@ fn launcher_inset(cfg: &crate::settings::Settings) -> f32 {
     (cfg.number("padding") as f32 - (slot - edge) * 0.5).max(0.)
 }
 
+fn waiting_for_provider(d: &Desktop, id: &str) -> bool {
+    match id {
+        "chatgpt" => !d.codex_running,
+        "discord" => d.cfg.enabled("discordLink") && !d.discord.snapshot().connected,
+        _ => false,
+    }
+}
+
 fn geometry(
     d: &Desktop,
     view: &View,
@@ -265,7 +273,7 @@ fn geometry(
     let mut parts = Vec::new();
     let tray = d.tray_count();
     for id in cfg.visible_order(tray > 0) {
-        if (id == "chatgpt" && !d.codex_running)
+        if waiting_for_provider(d, id)
             || d.suppressed(id)
             || !cfg.visible_on(id, d.display, primary)
         {
@@ -621,7 +629,7 @@ pub(crate) fn draw(d: &Desktop, v: &mut View, mut frame: Frame<'_>) -> usize {
     // With every pill hidden, keep its display controls reachable.
     if d.bar.is_empty()
         && d.cfg.visible_order(d.tray_count() > 0).all(|id| {
-            !d.cfg.visible_on(id, d.display, frame.primary) || (id == "chatgpt" && !d.codex_running)
+            !d.cfg.visible_on(id, d.display, frame.primary) || waiting_for_provider(d, id)
         })
     {
         let edge = (d.cfg.number("edge") as f32).max(2.);

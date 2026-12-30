@@ -195,7 +195,13 @@ pub(super) fn launcher(
                 }
                 (format!("example-{id}"), action, Some(active))
             }
-            Tile::App(id, _) if id < 0 => (id.to_string(), format!("launch:{}", -id - 1), None),
+            Tile::App(id, name) if id < 0 => {
+                let action = format!("launch:{}", -id - 1);
+                if v.collect_access {
+                    v.labels.insert(action.clone(), format!("Open {name}"));
+                }
+                (id.to_string(), action, None)
+            }
             Tile::App(id, _) => {
                 let active = window
                     .filter(|w| Scope::for_bar(cfg, d.display).includes(w.secondary, w.display))

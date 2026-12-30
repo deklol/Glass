@@ -60,7 +60,7 @@ function Invoke-GlassGitHub {
         "repos/$repo" { return (@{full_name=$repo; private=!$mock.Public; archived=$false} | ConvertTo-Json) }
         "repos/$repo/releases" {
             if ($args -contains '--paginate') {
-                if ($mock.BlankLines) { Write-Output '' '  ' }
+                if ($mock.BlankLines) { Write-Output '' '  ' 'downloads-v0.1.38' }
                 if ($mock.Duplicate) { return $tag }
                 return
             }
@@ -126,7 +126,7 @@ Assert-Blocked { Save-GlassUpdate $info @{Version=[version]'10.0.0.0'} '' } 'new
 Assert-Blocked { Save-GlassUpdate $info @{Version=[version]'1.0.0.0'} '' -Recovery } 'match the installed'
 if (Get-GlassLatest) { throw 'Empty feed returned an update.' }
 $mock.BlankLines = $true
-if ((Get-GlassLatest) -or (Get-GlassTags)) { throw 'Blank GitHub output was treated as a release.' }
+if ((Get-GlassLatest) -or (Get-GlassTags)) { throw 'Blank output or companion downloads were treated as a release.' }
 $mock.Duplicate = $true
 $revision.draft = $false
 if ((Get-GlassLatest).Hash -cne $hash) { throw 'Unexpected latest release hash.' }

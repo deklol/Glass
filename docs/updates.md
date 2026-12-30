@@ -1,6 +1,6 @@
 # Updating Glass through GitHub
 
-Each private [Glass release](https://github.com/deklol/Glass/releases) has one Windows x64 ZIP. A source commit alone does not publish an update. You need access to the private repository.
+Each stable [Glass update](https://github.com/deklol/Glass/releases/latest) has one Windows x64 ZIP. Standalone and portable downloads use a separate private pre-release tagged `downloads-v<version>`. Never attach them to the stable release because installed updaters require exactly one asset. A source commit alone does not publish an update. You need access to the private repository.
 
 ## Settings → About
 

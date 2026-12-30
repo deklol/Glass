@@ -1,0 +1,31 @@
+Glass Portable 0.1.39
+Windows 11 x64  /  Private test build
+
+Get started
+  1. Exit any installed or portable copy of Glass.
+  2. Extract the ZIP to your own writable local folder.
+  3. Verify the Glass signature and open Glass-Portable.exe as a normal user.
+     Stop if the publisher is unexpected or the signature is untrusted.
+
+Glass takes over the taskbar for this session. Explorer stays running.
+The bar and emergency supervisor start together. Close Glass before moving
+the folder or disconnecting a removable drive.
+
+Return to Windows
+  Right-click the Glass bar and choose Exit Glass.
+  Ctrl + Alt + Shift + G closes a responsive Glass desktop.
+  Ctrl + Alt + Shift + R requests recovery through the separate supervisor.
+
+Your data
+  Settings, local caches and error logs live in Data beside the application.
+  Keep this folder private. It may include personal notes and local paths.
+  Spotify and Gmail sign-ins are session-only in this edition. Windows or a
+  provider may still remember permissions granted outside Glass.
+
+Updates and removal
+  This build does not register an app, startup entry or administrator helper.
+  To update, exit Glass and replace the program with the next verified
+  portable build. Keep Data to retain your preferences.
+  To remove, exit Glass and delete the extracted folder when you are sure
+  you no longer need its contents. Revoke linked accounts separately through
+  the providers if desired. The installed edition is managed separately.

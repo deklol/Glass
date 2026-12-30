@@ -128,7 +128,9 @@ function Get-GlassInstall {
 function Get-GlassTags([switch]$Stable) {
     $query = if ($Stable) { '.[] | select(.draft == false and .prerelease == false) | .tag_name' } else { '.[].tag_name' }
     Invoke-GlassGitHub api --hostname github.com "repos/$repo/releases" --paginate --jq $query |
-        Where-Object { ![string]::IsNullOrWhiteSpace($_) }
+        # Companion downloads live on their own tag. Keep validating every
+        # other version, including draft update releases, before publishing.
+        Where-Object { ![string]::IsNullOrWhiteSpace($_) -and $_ -cnotmatch '^downloads-v[0-9]+\.[0-9]+\.[0-9]+$' }
 }
 
 function Get-GlassLatest {

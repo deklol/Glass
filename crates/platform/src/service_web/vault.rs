@@ -69,7 +69,7 @@ pub(crate) fn valid_refresh_token(token: &str) -> bool {
 }
 
 const LIMIT: usize = 16 * 1024;
-const UNAVAILABLE: &str = "Windows could not open the saved sign-in.";
+pub(crate) const UNAVAILABLE: &str = "Windows could not open the saved sign-in.";
 const SESSION_ONLY: &str = "Connected for this session only.";
 const INVALID: &str = "Saved sign-in is unavailable. Connect again.";
 

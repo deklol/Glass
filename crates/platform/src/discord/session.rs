@@ -39,7 +39,7 @@ fn retry_after(reason: &str, previous: Duration, uptime: Duration) -> Option<Dur
     };
     let (min, max) = match reason {
         RENEW if uptime >= Duration::from_secs(30) => return Some(Duration::ZERO),
-        pipe::ABSENT => (1, 15),
+        pipe::ABSENT => (1, 2),
         pipe::UNTRUSTED => (30, 60),
         service_web::DISCORD_LIMIT => (60, 300),
         TIMEOUT | REFRESH | RENEW | pipe::CLOSED | service_web::NETWORK | service_web::TIMEOUT => {
@@ -53,6 +53,8 @@ fn retry_after(reason: &str, previous: Duration, uptime: Duration) -> Option<Dur
 fn rpc_error(cmd: &str, data: &Value) -> &'static str {
     match data["code"].as_u64() {
         Some(5001 | 5002) => TIMEOUT,
+        // An internal RPC error while the client loads is not a refusal.
+        Some(1000) if data["error"].is_null() => REFRESH,
         Some(4005) if matches!(cmd, "SUBSCRIBE" | "GET_SELECTED_VOICE_CHANNEL") => REFRESH,
         Some(5000)
             if matches!(
@@ -108,11 +110,14 @@ pub(super) fn run(shared: &Shared, mut interactive: bool) {
             return;
         }
         let message = result.err().unwrap_or(RENEW);
+        let retry = retry_after(message, delay, uptime);
         if last_status != Some(message) {
-            shared.publish(&Arc::new(Snapshot::status(message)), None);
+            let mut status = Snapshot::status(message);
+            status.retrying = retry.is_some();
+            shared.publish(&Arc::new(status), None);
             last_status = Some(message);
         }
-        let Some(next) = retry_after(message, delay, uptime) else {
+        let Some(next) = retry else {
             return;
         };
         delay = next;
@@ -471,6 +476,15 @@ fn reconnect_backs_off_across_short_sessions_and_resets_after_stable_access() {
         Some(Duration::from_secs(1))
     );
     assert_eq!(retry_after(RENEW, delay, RECHECK), Some(Duration::ZERO));
+    let starting = rpc_error("AUTHORIZE", &json!({"code":1000}));
+    assert_eq!(
+        retry_after(starting, Duration::ZERO, Duration::ZERO),
+        Some(Duration::from_secs(1))
+    );
+    assert_eq!(
+        retry_after(pipe::ABSENT, RECHECK, Duration::ZERO),
+        Some(Duration::from_secs(2))
+    );
     let stale = rpc_error("SUBSCRIBE", &json!({"code":4005}));
     assert_eq!(
         retry_after(stale, Duration::ZERO, Duration::ZERO),

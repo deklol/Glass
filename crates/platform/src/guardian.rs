@@ -568,11 +568,11 @@ const READINESS: Duration = Duration::from_millis(32);
 static PARENT: OnceLock<OwnedHandle> = OnceLock::new();
 
 pub fn supervised_desktop() -> bool {
-    crate::diagnostics::desktop_trial() || installed_desktop()
+    crate::diagnostics::desktop_trial() || PARENT.get().is_some()
 }
 
 pub fn installed_desktop() -> bool {
-    PARENT.get().is_some()
+    PARENT.get().is_some() && crate::PORTABLE_DATA.get().is_none()
 }
 
 pub(crate) fn parent_handle() -> Option<HANDLE> {
@@ -617,8 +617,11 @@ fn single_instance(name: &HSTRING) -> io::Result<Option<OwnedHandle>> {
     }
 }
 
-fn sign_in() -> io::Result<ExitCode> {
+fn sign_in(installed: bool) -> io::Result<ExitCode> {
     let Some(_single) = single_instance(&HSTRING::from("Local\\Glass.Desktop.Supervisor"))? else {
+        if !installed {
+            return Err(io::Error::other("Exit the running copy of Glass first."));
+        }
         return Ok(ExitCode::SUCCESS);
     };
     let started = Instant::now();
@@ -710,7 +713,10 @@ fn setup_sign_in(args: &[OsString]) -> ExitCode {
     }
 }
 
-pub(crate) fn packaged<A: crate::Host>(app: impl FnOnce() -> A) -> io::Result<ExitCode> {
+pub(crate) fn desktop<A: crate::Host>(
+    app: impl FnOnce() -> A,
+    installed: bool,
+) -> io::Result<ExitCode> {
     // Only the separate one-window helper may run elevated. Refuse before
     // starting the launcher, processing settings or hiding Explorer.
     // SAFETY: This pseudo-handle is always valid and must not be closed.
@@ -719,14 +725,20 @@ pub(crate) fn packaged<A: crate::Host>(app: impl FnOnce() -> A) -> io::Result<Ex
         return Err(io::Error::other("Glass requires a normal user token"));
     }
     let args: Vec<_> = env::args_os().skip(1).collect();
-    if matches!(
-        args.first().and_then(|flag| flag.to_str()),
-        Some(SETUP_SIGN_IN | SETUP_DISABLE_SIGN_IN)
-    ) {
+    if installed
+        && matches!(
+            args.first().and_then(|flag| flag.to_str()),
+            Some(SETUP_SIGN_IN | SETUP_DISABLE_SIGN_IN)
+        )
+    {
         return Ok(setup_sign_in(&args));
     }
-    let Some(pid) = supervisor_id(&args)? else {
-        return sign_in();
+    let parent = supervisor_id(&args)?;
+    if !installed {
+        crate::init_portable()?;
+    }
+    let Some(pid) = parent else {
+        return sign_in(installed);
     };
     watch_parent(pid)?;
     let result = crate::window::run(app);

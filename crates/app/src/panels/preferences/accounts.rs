@@ -109,6 +109,15 @@ impl Account {
             "Connected"
         } else if session.pending.contains(&Some(self)) {
             "Waiting for approval"
+        } else if self == Self::Discord && self.saved(&d.cfg) {
+            let voice = d.discord.snapshot();
+            if voice.retrying || voice.connecting {
+                "Waiting for Discord"
+            } else if !voice.status.is_empty() {
+                voice.status
+            } else {
+                "Sign-in saved"
+            }
         } else if self.saved(&d.cfg) {
             "Sign-in saved"
         } else {

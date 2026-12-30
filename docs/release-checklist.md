@@ -1,4 +1,13 @@
-# Glass 0.1.38 release checklist
+# Glass 0.1.39 release checklist
+
+**Private test build.** The installed and portable editions share the existing local signing identity. Use the installed edition to retain Spotify sign-in on this PC.
+
+- [x] Run formatting, strict Clippy, frozen release builds, 857 default tests and 39 additional offscreen checks. Exercise the silent Discord retry policy, transient Spotify failures, and portable data placement.
+- [x] Verify the signed update (2,850,173 bytes), standalone installer (3,053,848 bytes), and signed executable in the portable ZIP (2,536,766 bytes). Check preparation, signing, setup, staged reuse and tamper rejection offline.
+- [ ] Rehearse a cold sign-in with Discord delayed, a temporarily offline network, and a real Spotify token refresh. Verify saved pins after sign-out.
+- [ ] Exercise the portable desktop, exit and supervisor recovery separately from the installed app. Confirm Windows work areas and alignment on all supported edges with each theme.
+
+## Previous release 0.1.38
 
 **Private test build. Hold public distribution.** The Windows x64 update is 2,848,613 bytes. The standalone installer is 3,051,800 bytes. Both use the existing local test identity.
 

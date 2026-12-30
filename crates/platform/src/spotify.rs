@@ -202,6 +202,7 @@ pub struct Spotify {
     client: String,
     remembered: bool,
     retry: Option<Instant>,
+    reconnect_delay: Duration,
 }
 
 impl Spotify {
@@ -401,6 +402,7 @@ impl Spotify {
         self.session = None;
         self.retry = None;
         self.remembered = false;
+        self.reconnect_delay = Duration::ZERO;
         self.library = Library::default();
         self.selection = tracks::Selection::default();
         self.client.clear();
@@ -549,17 +551,32 @@ impl Spotify {
         self.selection = tracks::Selection::default();
         self.session = None;
         self.playback = None;
-        if self.remembered && matches!(error, NETWORK | TIMEOUT | SPOTIFY_LIMIT) {
-            let delay = if error == SPOTIFY_LIMIT { 300 } else { 60 };
-            self.retry = Some(Instant::now() + Duration::from_secs(delay));
-        } else {
-            self.remembered = false;
-            self.retry = None;
+        if self.remembered
+            && matches!(
+                error,
+                NETWORK | TIMEOUT | SPOTIFY_LIMIT | crate::service_web::vault::UNAVAILABLE
+            )
+        {
+            self.reconnect_delay = if error == SPOTIFY_LIMIT {
+                Duration::from_secs(300)
+            } else {
+                (self.reconnect_delay * 2).clamp(Duration::from_secs(2), Duration::from_secs(60))
+            };
+            self.retry = Some(Instant::now() + self.reconnect_delay);
+            return if error == SPOTIFY_LIMIT {
+                error
+            } else {
+                "Reconnecting to Spotify automatically…"
+            };
         }
+        self.remembered = false;
+        self.retry = None;
+        self.reconnect_delay = Duration::ZERO;
         error
     }
 
     fn accept(&mut self, update: Update) -> &'static str {
+        self.reconnect_delay = Duration::ZERO;
         self.remembered = update.remembered;
         self.session = Some(update.session);
         match update.library {
@@ -771,6 +788,7 @@ mod tests {
             client: String::new(),
             remembered: false,
             retry: None,
+            reconnect_delay: Duration::ZERO,
         };
         assert!(spotify.playlists().is_empty());
         assert!(spotify.poll());
@@ -785,7 +803,13 @@ mod tests {
         client.resume("");
         assert!(!client.busy());
         client.remembered = true;
-        client.failed(crate::service_web::NETWORK);
+        client.failed(crate::service_web::vault::UNAVAILABLE);
+        assert!(client.remembered && client.retry.is_some());
+        assert_eq!(client.reconnect_delay, Duration::from_secs(2));
+        for seconds in [4, 8, 16, 32, 60, 60] {
+            client.failed(crate::service_web::NETWORK);
+            assert_eq!(client.reconnect_delay, Duration::from_secs(seconds));
+        }
         assert!(client.remembered && client.retry.is_some());
         client.failed(crate::service_web::SPOTIFY_REVOKED);
         assert!(!client.remembered && client.retry.is_none());

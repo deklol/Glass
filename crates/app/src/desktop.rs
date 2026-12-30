@@ -703,7 +703,11 @@ impl Desktop {
             writable,
             reduced_motion: false,
         };
-        if writable && glass_platform::guardian::installed_desktop() && desktop.cfg.first_open() {
+        if writable
+            && glass_platform::guardian::supervised_desktop()
+            && !glass_platform::diagnostics::desktop_trial()
+            && desktop.cfg.first_open()
+        {
             desktop.open_accounts(None);
             desktop.welcome_open = true;
             // The first normal save records that setup was offered, even if skipped.

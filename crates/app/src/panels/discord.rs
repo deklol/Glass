@@ -233,7 +233,9 @@ fn channel(s: &Snapshot) -> &str {
 }
 
 fn state_label(s: &Snapshot) -> &'static str {
-    if s.connecting {
+    if s.retrying {
+        "Discord"
+    } else if s.connecting {
         "Connecting…"
     } else if s.connected {
         "Not in voice"
@@ -455,7 +457,7 @@ fn disconnected(voice: &VoiceView<'_>, v: &mut View, r: Rect) {
     };
     message(v, r.at(0., HEADER, r.width, 60.), description);
     let button = r.at((r.width - 156.) * 0.5, r.height - 54., 156., 36.);
-    if s.connected {
+    if s.connected || s.retrying {
         if let Some(index) = voice.app {
             v.button(button, "Open Discord", format!("launch:{index}"), true);
         }
@@ -834,6 +836,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn waiting_for_desktop_does_not_request_new_consent() {
+        let mut state = Snapshot::default();
+        state.retrying = true;
+        assert_eq!(state_label(&state), "Discord");
     }
 
     #[test]

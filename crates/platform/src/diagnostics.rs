@@ -2,7 +2,7 @@
 mod crash;
 mod errors;
 pub use errors::failure;
-pub(crate) use errors::production;
+pub(crate) use errors::{install as local_errors, production};
 mod performance;
 
 use performance::Performance;

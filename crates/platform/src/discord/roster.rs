@@ -7,6 +7,7 @@ pub struct Snapshot {
     pub members: Vec<Member>,
     pub connected: bool,
     pub connecting: bool,
+    pub retrying: bool,
     pub in_voice: bool,
     pub muted: bool,
     pub deafened: bool,

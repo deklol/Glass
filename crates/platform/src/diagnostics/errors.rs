@@ -37,7 +37,7 @@ pub(crate) fn production(family: &str) {
     }
 }
 
-fn install(folder: PathBuf) {
+pub(crate) fn install(folder: PathBuf) {
     if LOCAL.set(folder).is_err() {
         return;
     }

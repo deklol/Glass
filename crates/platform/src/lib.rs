@@ -101,9 +101,58 @@ fn package_family() -> Option<Option<String>> {
     }
 }
 
+// Set once by the standalone desktop entry point in both supervisor and child.
+// Never use the working directory, a shared preview profile, or MSIX LocalState.
+static PORTABLE_DATA: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn portable_data(exe: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use std::io::{Error, ErrorKind};
+
+    let root = exe
+        .parent()
+        .ok_or_else(|| Error::other("Missing application folder"))?;
+    files::local_directory(root).map_err(Error::other)?;
+    let data = root.join("Data");
+    match std::fs::create_dir(&data) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    files::local_directory(&data).map_err(Error::other)?;
+    Ok(data)
+}
+
+fn init_portable() -> std::io::Result<()> {
+    let data = portable_data(&std::env::current_exe()?)?;
+    PORTABLE_DATA
+        .set(data.clone())
+        .map_err(|_| std::io::Error::other("Already started"))?;
+    diagnostics::local_errors(data);
+    Ok(())
+}
+
+#[test]
+fn portable_data_stays_next_to_the_executable_and_rejects_a_file() {
+    let root = std::env::temp_dir().join(format!("glass-portable-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let exe = root.join("Glass-Portable.exe");
+    let data = root.join("Data");
+    std::fs::write(&data, "existing").unwrap();
+    assert!(portable_data(&exe).is_err());
+    assert_eq!(std::fs::read_to_string(&data).unwrap(), "existing");
+    std::fs::remove_file(&data).unwrap();
+    assert_eq!(portable_data(&exe).unwrap(), data);
+    assert_eq!(portable_data(&exe).unwrap(), data);
+    std::fs::remove_dir(data).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
 /// Do not silently fall back to a different settings store on identity errors.
 pub fn settings_folder() -> Option<std::path::PathBuf> {
     use windows::Storage::ApplicationData;
+    if let Some(folder) = PORTABLE_DATA.get() {
+        return Some(folder.clone());
+    }
     if let Some(path) = diagnostics::settings_folder() {
         return Some(path);
     }
@@ -126,8 +175,20 @@ pub fn preview<A: Host>(app: impl FnOnce() -> A) -> ExitCode {
     match package_family() {
         Some(Some(family)) => {
             diagnostics::production(&family);
-            return guardian::packaged(app).unwrap_or_else(|error| {
+            return guardian::desktop(app, true).unwrap_or_else(|error| {
                 diagnostics::failure("desktop.failure", error.raw_os_error().unwrap_or(-1).into());
+                ExitCode::FAILURE
+            });
+        }
+        Some(None) if cfg!(feature = "portable") => {
+            return guardian::desktop(app, false).unwrap_or_else(|error| {
+                diagnostics::failure("portable.failure", error.raw_os_error().unwrap_or(-1).into());
+                if std::env::args_os().len() > 1 { return ExitCode::FAILURE; }
+                let message = HSTRING::from(format!(
+                    "Glass Portable could not start.\n{error}\n\nExtract it to a writable local folder and run as a normal user."
+                ));
+                // SAFETY: Both strings remain live until the modal dialog returns.
+                unsafe { MessageBoxW(None, &message, w!("Glass Portable"), MB_ICONERROR) };
                 ExitCode::FAILURE
             });
         }
