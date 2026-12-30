@@ -414,20 +414,14 @@ fn fit(
             apps.1 = apps.1.min(limit);
         }
     }
-    // Give back search space and loose icon spacing before scaling down
+    // Reduce loose icon spacing before scaling down
     // large docks. On very narrow displays keep the existing scroll path.
     let over = (total(&parts) - avail / target).max(0.);
     if over > 0.
         && matches!(cfg.text("theme"), "Frosted" | "Metro")
         && let Some((_, length, _)) = parts.iter_mut().find(|(id, ..)| id == "apps")
     {
-        let floor = 2. * launcher_inset(cfg)
-            + 4. * (num("iconSize") + 5.)
-            + if cfg.text("theme") == "Frosted" {
-                100.
-            } else {
-                0.
-            };
+        let floor = 2. * launcher_inset(cfg) + 4. * (num("iconSize") + 5.);
         *length -= over.min((*length - floor).max(0.));
     }
     let w = total(&parts);

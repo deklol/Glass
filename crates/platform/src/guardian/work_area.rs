@@ -2,10 +2,13 @@
 //! area. The UI retains a recovery copy on its own HWND if the supervisor dies.
 use super::Window;
 use glass_ui::view::WorkArea;
+use std::time::{Duration, Instant};
 use windows::{
     Win32::{
         Foundation::{HANDLE, HWND, LPARAM, RECT, WPARAM},
-        Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
+        Graphics::Gdi::{
+            GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+        },
         UI::{
             HiDpi::*,
             Shell::{
@@ -15,7 +18,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{PCWSTR, w},
+    core::{BOOL, PCWSTR, w},
 };
 
 const REQUEST: PCWSTR = w!("Glass.Insets");
@@ -103,25 +106,50 @@ fn info(id: isize) -> Option<MONITORINFO> {
         .then_some(m)
 }
 
-fn set(mut target: RECT) -> bool {
-    // SAFETY: Synchronous input from a local RECT. No profile write. Notify
-    // asynchronously without pointers so a hung app cannot stall recovery.
+// Notify only the affected maximised clients and the Glass interface. A
+// broadcast also reaches Explorer, which owns the hidden tray reservation.
+unsafe extern "system" fn work_changed(hwnd: HWND, id: LPARAM) -> BOOL {
+    // SAFETY: Only query borrowed top-level HWNDs. No pointers cross processes.
+    unsafe {
+        if IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && (IsZoomed(hwnd).as_bool() || read(hwnd, REQUEST).is_some())
+            && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).0 as isize == id.0
+            && let Err(e) = SendNotifyMessageW(
+                hwnd,
+                WM_SETTINGCHANGE,
+                WPARAM(SPI_SETWORKAREA.0 as usize),
+                LPARAM(0),
+            )
+        {
+            crate::diagnostics::failure("guardian.work_area_notify", i64::from(e.code().0));
+        }
+    }
+    BOOL(1)
+}
+
+fn set(id: isize, target: RECT) -> bool {
+    let mut input = target;
+    // SAFETY: Synchronous stack rectangle. Neither persistence nor broadcast flags.
     unsafe {
         if let Err(e) = SystemParametersInfoW(
             SPI_SETWORKAREA,
             0,
-            Some((&raw mut target).cast()),
+            Some((&raw mut input).cast()),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         ) {
             crate::diagnostics::failure("guardian.work_area", i64::from(e.code().0));
             return false;
         }
-        if let Err(e) = SendNotifyMessageW(
-            HWND_BROADCAST,
-            WM_SETTINGCHANGE,
-            WPARAM(SPI_SETWORKAREA.0 as usize),
-            LPARAM(0),
-        ) {
+        let Some(actual) = info(id) else { return false };
+        if actual.rcWork != target {
+            crate::diagnostics::failure(
+                "guardian.work_area_readback",
+                i64::from(target.bottom - actual.rcWork.bottom),
+            );
+            return false;
+        }
+        if let Err(e) = EnumWindows(Some(work_changed), LPARAM(id)) {
             crate::diagnostics::failure("guardian.work_area_notify", i64::from(e.code().0));
         }
     }
@@ -155,7 +183,7 @@ pub(crate) fn detach(hwnd: HWND, id: isize) {
         && applied.rect(m.rcMonitor) == m.rcWork
         && original.rect(m.rcMonitor) != m.rcWork
     {
-        set(original.rect(m.rcMonitor));
+        set(id, original.rect(m.rcMonitor));
     }
     // SAFETY: Called before destroying this Glass window.
     unsafe {
@@ -187,15 +215,60 @@ struct Saved {
     monitor: RECT,
     original: RECT,
     applied: RECT,
+    reverted_at: Option<Instant>,
+    retried: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recheck {
+    Stable,
+    Wait,
+    Retry,
+    Yield,
+    Refused,
 }
 
 impl Saved {
+    // Only correct a return to the exact pre-change rectangle. Another
+    // appbar, a changed display or a second refusal ends our claim.
+    fn review(&mut self, m: &MONITORINFO, now: Instant) -> Recheck {
+        if self.owns(m) {
+            self.reverted_at = None;
+            return Recheck::Stable;
+        }
+        if m.rcMonitor != self.monitor || m.rcWork != self.original {
+            return Recheck::Yield;
+        }
+        if self.retried {
+            return Recheck::Refused;
+        }
+        let start = *self.reverted_at.get_or_insert(now);
+        if now.duration_since(start) < Duration::from_millis(300) {
+            return Recheck::Wait;
+        }
+        self.retried = true;
+        Recheck::Retry
+    }
+
     fn owns(&self, m: &MONITORINFO) -> bool {
         self.monitor == m.rcMonitor && self.applied == m.rcWork
     }
 
+    fn apply(&self, hwnd: HWND) -> bool {
+        // Publish rollback information before the call so an interrupted
+        // handoff is recoverable. The UI also checks the actual rectangle.
+        if !write(hwnd, APPLIED, Insets::between(self.monitor, self.applied)) {
+            return false;
+        }
+        if set(self.id, self.applied) {
+            return true;
+        }
+        write(hwnd, APPLIED, Insets::between(self.monitor, self.original));
+        false
+    }
+
     fn restore(&self) -> bool {
-        !info(self.id).is_some_and(|m| self.owns(&m)) || set(self.original)
+        !info(self.id).is_some_and(|m| self.owns(&m)) || set(self.id, self.original)
     }
 }
 
@@ -422,6 +495,26 @@ impl Reservations {
                     bar.refresh(r.monitor);
                 }
             }
+            let now = Instant::now();
+            self.saved.retain_mut(|s| {
+                let Some(m) = info(s.id) else { return false };
+                match s.review(&m, now) {
+                    Recheck::Stable | Recheck::Wait => true,
+                    Recheck::Retry => self
+                        .current
+                        .iter()
+                        .find(|r| r.id == s.id)
+                        .is_some_and(|r| s.apply(r.hwnd)),
+                    Recheck::Yield => false,
+                    Recheck::Refused => {
+                        crate::diagnostics::failure(
+                            "guardian.work_area_reverted",
+                            i64::from(s.applied.bottom - m.rcWork.bottom),
+                        );
+                        false
+                    }
+                }
+            });
             return;
         }
 
@@ -464,18 +557,23 @@ impl Reservations {
             if target == m.rcWork {
                 continue;
             }
-            if !write(r.hwnd, ORIGINAL, Insets::between(r.monitor, m.rcWork))
-                || !write(r.hwnd, APPLIED, Insets::between(r.monitor, target))
-                || !set(target)
-            {
+            if !write(r.hwnd, ORIGINAL, Insets::between(r.monitor, m.rcWork)) {
                 continue;
             }
-            self.saved.push(Saved {
+            let mut saved = Saved {
                 id: r.id,
                 monitor: r.monitor,
                 original: m.rcWork,
                 applied: target,
-            });
+                reverted_at: None,
+                retried: false,
+            };
+            if !saved.apply(r.hwnd) {
+                // A shell update may still be settling. Retry only if Windows
+                // continues to report exactly the original reservation.
+                saved.reverted_at = Some(Instant::now());
+            }
+            self.saved.push(saved);
         }
     }
 }
@@ -560,6 +658,67 @@ mod tests {
     }
 
     #[test]
+    fn two_monitors_can_recover_a_single_shell_reset_without_an_endless_loop() {
+        let start = Instant::now();
+        for (x, w, h) in [(0, 2560, 1440), (2560, 1920, 1080)] {
+            for top in [0, 32, 36, 46] {
+                let monitor = RECT {
+                    left: x,
+                    top: 0,
+                    right: x + w,
+                    bottom: h,
+                };
+                let original = RECT {
+                    top,
+                    bottom: h - 48,
+                    ..monitor
+                };
+                let tray = RECT {
+                    top: h - 48,
+                    ..monitor
+                };
+                let applied = plan(monitor, original, Some(tray), Insets([0, top, 0, 0])).unwrap();
+                assert_eq!(applied, RECT { top, ..monitor });
+                let mut saved = Saved {
+                    id: 1,
+                    monitor,
+                    original,
+                    applied,
+                    reverted_at: None,
+                    retried: false,
+                };
+                let mut m = MONITORINFO {
+                    rcMonitor: monitor,
+                    rcWork: applied,
+                    ..Default::default()
+                };
+                assert_eq!(saved.review(&m, start), Recheck::Stable);
+                m.rcWork = original;
+                assert_eq!(saved.review(&m, start), Recheck::Wait);
+                assert_eq!(
+                    saved.review(&m, start + Duration::from_millis(300)),
+                    Recheck::Retry
+                );
+                m.rcWork = applied;
+                assert_eq!(
+                    saved.review(&m, start + Duration::from_secs(1)),
+                    Recheck::Stable
+                );
+                m.rcWork = original;
+                assert_eq!(
+                    saved.review(&m, start + Duration::from_secs(2)),
+                    Recheck::Refused
+                );
+                m.rcWork.left += 1;
+                assert_eq!(
+                    saved.review(&m, start + Duration::from_secs(3)),
+                    Recheck::Yield
+                );
+            }
+        }
+    }
+
+    #[test]
     fn request_roundtrips_and_never_treats_no_property_as_a_request() {
         for a in [
             Insets([0; 4]),
@@ -613,6 +772,8 @@ mod tests {
                 monitor: m,
                 original,
                 applied,
+                reverted_at: None,
+                retried: false,
             };
             let mut now = MONITORINFO {
                 rcMonitor: m,

@@ -1,4 +1,13 @@
-# Glass 0.1.45 release checklist
+# Glass 0.1.46 release checklist
+
+**Private test build.** Reveal side launchers on hover by default, keep Start search off the Frosted dock and check each session work area after requesting it.
+
+- [x] Formatting, strict Clippy, 868 standard tests and 47 additional offline checks. Simulate a 48 px Explorer strip on 2560×1440 and 1920×1080 displays with different header heights. Cover a stable request, one retry, repeated rejection and a competing reservation.
+- [x] Check Linux reveal and retraction with unchanged work area, fixed side overrides and the first app slot in both Frosted modes. Inspect offscreen renders with synthetic icons.
+- [x] Verify the signed update (2,886,665 bytes), portable archive (2,571,378 bytes), installer (3,090,712 bytes) and simulated recovery.
+- [ ] Check both real Windows work areas and visible maximised frames after a theme switch and Explorer refresh. Watch the second monitor for flashing and check recovery on exit. Offline checks cannot establish whether Explorer keeps the requested work area.
+
+## Previous release 0.1.45
 
 **Private test build.** Register fixed edges with Windows, stop repeated work-area writes and use separate pill popouts by default. Remove the doubled white edge on Metro and Frosted. Use a blue tile treatment on Metro.
 

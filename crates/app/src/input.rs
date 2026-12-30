@@ -725,7 +725,6 @@ impl Desktop {
             "startFolder" | "startPin" if self.panel == "start" => {
                 start::folders::command(self, key, arg);
             }
-            "dockSearch" => self.open("start"),
             "menuStart" | "menuSearch" | "menuClips" => {
                 self.open(if key == "menuClips" { "clips" } else { "start" });
                 self.panel_source = Some("menubar");

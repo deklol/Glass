@@ -1879,8 +1879,23 @@ mod observation_tests {
                     assert_eq!(area.top, 0.);
                 }
                 if theme == "Linux" {
+                    assert!(d.hidden && d.panel_rect("apps").is_none());
+                    assert_eq!((area.left, area.right), (0., 0.));
+                    d.input(Event::Move(w / 2., h - 1.));
+                    assert!(d.hidden);
+                    d.input(Event::Move(1., h / 2.));
+                    let visible = draw(&mut d);
+                    assert_eq!(visible.work_area, Some(area));
                     let rail = d.panel_rect("apps").unwrap();
-                    assert!(rail.x >= 8. && area.left >= rail.x + rail.width && rail.y > area.top);
+                    assert!(rail.x >= 8. && rail.y > area.top);
+                    let wave = visible
+                        .layers
+                        .iter()
+                        .find(|l| l.key == "bar:apps")
+                        .unwrap()
+                        .wave
+                        .unwrap();
+                    assert!(wave.frame(true, 0.).0 <= -rail.x - rail.width);
                     assert_eq!(2. * rail.y + rail.height, h);
                     assert!(rail.height < h - 2. * area.top);
                     d.samples.command("open");
@@ -1889,6 +1904,11 @@ mod observation_tests {
                     assert!(extended.height > rail.height && extended.y > area.top);
                     assert_eq!(2. * extended.y + extended.height, h);
                     d.samples.command("clear");
+                    d.input(Event::Move(w / 2., h / 2.));
+                    d.last_seen = Instant::now() - Duration::from_secs(1);
+                    d.check_deadlines();
+                    assert!(d.hidden);
+                    assert_eq!(draw(&mut d).work_area, Some(area));
                     continue;
                 }
                 assert!(d.hidden && d.panel_rect("apps").is_none(), "{theme}");
@@ -2012,9 +2032,19 @@ mod observation_tests {
                 }
             }
             assert!(d.panel_rect("apps").unwrap().height >= 68.);
-            assert_eq!(
-                d.actions.iter().any(|h| h.action == "dockSearch"),
-                theme == "Frosted"
+            assert!(!d.actions.iter().any(|h| h.action == "dockSearch"));
+            let slots: Vec<_> = visible
+                .layers
+                .iter()
+                .filter(|l| l.key.starts_with("launcher:"))
+                .take(2)
+                .map(|l| l.bounds)
+                .collect();
+            assert_eq!(slots.len(), 2);
+            assert!(
+                slots[1].x > slots[0].x
+                    && slots[1].x - slots[0].x <= d.cfg.number("slot") as f32 + 8.,
+                "unused space after Start in {theme} {mode}"
             );
             d.open("start");
             let view = draw(&mut d);
@@ -2261,6 +2291,7 @@ mod observation_tests {
         d.cfg.set_text(&secondary_key("bar"), "Show");
         d.cfg.set_text(&secondary_key("theme"), "Mac");
         d.cfg.set_text(&secondary_key("position"), "Right");
+        d.cfg.set_text(&secondary_key("hide"), "Never");
         let view = || View::new(1920., 1080., (-1., -1.), false);
         d.bind_display(main);
         let mut first = view();
@@ -2305,6 +2336,7 @@ mod observation_tests {
         d.overlay = true;
         d.cfg.set_text("theme", "Linux");
         d.cfg.set_text("position", "Left");
+        d.cfg.set_text("hide", "Never");
         d.open("");
         let portrait = || View::new(1080., 1920., (-1., -1.), false);
         let clock = |hits: &[Hit]| {

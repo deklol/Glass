@@ -235,6 +235,7 @@ impl Settings {
         self.theme_value(theme, "hide")
             .and_then(serde_json::Value::as_str)
             .unwrap_or(match (theme, edge) {
+                (_, "Left" | "Right") => "Always",
                 ("Mac" | "Drive" | "Clean" | "Minimalist" | "Frosted" | "Metro", "Bottom") => {
                     "Always"
                 }
