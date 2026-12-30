@@ -326,7 +326,7 @@ fn draw_status(
         let font = (height * 0.69).min(width / (0.7 * label.len() as f32));
         v.rect(badge.inset(-scale), height / 2. + scale, v.base, 1.);
         v.rect(badge, height / 2., 0xd92138, 1.);
-        v.center(badge, label, font, 0xffffff, true);
+        v.badge_text(badge, label, font, 0xffffff);
     }
 }
 
@@ -454,8 +454,54 @@ mod tests {
                 && face.rect.x + face.rect.width > icon.x + icon.width
         );
         assert!(matches!(face.paint, Paint::Fill(_, 0xd92138, _)));
-        assert!(matches!(&items[2].paint, Paint::Text { rgb: 0xffffff, value, .. } if value=="4"));
+        assert!(
+            matches!(&items[2].paint, Paint::BadgeText { rgb: 0xffffff, value, .. } if value=="4")
+        );
         assert!(v.hits.is_empty());
+    }
+
+    #[test]
+    #[ignore = "offscreen DirectWrite rasterization of taskbar counts"]
+    fn notification_digits_are_visually_centred() {
+        use glass_platform::guardian::tray::TaskButtonStatus;
+        let counts = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 40, 99, 100];
+        let width = 64 * counts.len();
+        let mut v = View::new(width as f32, 48., (-1., -1.), false);
+        v.layer("badges", Rect::new(0., 0., width as f32, 48.));
+        for (i, count) in counts.into_iter().enumerate() {
+            let icon = Rect::new(i as f32 * 64., 0., 56., 56.);
+            let status = TaskButtonStatus {
+                window_id: 1,
+                identity: 1,
+                badge: Some(count),
+                progress: None,
+            };
+            draw_status(&mut v, icon, icon, 2., &status);
+        }
+        let items = &v.layers[0].items;
+        let pixels = glass_platform::render_fixture(items, width as u32, 48).unwrap();
+        for (i, count) in counts.into_iter().enumerate() {
+            let badge = items[3 * i + 1].rect;
+            let (mut left, mut top, mut right, mut bottom) = (width, 48, 0, 0);
+            for y in 0..48 {
+                for x in i * 64..(i + 1) * 64 {
+                    // Green channel distinguishes white glyphs from the red face.
+                    if pixels[(y * width + x) * 4 + 1] > 140 {
+                        left = left.min(x);
+                        top = top.min(y);
+                        right = right.max(x + 1);
+                        bottom = bottom.max(y + 1);
+                    }
+                }
+            }
+            assert!(right > left && bottom > top);
+            let dx = (left + right) as f32 * 0.5 - (badge.x + badge.width * 0.5);
+            let dy = (top + bottom) as f32 * 0.5 - (badge.y + badge.height * 0.5);
+            assert!(
+                dx.abs() <= 1. && dy.abs() <= 1.,
+                "count {count} offset {dx}, {dy}"
+            );
+        }
     }
 
     #[test]
@@ -479,7 +525,7 @@ mod tests {
                     draw_status(&mut v, icon, surface, scale, &status);
                     let items = &v.layers[0].items;
                     assert!(
-                        matches!(&items.last().unwrap().paint, Paint::Text { value, .. } if value == label)
+                        matches!(&items.last().unwrap().paint, Paint::BadgeText { value, .. } if value == label)
                     );
                     for item in items {
                         let r = item.rect;
@@ -520,7 +566,7 @@ mod tests {
                 assert!(v.hits.is_empty());
                 assert_eq!(items[2].rect.width, icon.width * 0.25);
                 assert!(
-                    matches!(&items.last().unwrap().paint,Paint::Text{value,..} if value == "99+")
+                    matches!(&items.last().unwrap().paint,Paint::BadgeText{value,..} if value == "99+")
                 );
                 for item in items {
                     let r = item.rect;

@@ -1409,7 +1409,10 @@ impl Canvas<'_> {
         };
         for (index, item) in items.iter().enumerate() {
             let rect = item.rect;
-            let clip = if matches!(item.paint, Paint::Text { .. } | Paint::Field { .. }) {
+            let clip = if matches!(
+                item.paint,
+                Paint::Text { .. } | Paint::BadgeText { .. } | Paint::Field { .. }
+            ) {
                 Some(item.clip.map_or(rect, |c| c.intersection(rect)))
             } else {
                 item.clip
@@ -1526,6 +1529,25 @@ impl Canvas<'_> {
                     None,
                 ),
                 Paint::Ring(fraction, rgb, light) => self.ring(r, *fraction, *rgb, *light)?,
+                Paint::BadgeText { value, size, rgb } => {
+                    let label = self
+                        .painter
+                        .text(value, *size, DWRITE_FONT_WEIGHT_SEMI_BOLD, 0)?;
+                    let layout = &label.layout;
+                    // DirectWrite measures overhang from the layout box. Exclude
+                    // both side bearings and the space reserved for descenders.
+                    let ink = layout.GetOverhangMetrics()?;
+                    let origin = Vector2::new(
+                        r.x + (r.width - layout.GetMaxWidth() + ink.left - ink.right) * 0.5,
+                        cy - (layout.GetMaxHeight() - ink.top + ink.bottom) * 0.5,
+                    );
+                    self.context.DrawTextLayout(
+                        origin,
+                        layout,
+                        &self.brush(*rgb, 1.)?,
+                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                    );
+                }
                 Paint::Text {
                     value,
                     size,

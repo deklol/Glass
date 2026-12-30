@@ -104,6 +104,11 @@ pub enum Paint {
         center: bool,
         icon: bool,
     },
+    BadgeText {
+        value: String,
+        size: f32,
+        rgb: u32,
+    },
     Ring(f32, u32, bool),
     Field {
         value: String,
@@ -140,9 +145,10 @@ impl Paint {
                 *radius *= factor;
                 *width *= factor;
             }
-            Self::Text { size, .. } | Self::Field { size, .. } | Self::Clock(_, size, ..) => {
-                *size *= factor
-            }
+            Self::Text { size, .. }
+            | Self::BadgeText { size, .. }
+            | Self::Field { size, .. }
+            | Self::Clock(_, size, ..) => *size *= factor,
             Self::Line(dx, dy, width, _) => {
                 *dx *= factor;
                 *dy *= factor;
@@ -1031,6 +1037,11 @@ impl View {
                 speed: speed.clamp(10., 60.),
             });
         }
+    }
+
+    /// Centre the visible ink of a compact count, independent of line spacing.
+    pub fn badge_text(&mut self, r: Rect, value: String, size: f32, rgb: u32) {
+        self.push(r, Paint::BadgeText { value, size, rgb });
     }
 
     pub fn center(&mut self, r: Rect, value: impl Into<String>, size: f32, rgb: u32, bold: bool) {

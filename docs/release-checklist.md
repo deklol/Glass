@@ -1,4 +1,12 @@
-# Glass 0.1.42 release checklist
+# Glass 0.1.43 release checklist
+
+**Private test build.** DirectWrite centres the visible digits in notification badges. Ordinary text and badge position are unchanged.
+
+- [x] Reproduce low digits with the previous renderer. Verify the rasterized bounds of 14 counts. Check the offscreen 4 at 100%, 125%, 150% and 200% scaling.
+- [x] Pass formatting, strict Clippy, both optimized builds, 863 standard tests and 42 offscreen checks. Verify the signed update (2,854,295 bytes), installer (3,058,968 bytes), portable archive (2,542,282 bytes) and simulated update and recovery.
+- [ ] Check count centring on the installed desktop during hover.
+
+## Previous release 0.1.42
 
 **Private test build.** White counts on red overlap the top-right of running app icons. Space for the indicator stays within each button as the count changes.
 

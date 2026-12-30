@@ -136,7 +136,7 @@ mod tests {
                 .items
                 .iter()
                 .filter_map(|item| match &item.paint {
-                    Paint::Text { value, .. } => value.parse::<u32>().ok(),
+                    Paint::BadgeText { value, .. } => value.parse::<u32>().ok(),
                     _ => None,
                 })
                 .collect();

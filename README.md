@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.42 · Windows 11 x64 · Rust · MIT licence" />
+  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.43 · Windows 11 x64 · Rust · MIT licence" />
 </p>
 
 <p align="center">
@@ -150,7 +150,7 @@ For external readings, a helper you control writes up to 1 KiB of JSON to a pair
 
 ## Install or update
 
-[**Download Glass 0.1.42 for Windows 11 x64**](https://github.com/deklol/Glass/releases/tag/downloads-v0.1.42) · Private test builds
+[**Download Glass 0.1.43 for Windows 11 x64**](https://github.com/deklol/Glass/releases/tag/downloads-v0.1.43) · Private test builds
 
 - **Installer** adds Glass to your Start menu, offers sign-in startup and supports in-app updates.
 - **Portable** runs the desktop bar without installation. Exit any running Glass first. Extract the ZIP into a writable local folder and open **Glass-Portable.exe**. Keep the **Data** folder private. [Portable guide](packaging/Portable.txt)
@@ -176,7 +176,7 @@ Removal retains recovery copies and saved setup files. Unlink accounts before re
 
 ## File size and RAM
 
-The **0.1.42 Windows x64 installer** contains the compressed package, which includes the application. These sizes overlap.
+The **0.1.43 Windows x64 installer** contains the compressed package, which includes the application. These sizes overlap.
 
 | File | Size |
 | --- | ---: |
@@ -186,7 +186,7 @@ The **0.1.42 Windows x64 installer** contains the compressed package, which incl
 | Portable download | 2.42 MiB |
 | Main executable, uncompressed | 5.74 MiB |
 
-**How much RAM does the full desktop use?** We haven’t measured the complete 0.1.42 desktop yet. An isolated offscreen test of the 0.1.38 media pill reached **22.7 MiB** of sampled private working set and **66.7 MiB** of peak total working set. The total includes shareable pages. Neither figure predicts your desktop’s memory use.
+**How much RAM does the full desktop use?** We haven’t measured the complete 0.1.43 desktop yet. An isolated offscreen test of the 0.1.38 media pill reached **22.7 MiB** of sampled private working set and **66.7 MiB** of peak total working set. The total includes shareable pages. Neither figure predicts your desktop’s memory use.
 
 That test submitted 480 frames in four seconds at 125% scaling. Frame preparation took **0.493 ms at the 95th percentile**. Displayed frame rate, GPU usage and latency still need a live desktop test. [Test conditions and release checklist](docs/release-checklist.md)
 
