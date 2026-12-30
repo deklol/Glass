@@ -643,10 +643,6 @@ pub fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
     }
     if v.collect_access {
         v.labels.insert("close".into(), "Close player".into());
-        v.labels
-            .insert("loadAudio".into(), "Choose local audio".into());
-        v.labels
-            .insert("stopAudio".into(), "Stop local audio".into());
     }
     v.tool(body.at(w - 32., 0., 32., 32.), '\u{e711}', "close");
     let card = body.at(0., CARD_TOP, w, Home::player_height(d.track.as_ref()));

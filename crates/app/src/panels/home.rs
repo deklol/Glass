@@ -18,6 +18,17 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+const HOME_GAP: f32 = 10.;
+const HOME_HEADER: f32 = 48.;
+const TIMER_HEIGHT: f32 = 52.;
+const TAB_HEADER: f32 = 36.;
+const SHORTCUT_HEIGHT: f32 = 56.;
+const TAB_LIMIT: f32 = SHORTCUT_HEIGHT + 4. * 36.;
+const WEEK_HEIGHT: f32 = 29.;
+const DAYS_TOP: f32 = 89.;
+const AGENDA_GAP: f32 = 12.;
+const EVENT_HEIGHT: f32 = 34.;
+
 const TABS: [(&str, &str); 3] = [
     ("stash", "Stash"),
     ("tasks", "To-do"),
@@ -694,6 +705,10 @@ pub(super) fn tab_strip<'a>(
 }
 
 impl Home {
+    fn summary_height(track: Option<&Track>) -> f32 {
+        if track.is_some() { 106. } else { 56. }
+    }
+
     pub(super) fn player_height(track: Option<&Track>) -> f32 {
         if track.is_some() { 116. } else { 69. }
     }
@@ -704,6 +719,17 @@ impl Home {
         r: Rect,
         track: Option<&Track>,
         settings: &Settings,
+    ) -> Rect {
+        self.player_card(v, r, track, settings, false)
+    }
+
+    fn player_card(
+        &self,
+        v: &mut View,
+        r: Rect,
+        track: Option<&Track>,
+        settings: &Settings,
+        compact: bool,
     ) -> Rect {
         let w = r.width;
         let folder = w - if self.local_audio { 84. } else { 44. };
@@ -724,8 +750,14 @@ impl Home {
                 },
             );
         }
+        if v.collect_access {
+            v.labels
+                .insert("loadAudio".into(), "Choose local audio".into());
+            v.labels
+                .insert("stopAudio".into(), "Stop local audio".into());
+        }
         let tools_y = if track.is_some() {
-            14.
+            if compact { 20. } else { 14. }
         } else {
             (r.height - 32.) / 2.
         };
@@ -734,9 +766,9 @@ impl Home {
             v.tool(r.at(w - 44., tools_y, 32., 32.), '\u{e711}', "stopAudio");
         }
         let Some(track) = track else {
-            v.icon(r.at(11., 11., 47., 47.), '\u{e8d6}', 21., v.dim);
+            v.icon(r.at(11., 0., 36., r.height), '\u{e8d6}', 21., v.dim);
             v.text(
-                r.at(66., 0., folder - 74., r.height),
+                r.at(54., 0., folder - 62., r.height),
                 if self.local_audio {
                     "Local audio"
                 } else {
@@ -749,18 +781,47 @@ impl Home {
             return r.at(5., 5., folder - 10., r.height - 10.);
         };
 
-        let side = (w - 220.).clamp(48., 92.);
-        let cover = r.at(12., (r.height - side) / 2., side, side);
+        let side = if compact {
+            48.
+        } else {
+            (w - 220.).clamp(48., 92.)
+        };
+        let cover = r.at(
+            12.,
+            if compact { 12. } else { (r.height - side) / 2. },
+            side,
+            side,
+        );
+        let summary = if compact {
+            r.at(6., 6., folder - 12., 58.)
+        } else {
+            cover
+        };
+        if compact {
+            v.button_face(summary, "player", false);
+        }
         super::player::media_image(v, cover, track, settings);
         let x = side + 26.;
         let room = w - x - 12.;
         let (title, artist) = super::player::metadata(track);
         let text_width = folder - x - 8.;
-        v.media_title(r.at(x, 10., text_width, 21.), title, 14.5);
-        v.scrolling_text(r.at(x, 31., text_width, 18.), artist, 12.5, v.dim, false);
+        let top = if compact { 15. } else { 10. };
+        v.media_title(r.at(x, top, text_width, 21.), title, 14.5);
+        v.scrolling_text(
+            r.at(x, top + 21., text_width, 18.),
+            artist,
+            12.5,
+            v.dim,
+            false,
+        );
 
         if track.volume_only() {
-            return cover;
+            return summary;
+        }
+        if compact {
+            let controls = r.at(12., 64., w - 24., 32.);
+            self.summary_controls(v, controls, track, settings);
+            return summary;
         }
         let y = if track.duration > 0 { 74. } else { 50. };
         let left = x + (room - 128.) / 2.;
@@ -803,9 +864,46 @@ impl Home {
         cover
     }
 
+    fn summary_controls(&self, v: &mut View, row: Rect, track: &Track, settings: &Settings) {
+        let timed = track.duration > 0;
+        let left = if timed { 0. } else { (row.width - 112.) * 0.5 };
+        super::player::transport_row(
+            v,
+            row.at(left, 0., 32., 32.),
+            40.,
+            track,
+            self.seek_preview,
+            settings.enabled("mediaProgress"),
+        );
+        if !timed {
+            return;
+        }
+        let position = super::player::media_position(track, self.seek_preview).min(track.duration);
+        // Fixed slots keep the rail and its seek target still when digits change.
+        let slot = if track.duration >= 6000 { 56. } else { 38. };
+        let start = 120.;
+        let end = row.width - slot;
+        v.center(
+            row.at(start, 0., slot, row.height),
+            timecode(position),
+            11.5,
+            v.dim,
+            false,
+        );
+        let rail = row.at(start + slot + 10., 0., end - start - slot - 20., row.height);
+        timeline(v, rail, position, track.duration, track.can_seek);
+        v.center(
+            row.at(end, 0., slot, row.height),
+            timecode(track.duration),
+            11.5,
+            v.dim,
+            false,
+        );
+    }
+
     fn tab_height(&self, tab: usize) -> f32 {
         match tab {
-            0 => 36. + self.clips.len().clamp(1, 4) as f32 * 36.,
+            0 => SHORTCUT_HEIGHT + self.clips.len().min(4) as f32 * 36.,
             1 => 40. + self.tasks.len().max(1) as f32 * 39.,
             _ => self.notes.len().max(1) as f32 * 39.,
         }
@@ -831,17 +929,17 @@ impl Home {
         track: Option<&Track>,
         now: &LocalTime,
     ) -> f32 {
-        let mut height = 36. + 50.;
+        let mut height = 36. + HOME_HEADER;
         if settings.enabled("media") {
-            height += 8. + Self::player_height(track);
+            height += HOME_GAP + Self::summary_height(track);
         } else if self.local_audio {
-            height += 40.;
+            height += HOME_GAP + 32.;
         }
         if settings.enabled("timer") {
-            height += 60.;
+            height += HOME_GAP + TIMER_HEIGHT;
         }
         if let Some(tab) = self.active_tab(settings) {
-            height += 49. + self.tab_height(tab).min(180.);
+            height += HOME_GAP + TAB_HEADER + 6. + self.tab_height(tab).min(TAB_LIMIT);
         }
         if settings.enabled("calendar") {
             height += self.month_height(settings, now);
@@ -852,11 +950,10 @@ impl Home {
     fn month_height(&self, settings: &Settings, now: &LocalTime) -> f32 {
         if let Some(today) = Date::new(now.year, now.month, now.day) {
             let rows = self.weeks(today, settings.enabled("monday"));
-            let events = self
-                .agenda
-                .get(&self.day.unwrap_or(today).key())
-                .map_or(1, |v| v.len().max(1));
-            95. + rows as f32 * 29. + events as f32 * 34. + 36.
+            let selected = self.day.unwrap_or(today);
+            let events = self.agenda.get(&selected.key()).map_or(0, Vec::len);
+            let lines = events.max(usize::from(Self::holiday(settings, selected).is_some()));
+            DAYS_TOP + rows as f32 * WEEK_HEIGHT + AGENDA_GAP + lines as f32 * EVENT_HEIGHT + 36.
         } else {
             0.
         }
@@ -908,54 +1005,54 @@ impl Home {
             |day| format!("{}, {} {}", DAYS[day.weekday()], day.day, day.month_name()),
         );
         let clock = crate::bar::clock(now, settings.text("clock"));
-        let clock_width = glass_platform::text_width(&clock, 26., true).ceil() + 3.;
-        let left = w - clock_width - 52.;
+        let clock_width = glass_platform::text_width(&clock, 30., true).ceil() + 2.;
+        let left = clock_width + 28.;
+        let room = w - left - 42.;
         v.text(
-            body.at(0., 0., left, 28.),
-            super::player::greeting(now.hour, settings.text("name")),
-            19.,
-            v.ink,
-            true,
-        );
-        v.text(body.at(0., 28., left, 20.), date, 13., v.dim, false);
-        v.center(
-            body.at(w - clock_width - 40., 0., clock_width, 50.),
+            body.at(0., 0., clock_width, HOME_HEADER),
             clock,
-            26.,
+            30.,
             v.ink,
             true,
         );
-        v.tool(
-            body.at(w - 32., 9., 32., 32.),
-            '\u{e713}',
-            "settings:Home panel",
+        v.rect(body.at(clock_width + 13., 8., 1., 32.), 0., v.ink, 0.15);
+        v.text(
+            body.at(left, 2., room, 23.),
+            super::player::greeting(now.hour, settings.text("name")),
+            15.,
+            v.ink,
+            true,
         );
-        let mut y = 50.;
+        v.text(body.at(left, 25., room, 19.), date, 12.5, v.dim, false);
+        let settings_button = body.at(w - 34., 7., 34., 34.);
+        v.rect(settings_button, 11., v.ink, 0.055);
+        v.tool(settings_button, '\u{e713}', "settings:Home panel");
+        let mut y = HOME_HEADER;
         if settings.enabled("media") {
-            let height = Self::player_height(track);
-            let summary = self.player(v, body.at(0., y + 8., w, height), track, settings);
+            let height = Self::summary_height(track);
+            let card = body.at(0., y + HOME_GAP, w, height);
+            let summary = self.player_card(v, card, track, settings, true);
             v.button_hit(summary, "player", 13.);
             if track.is_some_and(Track::volume_only) {
-                let x = summary.x - body.x + summary.width + 14.;
-                super::player::volume_control(v, body.at(x, y + 72., w - x - 12., 32.), volume);
+                super::player::volume_control(v, card.at(12., 64., w - 24., 32.), volume);
             }
-            y += height + 8.;
+            y += height + HOME_GAP;
         } else if self.local_audio {
             v.button(
-                body.at(0., y + 8., w, 32.),
+                body.at(0., y + HOME_GAP, w, 32.),
                 "Stop local audio",
                 "stopAudio",
                 false,
             );
-            y += 40.;
+            y += HOME_GAP + 32.;
         }
         if settings.enabled("timer") {
             self.timer_card(
                 v,
-                body.at(0., y + 8., w, 52.),
+                body.at(0., y + HOME_GAP, w, TIMER_HEIGHT),
                 settings.number("focus") as u32,
             );
-            y += 60.;
+            y += HOME_GAP + TIMER_HEIGHT;
         }
         if let Some(active) = self.active_tab(settings) {
             if self.tab != active {
@@ -968,11 +1065,11 @@ impl Home {
                 .filter(|(_, (key, _))| settings.enabled(key));
             tab_strip(
                 v,
-                body.at(0., y + 8., w, 33.),
+                body.at(0., y + HOME_GAP, w, TAB_HEADER),
                 "home",
                 tabs.map(|(tab, &(key, title))| (key, title, tab == active)),
             );
-            y += 49.;
+            y += HOME_GAP + TAB_HEADER + 6.;
             y += self.tab_body(
                 v,
                 body.at(0., y, w, 0.),
@@ -994,28 +1091,27 @@ impl Home {
             0.,
             24.,
             body.width,
-            65. + self.weeks(today, settings.enabled("monday")) as f32 * 29.,
+            DAYS_TOP - 24. + self.weeks(today, settings.enabled("monday")) as f32 * WEEK_HEIGHT,
         );
         self.calendar_area = Some((
             v.current_clip()
                 .map_or(area, |clip| clip.intersection(area)),
             today,
         ));
+        let holiday = Self::holiday(settings, self.day.unwrap_or(today));
+        self.calendar(v, body, today, settings.enabled("monday"), holiday)
+    }
+
+    fn holiday(settings: &Settings, date: Date) -> Option<&'static str> {
         let desktop = settings.extra("desktops");
+        if desktop.and_then(|d| d["holidays"].as_bool()) == Some(false) {
+            return None;
+        }
         let region = desktop
             .and_then(|d| d["region"].as_u64())
             .unwrap_or(0)
             .min(2);
-        self.calendar(
-            v,
-            body,
-            today,
-            settings.enabled("monday"),
-            desktop
-                .and_then(|d| d["holidays"].as_bool())
-                .unwrap_or(true)
-                .then_some(region as u8),
-        )
+        date.holiday(region as u8)
     }
 
     fn timer_card(&self, v: &mut View, r: Rect, minutes: u32) {
@@ -1032,15 +1128,25 @@ impl Home {
                 .into(),
             );
         }
-        v.tool(
-            r.at(5., 10., 32., 32.),
-            if self.show_watch {
-                '\u{e916}'
-            } else {
-                '\u{e94a}'
-            },
-            "home:clockMode",
+        let watch = self.show_watch;
+        let mode = r.at(6., 8., if watch { 36. } else { 82. }, 36.);
+        let face = v.button_face(mode, "home:clockMode", false);
+        v.icon(
+            face.at(0., 0., 36., face.height),
+            if watch { '\u{e823}' } else { '\u{e916}' },
+            16.,
+            v.accent_text(),
         );
+        if !watch {
+            v.text(
+                face.at(34., 0., 48., face.height),
+                "Timer",
+                13.,
+                v.ink,
+                true,
+            );
+        }
+        v.button_hit(mode, "home:clockMode", 10.);
         if self.show_watch {
             let running = self.watch.started.is_some();
             let label = if running {
@@ -1085,7 +1191,32 @@ impl Home {
             return;
         }
         if let Some((text, _, paused)) = self.timer() {
-            v.text(r.at(46., 0., w - 214., 52.), text, 14., v.ink, true);
+            v.text(r.at(92., 0., 76., TIMER_HEIGHT), text, 17., v.ink, true);
+            v.text(
+                r.at(172., 0., w - 336., TIMER_HEIGHT),
+                if paused {
+                    "Paused"
+                } else if self.focus {
+                    "Focus"
+                } else {
+                    "Running"
+                },
+                12.,
+                v.dim,
+                false,
+            );
+            if v.collect_access {
+                v.labels.insert(
+                    "home:pause".into(),
+                    if paused {
+                        "Resume timer"
+                    } else {
+                        "Pause timer"
+                    }
+                    .into(),
+                );
+                v.labels.insert("home:stop".into(), "Cancel timer".into());
+            }
             v.button(
                 r.at(w - 158., 10., 70., 32.),
                 "+5 min",
@@ -1104,21 +1235,30 @@ impl Home {
             let selected = value.parse().unwrap_or(minutes);
             input(
                 v,
-                r.at(42., 9., 58., 34.),
+                r.at(90., 9., 52., 34.),
                 value,
                 &minutes.to_string(),
                 editing,
                 format!("home:minutes:{minutes}"),
             );
-            v.text(r.at(107., 0., 35., 52.), "min", 13., v.dim, false);
-            v.button(
-                r.at(w - 164., 10., 72., 32.),
+            v.text(r.at(149., 0., 35., TIMER_HEIGHT), "min", 13., v.dim, false);
+            let focus = r.at(w - 198., 8., 104., 36.);
+            let face = v.button_face(focus, "home:focus", false);
+            v.text(
+                face.at(8., 0., 45., face.height),
                 "Focus",
-                "home:focus",
-                self.focus,
+                13.,
+                v.ink,
+                false,
             );
+            v.toggle(face.at(55., 7., 39., 22.), "home:focus", self.focus, true);
+            if v.collect_access {
+                v.labels.insert("home:focus".into(), "Focus".into());
+                v.checked.insert("home:focus".into(), self.focus);
+            }
+            v.button_hit(focus, "home:focus", 10.);
             v.button(
-                r.at(w - 84., 10., 70., 32.),
+                r.at(w - 84., 9., 74., 34.),
                 "Start",
                 format!("home:timer:{selected}"),
                 true,
@@ -1130,35 +1270,43 @@ impl Home {
         let w = r.width;
         let height = self.tab_height(tab);
         let outer = v.current_clip();
-        let bounds = r.at(0., 0., w, height.min(180.));
+        let bounds = r.at(0., 0., w, height.min(TAB_LIMIT));
         let r = self.list.fit(v, bounds, height);
         let visible = |y: f32| r.y + y + 39. > bounds.y && r.y + y < bounds.y + bounds.height;
         let mut y = 0.;
         match tab {
             0 => {
-                v.tool(r.at(0., 0., 32., 32.), '\u{e77f}', "clips");
-                v.button(
-                    r.at(36., 0., (w - 214.).min(148.), 32.),
-                    "Clipboard history",
-                    "history",
-                    false,
-                );
-                v.tool(r.at(w - 170., 0., 32., 32.), '\u{e91b}', "importPicture");
-                let (label, action) = if desktop {
-                    ("Snipping Tool", "system:snip")
+                let capture = if desktop {
+                    ("Snip", "system:snip")
                 } else {
-                    ("Try screenshot", "sampleShot")
+                    ("Try snip", "sampleShot")
                 };
-                v.button(r.at(w - 136., 0., 136., 32.), label, action, false);
-                y += 36.;
-                if self.clips.is_empty() {
-                    v.button(
-                        r.at(0., y, w, 34.),
-                        "Open Stash to add your first item",
-                        "clips",
-                        false,
-                    );
+                let shortcuts = [
+                    ('\u{e8b7}', "Open Stash", "clips"),
+                    ('\u{e77f}', "Clipboard", "history"),
+                    ('\u{e91b}', "Add picture", "importPicture"),
+                    ('\u{e722}', capture.0, capture.1),
+                ];
+                let step = w / shortcuts.len() as f32;
+                for (i, (icon, title, action)) in shortcuts.into_iter().enumerate() {
+                    let hit = r.at(i as f32 * step, 0., step, SHORTCUT_HEIGHT);
+                    let face = v.button_face(hit, action, false);
+                    v.icon(face.at(0., 4., face.width, 26.), icon, 17., v.accent_text());
+                    v.center(face.at(0., 30., face.width, 20.), title, 12., v.ink, false);
+                    if v.collect_access {
+                        v.labels.insert(
+                            action.into(),
+                            match action {
+                                "history" => "Clipboard history",
+                                "system:snip" => "Open Snipping Tool",
+                                _ => title,
+                            }
+                            .into(),
+                        );
+                    }
+                    v.button_hit(hit, action, 10.);
                 }
+                y += SHORTCUT_HEIGHT;
                 for (index, clip) in self.clips.iter().take(4).enumerate() {
                     clip_row(
                         v,
@@ -1191,12 +1339,22 @@ impl Home {
                     let row = r.at(0., y, w - 36., 39.);
                     let action = format!("home:done:{i}");
                     let face = v.button_face(row, &action, false);
-                    v.icon(
-                        face.at(4., 3., 30., 32.),
-                        if task.done { '\u{e73e}' } else { '\u{ea37}' },
-                        14.,
-                        v.ink,
-                    );
+                    let check = face.at(9., 11., 17., 17.);
+                    if task.done {
+                        v.rect(check, 5., v.accent, 1.);
+                        v.icon(
+                            check,
+                            '\u{e73e}',
+                            11.,
+                            glass_ui::style::readable(v.ink, v.accent),
+                        );
+                    } else {
+                        v.outline(check, 5., v.dim, 0.75, 1.25);
+                    }
+                    if v.collect_access {
+                        v.checked.insert(action.clone(), task.done);
+                        v.labels.insert(action.clone(), task.text.clone());
+                    }
                     v.text(
                         face.at(40., 0., face.width - 44., face.height),
                         &task.text,
@@ -1205,7 +1363,8 @@ impl Home {
                         false,
                     );
                     if task.done {
-                        let length = (task.text.chars().count() as f32 * 6.5).min(face.width - 44.);
+                        let length = glass_platform::text_width(&task.text, 13., false)
+                            .min(face.width - 44.);
                         v.rect(face.at(40., face.height * 0.5, length, 1.), 0., v.dim, 0.8);
                     }
                     v.button_hit(row, action, 10.);
@@ -1265,15 +1424,29 @@ impl Home {
     fn entry(&self, v: &mut View, r: Rect, field: Field, hint: &str, action: &str, submit: &str) {
         let active = self.field == field;
         let value = if active { self.draft.as_str() } else { "" };
-        input(
-            v,
-            r.at(0., 0., r.width - 38., 36.),
-            value,
-            hint,
-            active,
-            action,
-        );
-        v.tool(r.at(r.width - 32., 2., 32., 32.), '\u{e710}', submit);
+        let ready = !value.trim().is_empty();
+        v.rect(r, 11., v.ink, 0.065);
+        if active {
+            v.outline(r, 11., v.accent, 0.85, 1.);
+        }
+        if v.collect_access {
+            v.labels.insert(
+                submit.into(),
+                match field {
+                    Field::Event(_) => "Add event",
+                    Field::Task => "Add task",
+                    _ => "Add to Stash",
+                }
+                .into(),
+            );
+        }
+        let field = r.at(0., 0., r.width - 36., r.height);
+        v.entry_text(action, field.inset(9.), value, hint, 13.);
+        v.hit(field, action);
+        let add = r.at(r.width - 34., 2., 32., 32.);
+        let face = v.button_face(add, submit, ready);
+        v.icon(face, '\u{e710}', 14., v.accent_text());
+        v.button_hit(add, submit, 9.);
     }
 
     fn calendar(
@@ -1282,12 +1455,12 @@ impl Home {
         r: Rect,
         today: Date,
         monday: bool,
-        region: Option<u8>,
+        holiday: Option<&str>,
     ) -> f32 {
         let first = self.month.unwrap_or(today).shift(0);
         let selected = self.day.unwrap_or(today);
         let w = r.width;
-        v.rect(r.at(0., 12., w, 1.), 0., v.ink, 0.16);
+        v.rect(r.at(0., 12., w, 1.), 0., v.ink, 0.11);
         v.text(
             r.at(0., 24., w - 151., 32.),
             format!("{} {}", first.month_name(), first.year),
@@ -1295,7 +1468,11 @@ impl Home {
             v.ink,
             true,
         );
-        v.button(r.at(w - 142., 24., 70., 32.), "Today", "home:today", false);
+        let today_button = r.at(w - 140., 24., 64., 32.);
+        v.rect(today_button, 10., v.accent, 0.1);
+        let face = v.button_face(today_button, "home:today", false);
+        v.center(face, "Today", 12.5, v.accent_text(), true);
+        v.button_hit(today_button, "home:today", 10.);
         for (x, offset, glyph) in [(w - 68., -1, '\u{e76b}'), (w - 32., 1, '\u{e76c}')] {
             v.tool(
                 r.at(x, 24., 32., 32.),
@@ -1304,14 +1481,16 @@ impl Home {
             );
         }
         let width = w / 7.;
-        let days = if monday { "MTWTFSS" } else { "SMTWTFS" };
-        for (i, c) in days.chars().enumerate() {
+        let muted = glass_ui::style::readable(glass_ui::style::mix(v.base, v.ink, 0.58), v.base);
+        let on_accent = glass_ui::style::readable(0x161614, v.accent);
+        for i in 0..7 {
+            let weekday = (i + if monday { 0 } else { 6 }) % 7;
             v.center(
                 r.at(i as f32 * width, 60., width, 29.),
-                c.to_string(),
-                12.,
-                v.dim,
-                false,
+                &DAYS[weekday][..3],
+                11.5,
+                muted,
+                true,
             );
         }
         let rows = self.weeks(today, monday);
@@ -1320,9 +1499,9 @@ impl Home {
             let key = date.key();
             let cell = r.at(
                 (i % 7) as f32 * width,
-                89. + (i / 7) as f32 * 29.,
+                DAYS_TOP + (i / 7) as f32 * WEEK_HEIGHT,
                 width,
-                29.,
+                WEEK_HEIGHT,
             );
             let badge = cell.at(width / 2. - 14., 0., 28., 28.);
             let action = format!("home:day:{key}");
@@ -1344,7 +1523,7 @@ impl Home {
                     badge.at(12., 23., 4., 4.),
                     2.,
                     if date == today {
-                        0x161614
+                        on_accent
                     } else {
                         v.accent_text()
                     },
@@ -1352,11 +1531,11 @@ impl Home {
                 );
             }
             let colour = if date == today {
-                0x161614
+                on_accent
             } else if date.month == first.month {
                 v.ink
             } else {
-                v.dim
+                muted
             };
             v.center(
                 cell,
@@ -1365,33 +1544,54 @@ impl Home {
                 colour,
                 date == today || date == selected,
             );
+            if v.collect_access {
+                v.labels.insert(
+                    action.clone(),
+                    format!(
+                        "{}, {} {} {}",
+                        DAYS[date.weekday()],
+                        date.day,
+                        date.month_name(),
+                        date.year
+                    ),
+                );
+                v.checked.insert(action.clone(), date == selected);
+            }
             v.button_hit(cell, action, 14.);
         }
         let key = selected.key();
-        let mut y = 95. + rows as f32 * 29.;
-        if let Some(events) = self.agenda.get(&key).filter(|list| !list.is_empty()) {
+        let mut y = DAYS_TOP + rows as f32 * WEEK_HEIGHT + AGENDA_GAP;
+        let events = self.agenda.get(&key).filter(|list| !list.is_empty());
+        if let Some(events) = events {
             for (i, text) in events.iter().enumerate() {
-                v.text(r.at(3., y, w - 40., 34.), text, 12.5, v.dim, false);
+                v.rect(r.at(6., y + 14., 6., 6.), 3., v.accent, 1.);
+                v.text(r.at(22., y, w - 62., 34.), text, 13., v.ink, false);
                 v.tool(
                     r.at(w - 32., y, 32., 32.),
                     '\u{e711}',
                     format!("home:deleteEvent:{key}:{i}"),
                 );
-                y += 34.;
+                y += EVENT_HEIGHT;
             }
-        } else {
-            v.text(
-                r.at(3., y, w - 6., 34.),
-                region
-                    .and_then(|r| selected.holiday(r))
-                    .unwrap_or("Nothing planned"),
-                12.5,
-                v.dim,
-                false,
-            );
-            y += 34.;
+        } else if let Some(status) = holiday {
+            v.center(r.at(0., y, w, 34.), status, 12., v.dim, false);
+            y += EVENT_HEIGHT;
         }
-        let hint = format!("Add an event to {} {}", selected.day, selected.month_name());
+        let hint = format!(
+            "Add event for {}, {} {}",
+            DAYS[selected.weekday()],
+            selected.day,
+            selected.month_name()
+        );
+        if v.collect_access {
+            let empty = events.is_none() && holiday.is_none();
+            let label = if empty {
+                format!("{hint} · No events")
+            } else {
+                hint.clone()
+            };
+            v.labels.insert(format!("home:event:{key}"), label);
+        }
         self.entry(
             v,
             r.at(0., y, w, 36.),
@@ -1769,6 +1969,200 @@ mod tests {
         assert_eq!(view.hits[0].action, "seek");
         assert!(view.hits[0].rect.contains(210., 72.));
         assert_eq!(timecode(3605), "60:05");
+    }
+
+    fn fixture_time() -> LocalTime {
+        LocalTime {
+            year: 2026,
+            month: 12,
+            day: 30,
+            hour: 9,
+            minute: 47,
+            second: 0,
+        }
+    }
+
+    fn fixture_track() -> Track {
+        Track {
+            title: "The shape of sound".into(),
+            artist: "Morning radio".into(),
+            source: "Spotify.exe".into(),
+            position: 101,
+            duration: 238,
+            can_seek: true,
+            playing: true,
+            artwork: None,
+            tint: Some(0x137956),
+            can_previous: true,
+            can_next: true,
+            can_toggle: true,
+        }
+    }
+
+    #[test]
+    #[ignore = "offscreen Home panel with synthetic account and media"]
+    fn render_home_panel() {
+        let now = fixture_time();
+        let cases = [
+            ("Dark", "stash"),
+            ("Light", "tasks"),
+            ("Afterglow", "notifications"),
+        ];
+        let mut v = View::new(1400., 768., (-1., -1.), false);
+        let mut bottom = 0_f32;
+        for (i, (theme, tab)) in cases.into_iter().enumerate() {
+            let mut settings = Settings::default();
+            settings.set_text("theme", theme);
+            settings.set_text("name", "Alex");
+            let mut home = Home::default();
+            home.command(&format!("home:{tab}"));
+            let track = (tab != "notifications").then(fixture_track);
+            if tab == "tasks" {
+                enter(&mut home, "home:task", "Review the prototype");
+                home.command("home:timer:25");
+                home.command("home:pause");
+                home.agenda
+                    .insert("2026-12-30".into(), vec!["Design review".into()]);
+            }
+            if tab == "notifications" {
+                home.notify("Timer complete");
+                home.command("home:clockMode");
+            }
+            let height = home.height(&settings, track.as_ref(), &now);
+            bottom = bottom.max(height);
+            crate::settings::colours::apply(&settings, &mut v);
+            let bounds = Rect::new(i as f32 * 472., 0., 456., height);
+            v.rect(bounds, 24., v.base, 1.);
+            v.outline(bounds.inset(0.5), 24., v.ink, 0.14, 1.);
+            assert_eq!(
+                height,
+                home.draw(&mut v, bounds, &settings, track.as_ref(), None, &now)
+            );
+        }
+        assert_eq!(v.layers.len(), 1);
+        let pixels =
+            glass_platform::render_fixture(&v.layers[0].items, 1400, bottom as u32).unwrap();
+        assert_eq!(pixels.len(), 1400 * bottom as usize * 4);
+        if let Some(path) = std::env::var_os("GLASS_HOME_FIXTURES") {
+            std::fs::write(std::path::Path::new(&path).join("home-panels.bgra"), pixels).unwrap();
+        }
+    }
+
+    #[test]
+    fn home_sections_fit_with_distinct_controls_across_themes() {
+        use crate::settings::{Kind, PAGES};
+        let mut settings = Settings::default();
+        let page = PAGES.iter().position(|&p| p == "Appearance").unwrap();
+        let row = settings
+            .rows(page)
+            .into_iter()
+            .find(|r| r.key == "theme")
+            .unwrap();
+        let Kind::Choice(themes) = row.kind else {
+            panic!("missing theme picker")
+        };
+        let mut home = Home::default();
+        let mut now = fixture_time();
+        let mut track = fixture_track();
+        track.title = "Long title ".repeat(18);
+        track.artist = "Artist ".repeat(32);
+        home.local_audio = true;
+        for &theme in themes {
+            settings.set_text("theme", theme);
+            settings.set_text("clock", "12 h seconds");
+            for &(tab, _) in &TABS {
+                home.command(&format!("home:{tab}"));
+                for (year, month, day) in
+                    [(2026, 8, 1), (2027, 2, 18), (2028, 2, 29), (2026, 12, 25)]
+                {
+                    (now.year, now.month, now.day) = (year, month, day);
+                    let h = home.height(&settings, Some(&track), &now);
+                    let mut v = View::new(456., h, (-1., -1.), true);
+                    crate::settings::colours::apply(&settings, &mut v);
+                    let bounds = Rect::new(0., 0., 456., h);
+                    v.collect_access = true;
+                    v.title_speed = Some(24.);
+                    let drawn = home.draw(&mut v, bounds, &settings, Some(&track), None, &now);
+                    assert_eq!(h, drawn, "{theme} {tab}");
+                    for (i, hit) in v.hits.iter().enumerate() {
+                        let r = hit.rect;
+                        assert!(
+                            r.x >= 0.
+                                && r.y >= 0.
+                                && r.x + r.width <= bounds.width + 0.01
+                                && r.y + r.height <= h,
+                            "{theme} {}",
+                            hit.action
+                        );
+                        for other in &v.hits[..i] {
+                            let overlap = r.intersection(other.rect);
+                            assert!(
+                                overlap.height <= 0.01 || overlap.width <= 0.01,
+                                "{theme} {tab} {} overlaps {}",
+                                hit.action,
+                                other.action
+                            );
+                        }
+                    }
+                    for cmd in [
+                        "player",
+                        "loadAudio",
+                        "stopAudio",
+                        "play",
+                        "next",
+                        "prev",
+                        "seek",
+                        "home:focus",
+                        "home:today",
+                        "home:addEvent",
+                    ] {
+                        assert_eq!(
+                            v.hits.iter().filter(|h| h.action == cmd).count(),
+                            1,
+                            "{theme} {cmd}"
+                        );
+                    }
+                    assert_eq!(v.checked.get("home:focus"), Some(&false));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn home_player_respects_volume_only_and_live_sources() {
+        let home_settings = Settings::default();
+        let now = fixture_time();
+        let mut home = Home::default();
+        let mut track = fixture_track();
+        track.duration = 0;
+        track.can_seek = false;
+        for voice in [false, true] {
+            if voice {
+                track.source = "Discord".into();
+                track.can_toggle = false;
+                track.can_previous = false;
+                track.can_next = false;
+            }
+            let height = home.height(&home_settings, Some(&track), &now);
+            let mut v = View::new(456., height, (-1., -1.), false);
+            let volume = Volume {
+                percent: 42,
+                muted: false,
+            };
+            home.draw(
+                &mut v,
+                Rect::new(0., 0., 456., height),
+                &home_settings,
+                Some(&track),
+                Some(volume),
+                &now,
+            );
+            let has = |cmd| v.hits.iter().any(|h| h.action == cmd);
+            assert!(has("player") && !has("seek"));
+            assert_eq!(has("play"), !voice);
+            assert_eq!(has("appLevel"), voice);
+            assert_eq!(has("playerMute"), voice);
+        }
     }
 
     #[test]

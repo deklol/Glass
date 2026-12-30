@@ -705,6 +705,68 @@ impl Painter {
     }
 }
 
+#[cfg(feature = "offscreen-fixtures")]
+/// Render a synthetic UI fixture on its own test thread, without a desktop window.
+/// Each pixel is premultiplied BGRA, packed top to bottom.
+pub fn render_fixture(items: &[Draw], width: u32, height: u32) -> Result<Vec<u8>> {
+    use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize};
+    if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) {
+        return Err(E_INVALIDARG.into());
+    }
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    // SAFETY: This thread owns its apartment and drops the dispatcher and graphics
+    // resources before uninitialising it. No desktop window is created.
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+    let result = crate::window::with_dispatcher(|| {
+        let compositor = Compositor::new()?;
+        let painter = Painter::new(&compositor)?;
+        let dxgi: IDXGIDevice = painter.graphics.d3d.cast()?;
+        let size = D2D_SIZE_U { width, height };
+        // SAFETY: Both bitmaps share the device. EndDraw precedes the readback
+        // and each row is copied while the staging bitmap remains mapped.
+        unsafe {
+            let device = painter.graphics.factory.CreateDevice(&dxgi)?;
+            let context = device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let bitmap =
+                |bitmap_options| {
+                    context.CreateBitmap(size, None, 0, &D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96., dpiY: 96., bitmapOptions: bitmap_options,
+                    ..Default::default()
+                })
+                };
+            let target = bitmap(D2D1_BITMAP_OPTIONS_TARGET)?;
+            let staging = bitmap(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW)?;
+            context.SetTarget(&target);
+            context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            context.BeginDraw();
+            context.Clear(None);
+            let draw = Canvas {
+                context: context.clone(),
+                brushes: Default::default(),
+                painter: &painter,
+                scale: 1.,
+            }
+            .draw(items);
+            context.EndDraw(None, None)?;
+            draw?;
+            staging.CopyFromBitmap(None, &target, None)?;
+            let map = staging.Map(D2D1_MAP_OPTIONS_READ)?;
+            for y in 0..height {
+                let row = map.bits.add(y as usize * map.pitch as usize);
+                pixels.extend_from_slice(std::slice::from_raw_parts(row, width as usize * 4));
+            }
+            staging.Unmap()
+        }
+    });
+    // SAFETY: Balances the successful call on this thread.
+    unsafe { RoUninitialize() };
+    result.map(|()| pixels)
+}
+
 type Brushes = [Option<(u32, f32, ID2D1SolidColorBrush)>; 8];
 
 pub struct Canvas<'a> {

@@ -8,6 +8,8 @@ mod composition;
 pub mod diagnostics;
 pub mod discord;
 mod drawing;
+#[cfg(feature = "offscreen-fixtures")]
+pub use drawing::render_fixture;
 pub mod files;
 pub mod gaming;
 pub mod gmail;

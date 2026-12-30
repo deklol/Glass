@@ -1,4 +1,12 @@
-# Glass 0.1.39 release checklist
+# Glass 0.1.40 release checklist
+
+**Private test build.** The clock’s Home panel has a compact media player, a Focus switch, labelled Stash actions and a shorter calendar when there are no events. Windows work area handling is unchanged.
+
+- [x] Pass formatting, strict Clippy, the frozen release builds, 859 standard checks, 39 offscreen app checks and one isolated Home render. Check Home control layout across ten themes.
+- [x] Validate the signed update (2,853,652 bytes), standalone installer (3,058,456 bytes) and portable ZIP (2,542,745 bytes). Verify the two bundled public client registrations, simulated update and rollback paths, and rejection of altered packages.
+- [ ] Check desktop blur, motion and live controls on both displays after installation. Repeat the open sign-in and recovery checks below.
+
+## Previous release 0.1.39
 
 **Private test build.** The installed and portable editions share the existing local signing identity. Use the installed edition to retain Spotify sign-in on this PC.
 
