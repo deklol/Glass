@@ -45,6 +45,7 @@ fn hint(cmd: &str, fullscreen: bool) -> Option<&'static str> {
         "switch" => "Switch windows",
         "wd:edit" => "Edit widgets",
         "home" | "clockHome" => "Open Home",
+        "notificationCentre" => "Windows Notification Centre (Win+N)",
         "hiddenIcons" => "Show hidden icons",
         "windowsTray" => "Open Windows tray",
         "trayQuick" => "Tray icons",
@@ -60,7 +61,7 @@ fn hint(cmd: &str, fullscreen: bool) -> Option<&'static str> {
         "hardware" => "Hardware monitor",
         "taskManager" => "Open Task Manager",
         "openChatGPT" => "ChatGPT and Codex activity",
-        "openDiscord" => "Discord voice",
+        "openDiscord" => "Discord",
         _ => return None,
     })
 }
@@ -279,6 +280,11 @@ impl Desktop {
             };
             let range_info = self.slider(cmd);
             let name = match key {
+                "notificationCentre" => match self.badges.notifications {
+                    Some(1) => "Windows Notification Centre, 1 new notification".into(),
+                    Some(n) => format!("Windows Notification Centre, {n} new notifications"),
+                    None => "Windows Notification Centre".into(),
+                },
                 "clockHome" => format!("Open {}", self.cfg.text("clockClick")),
                 "query" => match self.panel.as_str() {
                     "start" => self.start_page.hint().unwrap_or("Search apps and actions"),

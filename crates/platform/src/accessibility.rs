@@ -1,6 +1,7 @@
 //! The pump owns the HWND and the application. UIA may call providers on
 //! other threads, so only immutable frames and a bounded request queue cross
 //! that boundary. WM_NULL is a wake-up, never a command or pointer.
+pub(crate) mod client;
 mod provider;
 mod tree;
 

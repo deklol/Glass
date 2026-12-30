@@ -137,15 +137,16 @@ pub(super) fn side_module(
                 }
                 v.icon(tray, '\u{e70e}', 12., v.ink);
                 v.button_hit(tray, "hiddenIcons", 6.);
-                super::metrics::draw_connection(v, r.at(9., 28., 18., 22.), d.stats.connection);
+                super::metrics::draw_connection(v, r.at(3., 28., 15., 22.), d.stats.connection);
                 let volume = d.devices.volume().or_else(|| d.media.system_volume());
                 v.icon(
-                    r.at(36., 28., 18., 22.),
+                    r.at(23., 28., 15., 22.),
                     crate::panels::mixer::speaker(volume),
                     15.,
                     v.ink,
                 );
-                v.button_hit(slot(28., 25.), "quick", 6.);
+                v.button_hit(r.at(0., 28., 41., 25.), "quick", 6.);
+                super::metrics::notification_bell(d, v, r.at(41., 28., SIDE_WIDTH - 41., 25.));
                 let time = super::clock(&d.time, d.cfg.taskbar_time());
                 let date = super::status_date(&d.time, d.cfg.text("taskbarDate"));
                 for (text, y, font) in [

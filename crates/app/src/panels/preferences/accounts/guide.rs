@@ -229,7 +229,7 @@ fn steps(account: Account, cfg: &Settings) -> Vec<Row> {
     }
     rows.push(note(match account {
         Account::Spotify => "Choose Connect. Check the app and account on accounts.spotify.com before agreeing. Keep Glass open. Browse under Now Playing → Spotify. Playback controls require separate approval, Premium and an active device.",
-        Account::Discord => "Keep Discord desktop open. Choose Connect, check the app and account and review desktop control before authorizing. Join a voice channel to see who’s speaking.",
+        Account::Discord => "Keep Discord desktop open. Choose Connect, check the app and account, then review desktop access. Open the pill for your profile or join a call to see who’s speaking.",
         Account::Gmail => "Choose Connect. Check the app, Google account and requested permission before agreeing. Check the Gmail pill for the unread count. Alerts start after the first inbox check.",
     }));
     rows.push(heading("Remove access"));

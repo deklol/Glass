@@ -91,24 +91,49 @@ fn valid_avatar(id: &str, hash: &str) -> bool {
         && digest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn small_png(bytes: &[u8]) -> bool {
+fn bounded_png(bytes: &[u8], limit: u32) -> bool {
     bytes.len() >= 45
         && bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
         && bytes.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82")
         && bytes[16..24]
             .chunks_exact(4)
-            .all(|n| matches!(n, [0, 0, 0, 1..=64]))
+            .all(|n| (1..=limit).contains(&u32::from_be_bytes([n[0], n[1], n[2], n[3]])))
 }
 
 pub(super) fn avatar(id: &str, hash: &str, cancel: &AtomicBool) -> Option<Arc<[u8]>> {
     if !valid_avatar(id, hash) {
         return None;
     }
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let bytes = Endpoint::DiscordAvatar { id, hash }
-        .send(deadline, cancel)
+    picture(Endpoint::DiscordAvatar { id, hash }, 64, cancel)
+}
+
+pub(super) fn banner(id: &str, hash: &str, cancel: &AtomicBool) -> Option<Arc<[u8]>> {
+    if !valid_avatar(id, hash) {
+        return None;
+    }
+    picture(Endpoint::DiscordBanner { id, hash }, 512, cancel)
+}
+
+pub(super) fn default_avatar(index: u8, cancel: &AtomicBool) -> Option<Arc<[u8]>> {
+    if index >= 6 {
+        return None;
+    }
+    picture(Endpoint::DiscordDefaultAvatar(index), 256, cancel)
+}
+
+fn picture(endpoint: Endpoint<'_>, limit: u32, cancel: &AtomicBool) -> Option<Arc<[u8]>> {
+    let bytes = endpoint
+        .send(Instant::now() + Duration::from_secs(8), cancel)
         .ok()?;
-    small_png(&bytes).then(|| bytes.into())
+    bounded_png(&bytes, limit).then(|| bytes.into())
+}
+
+pub(super) fn profile(token: &str, id: &str, cancel: &AtomicBool) -> Option<super::Profile> {
+    let bytes = Endpoint::DiscordProfile(token)
+        .send(Instant::now() + Duration::from_secs(6), cancel)
+        .ok()?;
+    let data = serde_json::from_slice(&bytes).ok()?;
+    super::Profile::parse(&data, id, None)
 }
 
 #[cfg(test)]
@@ -174,9 +199,12 @@ mod tests {
         let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0@\0\0\0@".to_vec();
         png.resize(40, 0);
         png.extend_from_slice(b"\0\0\0\0IEND\xaeB\x60\x82");
-        assert!(small_png(&png));
+        assert!(bounded_png(&png, 64));
         png[19] = 65;
-        assert!(!small_png(&png));
-        assert!(!small_png(&png[..14]));
+        assert!(!bounded_png(&png, 64));
+        assert!(bounded_png(&png, 512));
+        assert!(default_avatar(6, &AtomicBool::new(false)).is_none());
+        assert!(banner("12", "../", &AtomicBool::new(false)).is_none());
+        assert!(!bounded_png(&png[..14], 512));
     }
 }

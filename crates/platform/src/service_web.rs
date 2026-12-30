@@ -167,6 +167,12 @@ pub(crate) enum Endpoint<'a> {
         change: crate::spotify::PlaybackChange,
     },
     DiscordToken(&'a str),
+    DiscordProfile(&'a str),
+    DiscordBanner {
+        id: &'a str,
+        hash: &'a str,
+    },
+    DiscordDefaultAvatar(u8),
     DiscordAvatar {
         id: &'a str,
         hash: &'a str,
@@ -262,6 +268,30 @@ impl<'a> Endpoint<'a> {
             }
             Self::SpotifyToken(form) => form_post(w!("accounts.spotify.com"), "/api/token", form),
             Self::DiscordToken(form) => form_post(w!("discord.com"), "/api/v10/oauth2/token", form),
+            Self::DiscordProfile(token) => (
+                w!("discord.com"),
+                w!("GET"),
+                HSTRING::from("/api/v10/users/@me"),
+                format!("Authorization: Bearer {token}\r\n"),
+                None,
+                32 * 1024,
+            ),
+            Self::DiscordBanner { id, hash } => (
+                w!("cdn.discordapp.com"),
+                w!("GET"),
+                HSTRING::from(format!("/banners/{id}/{hash}.png?size=512")),
+                String::new(),
+                None,
+                384 * 1024,
+            ),
+            Self::DiscordDefaultAvatar(index) => (
+                w!("cdn.discordapp.com"),
+                w!("GET"),
+                HSTRING::from(format!("/embed/avatars/{index}.png")),
+                String::new(),
+                None,
+                96 * 1024,
+            ),
             Self::DiscordAvatar { id, hash } => (
                 w!("cdn.discordapp.com"),
                 w!("GET"),

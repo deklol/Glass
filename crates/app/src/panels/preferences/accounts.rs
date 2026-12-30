@@ -131,7 +131,7 @@ impl Account {
                 "Sign in with Spotify to browse your playlists. For your current playlist, shuffle and repeat, allow playback access in Now Playing."
             }
             Self::Discord => {
-                "Open Discord on this PC and approve access to your profile and desktop app. Glass uses it to show your voice channel and who’s speaking."
+                "Approve Discord on this PC to show your profile and calls. Glass reads your availability from the Discord desktop account button when available."
             }
             Self::Gmail => {
                 "Sign in with Google. Unread counts use label access, which permits edits. Optional alerts use metadata access, which permits headers. Glass checks labels, counts and message IDs without editing mail."
@@ -159,7 +159,7 @@ impl Account {
                 "Disconnect clears the saved sign-in on this PC. To revoke access, remove the app in Spotify’s account settings."
             }
             Self::Discord => {
-                "Unlink stops voice updates without leaving the call. To revoke access, remove the app in Discord → Authorized Apps."
+                "Unlink stops profile and voice updates without leaving the call. To revoke access, remove the app in Discord → Authorized Apps."
             }
             Self::Gmail => {
                 "Disconnect clears the sign-in on this PC. To revoke access, remove the connection in your Google Account."

@@ -730,6 +730,12 @@ impl Desktop {
                 self.panel_source = Some("menubar");
             }
             "close" => self.open(""),
+            "notificationCentre" => {
+                self.open("");
+                if !self.overlay || !self.hidden_icons.open_notifications() {
+                    self.banner("Press Win+N to open Windows Notification Centre.");
+                }
+            }
             "hiddenIcons" => {
                 if self.panel == "overflow" {
                     self.open("");
@@ -1136,6 +1142,9 @@ impl Desktop {
             "clearColours" if self.panel == "settings" => {
                 crate::settings::colours::clear(&mut self.cfg);
                 self.changed = true;
+            }
+            "installNotice" | "dismissUpdate" | "muteUpdates" => {
+                self.handle_update_prompt(key, arg)
             }
             "checkUpdate" | "stageUpdate" | "reviewUpdate" | "applyUpdate"
                 if self.panel == "settings" =>

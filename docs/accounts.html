@@ -358,8 +358,8 @@ figure .provider { font-size: .79rem; color: var(--accent) }
   </section>
 </article>
 <article id="discord" aria-labelledby="discord-title">
-  <h1 id="discord-title">Connect Discord voice</h1>
-  <p class="intro">See your current voice channel and the speaker on the Glass bar. Open the pill for the full roster, call timer and available controls. Keep the Discord desktop app running on this PC.</p>
+  <h1 id="discord-title">Connect Discord</h1>
+  <p class="intro">See your profile and availability on the Glass bar. During a call the pill switches to participants, speaking indicators and voice controls. Keep the Discord desktop app running on this PC.</p>
   <div class="info">
     <svg aria-hidden="true"><use href="#shield"/></svg>
     <p><strong>Open Settings → Accounts.</strong> If you see <strong>Discord desktop → Connect</strong>, <a href="#discord-connect">skip straight to sign-in</a>. If you see <strong>Set up</strong>, open it and follow the manual steps only if the ID field is empty. Discord restricts desktop control (RPC). Access still depends on your account and Discord’s approval of the app.</p>
@@ -443,8 +443,9 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     </li>
     <li>
       <div>
-        <h2>Check the voice pill</h2>
-        <p><strong>Not in voice</strong> means you’re connected. Join a voice channel in Discord. Glass shows its name, up to five portraits and a count for everyone else. One speaker comes forward in the stack.</p>
+        <h2>Check the Discord pill</h2>
+        <p>Outside a call, click your photo to see your Discord profile. Glass reads the status on your desktop account button. If Discord hides it or the label is unfamiliar, you’ll see <strong>Connected</strong>.</p>
+        <p>Join a voice channel in Discord. Glass shows its name, up to five portraits and a count for everyone else. One speaker comes forward in the stack.</p>
         <p>Click the pill for the full list and controls. The timer starts when Glass sees the call, so restarting Glass resets it. Portraits come from Discord and stay in memory.</p>
         <p>Glass remembers your application ID and your choice to connect. When you restart Glass, it asks Discord desktop to reconnect silently. Glass saves no Discord token.</p>
       </div>
@@ -470,7 +471,7 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     </details>
     <details>
       <summary>I can’t find the pill or the permission request</summary>
-      <p>Open <strong>Settings → Pills</strong>. Choose <strong>Customise</strong> beside <strong>Discord voice</strong>, turn on <strong>Show Discord voice</strong> and select <strong>Show on → All</strong>. Make sure Discord desktop is running under the same Windows account. The browser version can’t answer Glass. Open the pill, choose <strong>Connect</strong> if offered and switch to Discord. Previous consent can skip the prompt.</p>
+      <p>Open <strong>Settings → Pills</strong>. Choose <strong>Customise</strong> beside <strong>Discord</strong>, turn on <strong>Show Discord</strong> and select <strong>Show on → All</strong>. Make sure Discord desktop is running under the same Windows account. The browser version can’t answer Glass. Open the pill, choose <strong>Connect</strong> if offered and switch to Discord. Previous consent can skip the prompt.</p>
     </details>
     <details>
       <summary>Discord refused access or reported an invalid scope</summary>
@@ -482,7 +483,7 @@ figure .provider { font-size: .79rem; color: var(--accent) }
     </details>
     <details>
       <summary>How do I disconnect without leaving the call?</summary>
-      <p>Choose <strong>Glass Settings → Accounts → Discord → Manage → Unlink</strong>. This stops automatic reconnection and voice updates, clears the portraits and leaves your call running. To revoke access at Discord too, go to <strong>User Settings → Authorized Apps</strong>, choose the application you approved and select <strong>Deauthorize</strong>.</p>
+      <p>Choose <strong>Glass Settings → Accounts → Discord → Manage → Unlink</strong>. This stops automatic reconnection, clears the profile and portraits and leaves your call running. To revoke access at Discord too, go to <strong>User Settings → Authorized Apps</strong>, choose the application you approved and select <strong>Deauthorize</strong>.</p>
     </details>
     <p class="hint">Discord documentation · <a href="https://docs.discord.com/developers/topics/rpc" target="_blank" rel="noopener">Desktop access and testers</a> · <a href="https://docs.discord.com/developers/topics/oauth2" target="_blank" rel="noopener">Authorisation and permissions</a></p>
   </section>

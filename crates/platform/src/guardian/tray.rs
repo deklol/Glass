@@ -14,18 +14,12 @@ use windows::{
     Win32::{
         Foundation::{POINT, RECT},
         Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
-        System::{
-            Com::{
-                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-                CoUninitialize,
-            },
-            Variant::VARIANT,
-        },
+        System::Variant::VARIANT,
         UI::{
             Accessibility::{
-                CUIAutomation8, IUIAutomation2, IUIAutomationInvokePattern, TreeScope_Descendants,
-                UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
-                UIA_InvokePatternId, UIA_NamePropertyId,
+                IUIAutomationInvokePattern, TreeScope_Descendants, UIA_AutomationIdPropertyId,
+                UIA_ButtonControlTypeId, UIA_ClassNamePropertyId, UIA_InvokePatternId,
+                UIA_NamePropertyId,
             },
             HiDpi::GetDpiForWindow,
             WindowsAndMessaging::{
@@ -79,6 +73,21 @@ impl HiddenIcons {
                 .spawn(move || open_flyout(anchor, speed, &motion))
                 .ok();
         }
+        self.pending()
+    }
+
+    pub fn open_notifications(&mut self) -> bool {
+        if self.pending() {
+            return false;
+        }
+        self.worker = thread::Builder::new()
+            .name("Glass notification centre".into())
+            .spawn(|| {
+                tray_button(Button::Notifications, true)
+                    .is_none()
+                    .then_some("Windows couldn’t open Notification Centre. Press Win+N.")
+            })
+            .ok();
         self.pending()
     }
 
@@ -217,17 +226,11 @@ fn open_flyout(
     if visible(bar.pid).is_some() {
         return None;
     }
-    // SAFETY: Dedicated worker, no UI handles created on this thread. All
-    // automation objects are dropped in invoke before balancing the MTA.
-    let invoked = unsafe {
-        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
-            return Some(UNAVAILABLE);
-        }
-        let result = invoke(bar);
-        CoUninitialize();
-        result
-    };
-    if !matches!(invoked, Ok(true)) {
+    if tray_button_on(bar, Button::Overflow, true)
+        .ok()
+        .flatten()
+        .is_none()
+    {
         return Some(UNAVAILABLE);
     }
     let deadline = Instant::now() + Duration::from_millis(800);
@@ -240,47 +243,148 @@ fn open_flyout(
     Some(FAILED)
 }
 
-fn invoke(bar: Window) -> Result<bool> {
-    // SAFETY: Borrow only the verified Explorer child window. All UIA
-    // references stay on the worker. Recheck ownership before invocation.
-    unsafe {
-        let bridge = FindWindowExW(Some(bar.hwnd), None, BRIDGE, PCWSTR::null())?;
-        if !bar.current() || owner(bridge) != bar.pid {
-            return Ok(false);
+#[derive(Clone, Copy)]
+enum Button {
+    Overflow,
+    Notifications,
+}
+
+impl Button {
+    fn accepts(self, label: &str) -> bool {
+        match self {
+            Self::Overflow => label.eq_ignore_ascii_case("Show Hidden Icons"),
+            // The clock shares both the class and automation ID with the bell.
+            Self::Notifications => label.split_ascii_whitespace().next().is_some_and(|word| {
+                word.trim_end_matches(':')
+                    .eq_ignore_ascii_case("Notifications")
+            }),
         }
-        let ui: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
-        ui.SetConnectionTimeout(1000)?;
-        ui.SetTransactionTimeout(1000)?;
-        let root = ui.ElementFromHandle(bridge)?;
-        let id = ui.CreatePropertyCondition(
-            UIA_AutomationIdPropertyId,
-            &VARIANT::from("SystemTrayIcon"),
-        )?;
-        let class = ui.CreatePropertyCondition(
-            UIA_ClassNamePropertyId,
-            &VARIANT::from("SystemTray.NormalButton"),
-        )?;
-        let name =
-            ui.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from("Show Hidden Icons"))?;
-        let condition = ui.CreateAndCondition(&ui.CreateAndCondition(&id, &class)?, &name)?;
-        let matches = root.FindAll(TreeScope_Descendants, &condition)?;
-        if matches.Length()? != 1 {
-            return Ok(false);
+    }
+}
+
+fn unread(label: &str) -> Option<u32> {
+    let mut words = label.split_ascii_whitespace().skip(1);
+    let count = words.next()?;
+    if !words.next()?.eq_ignore_ascii_case("new")
+        || !matches!(
+            words
+                .next()?
+                .to_ascii_lowercase()
+                .trim_end_matches([',', '.']),
+            "notification" | "notifications"
+        )
+    {
+        return None;
+    }
+    if count.eq_ignore_ascii_case("no") {
+        Some(0)
+    } else {
+        count.trim_end_matches('+').parse().ok()
+    }
+}
+
+/// Reads the shell's aggregate label only. This never opens the centre or reads alerts.
+pub fn notification_count() -> Option<u32> {
+    unread(&tray_button(Button::Notifications, false)?)
+}
+
+fn tray_button(kind: Button, invoke: bool) -> Option<String> {
+    tray_button_on(*taskbars().first()?, kind, invoke)
+        .ok()
+        .flatten()
+}
+
+fn tray_button_on(bar: Window, kind: Button, invoke: bool) -> Result<Option<String>> {
+    let (class, timeout) = match kind {
+        Button::Overflow => ("SystemTray.NormalButton", 1000),
+        Button::Notifications => ("SystemTray.OmniButtonRight", 350),
+    };
+    crate::accessibility::client::with_client(timeout, |ui| {
+        // SAFETY: Restrict the lookup to Explorer's bridge and recheck the
+        // owner before invoking a single, unambiguous button on the worker.
+        unsafe {
+            let bridge = FindWindowExW(Some(bar.hwnd), None, BRIDGE, PCWSTR::null())?;
+            if !bar.current() || owner(bridge) != bar.pid {
+                return Ok(None);
+            }
+            let root = ui.ElementFromHandle(bridge)?;
+            let id = ui.CreatePropertyCondition(
+                UIA_AutomationIdPropertyId,
+                &VARIANT::from("SystemTrayIcon"),
+            )?;
+            let class =
+                ui.CreatePropertyCondition(UIA_ClassNamePropertyId, &VARIANT::from(class))?;
+            let mut filter = ui.CreateAndCondition(&id, &class)?;
+            if matches!(kind, Button::Overflow) {
+                let name = ui.CreatePropertyCondition(
+                    UIA_NamePropertyId,
+                    &VARIANT::from("Show Hidden Icons"),
+                )?;
+                filter = ui.CreateAndCondition(&filter, &name)?;
+            }
+            let matches = root.FindAll(TreeScope_Descendants, &filter)?;
+            let mut found = None;
+            for i in 0..matches.Length()? {
+                let button = matches.GetElement(i)?;
+                if button.CurrentControlType()? != UIA_ButtonControlTypeId
+                    || button.CurrentProcessId()? as u32 != bar.pid
+                {
+                    continue;
+                }
+                let label = button.CurrentName()?.to_string();
+                if kind.accepts(&label) && found.replace((button, label)).is_some() {
+                    return Ok(None);
+                }
+            }
+            let Some((button, label)) = found else {
+                return Ok(None);
+            };
+            if !bar.current() || !IsChild(bar.hwnd, bridge).as_bool() || owner(bridge) != bar.pid {
+                return Ok(None);
+            }
+            if invoke {
+                let pattern: IUIAutomationInvokePattern =
+                    button.GetCurrentPatternAs(UIA_InvokePatternId)?;
+                if !button.CurrentIsEnabled()?.as_bool()
+                    || !kind.accepts(&button.CurrentName()?.to_string())
+                {
+                    return Ok(None);
+                }
+                pattern.Invoke()?;
+            }
+            Ok(Some(label))
         }
-        let button = matches.GetElement(0)?;
-        let pattern: IUIAutomationInvokePattern =
-            button.GetCurrentPatternAs(UIA_InvokePatternId)?;
-        if button.CurrentControlType()? != UIA_ButtonControlTypeId
-            || !button.CurrentIsEnabled()?.as_bool()
-            || button.CurrentProcessId()? as u32 != bar.pid
-            || !bar.current()
-            || !IsChild(bar.hwnd, bridge).as_bool()
-            || owner(bridge) != bar.pid
-        {
-            return Ok(false);
-        }
-        pattern.Invoke()?;
-        Ok(true)
+    })
+}
+
+#[test]
+#[ignore = "read-only check of Explorer's notification button, with explicit local permission"]
+fn read_authorised_notification_control() {
+    let label = tray_button(Button::Notifications, false).expect("No verified notification button");
+    assert!(unread(&label).is_some(), "No aggregate count on the button");
+}
+
+#[test]
+fn bell_excludes_the_clock_and_only_reports_explicit_counts() {
+    for label in [
+        "8:07 AM Wednesday 30 December 2026",
+        "Show Hidden Icons",
+        "NotificationSettings",
+    ] {
+        assert!(!Button::Notifications.accepts(label));
+    }
+    for (label, count) in [
+        (
+            "Notifications 21 new notifications (Do not disturb on)",
+            Some(21),
+        ),
+        ("Notifications 1 new notification", Some(1)),
+        ("Notifications No new notifications", Some(0)),
+        ("Notifications (Do not disturb on)", None),
+        ("Notifications 12 December 2026", None),
+    ] {
+        assert!(Button::Notifications.accepts(label));
+        assert_eq!(unread(label), count);
     }
 }
 

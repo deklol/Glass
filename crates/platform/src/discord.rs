@@ -1,10 +1,13 @@
 //! Opted-in Discord desktop connection. Credentials and portraits live only in memory.
 mod auth;
+mod pictures;
 mod pipe;
+mod presence;
 mod roster;
 mod session;
 
-pub use roster::{Member, Snapshot};
+pub use presence::Presence;
+pub use roster::{Member, Profile, Snapshot};
 pub const REDIRECT_URI: &str = "http://127.0.0.1/callback";
 use std::{
     collections::VecDeque,

@@ -44,27 +44,31 @@ struct Session {
 impl Session {
     fn rows(self, cfg: &Settings, page: usize) -> Vec<Row> {
         let mut rows = cfg.rows_with_tray(page, self.tray);
+        let installed = self.desktop && self.startup != Startup::Portable;
+        let uninstall = || action_row("uninstall", "Uninstall Glass");
         if let Some(index) = rows.iter().position(|row| row.key == "checkUpdate") {
-            if self.desktop && self.startup != Startup::Portable {
+            if installed {
                 update_rows(&mut rows, index, self.update);
+                if let Some(releases) = rows.iter().position(|row| row.key == "openReleases") {
+                    rows.insert(releases + 1, uninstall());
+                }
             } else {
-                rows.retain(|row| !matches!(row.key.as_str(), "checkUpdate" | "updatePolicy"));
+                rows.retain(|row| {
+                    !matches!(
+                        row.key.as_str(),
+                        "checkUpdate" | "updatePolicy" | "updateAlerts"
+                    )
+                });
             }
         }
         if self.desktop {
             desktop_rows(&mut rows);
-            if page == 0 && self.startup != Startup::Portable {
+            if page == 0 && installed {
                 let index = rows
                     .iter()
                     .position(|r| r.key == "quit")
                     .unwrap_or(rows.len());
-                rows.splice(
-                    index..index,
-                    [
-                        startup_row(self.startup),
-                        action_row("uninstall", "Uninstall Glass"),
-                    ],
-                );
+                rows.splice(index..index, [startup_row(self.startup), uninstall()]);
             }
         }
         session_status(&mut rows, self.writable, self.reduced_motion);
@@ -1560,15 +1564,28 @@ mod tests {
 
     #[test]
     fn update_controls_follow_the_verified_release_and_hide_in_preview() {
-        let cfg = Settings::default();
+        let mut cfg = Settings::default();
         let about = PAGES.iter().position(|p| *p == "About").unwrap();
+        assert_eq!(cfg.text("updatePolicy"), "Notify");
+        assert!(cfg.enabled("updateAlerts"));
+        cfg.set_text("updatePolicy", "Manual");
         assert_eq!(cfg.text("updatePolicy"), "Manual");
-        assert!(
-            !SESSION
-                .rows(&cfg, about)
-                .iter()
-                .any(|r| r.key == "checkUpdate")
-        );
+        for session in [
+            SESSION,
+            Session {
+                desktop: false,
+                startup: Startup::On,
+                ..SESSION
+            },
+        ] {
+            assert!(!session.rows(&cfg, about).iter().any(|r| matches!(
+                r.key.as_str(),
+                "checkUpdate" | "updatePolicy" | "updateAlerts" | "uninstall"
+            )));
+            let mut search = Search::default();
+            search.update(&cfg, "uninstall", session);
+            assert!(!search.rows.iter().any(|r| r.key == "uninstall"));
+        }
         let version = glass_platform::updates::Version::parse("2.1.7").unwrap();
         for (update, action) in [
             (Update::Ready, "checkUpdate"),
@@ -1584,6 +1601,11 @@ mod tests {
                 ..SESSION
             };
             let rows = session.rows(&cfg, about);
+            let releases = rows.iter().position(|r| r.key == "openReleases").unwrap();
+            let uninstall = &rows[releases + 1];
+            assert_eq!(uninstall.key, "uninstall");
+            assert_eq!(uninstall.label, "Uninstall Glass");
+            assert_eq!(uninstall.button(), "Review");
             for width in [230., 542.] {
                 let rect = Rect::new(0., 0., width, 1800.);
                 let mut view = View::new(width, rect.height, (-1., -1.), false);
@@ -1602,7 +1624,12 @@ mod tests {
                 assert_eq!(present("reviewUpdate"), action == "reviewUpdate");
                 assert_eq!(present("stageUpdate"), action == "stageUpdate");
                 assert_eq!(present("checkUpdate"), !action.is_empty());
+                assert!(present("set:updatePolicy:Notify"));
+                assert!(present("set:updatePolicy:Manual"));
                 assert!(present("set:updatePolicy:Install when idle"));
+                assert!(present("toggle:updateAlerts"));
+                assert!(present("uninstall"));
+                assert!(!present("manageSetup") && !present("confirmRemoval"));
             }
         }
     }
@@ -1791,9 +1818,14 @@ mod tests {
             if has("changeStartup") {
                 assert_eq!(view.checked["changeStartup"], status == Startup::On);
             }
-            search.update(&cfg, "uninstall", session);
-            assert!(search.rows.iter().any(|r| r.key == "uninstall"));
-            assert!(!search.rows.iter().any(|r| r.key == "confirmRemoval"));
+            for query in ["uninstall", "About updates uninstall"] {
+                search.update(&cfg, query, session);
+                assert_eq!(
+                    search.rows.iter().filter(|r| r.key == "uninstall").count(),
+                    1
+                );
+                assert!(!search.rows.iter().any(|r| r.key == "confirmRemoval"));
+            }
         }
         let rows = removal_rows(false);
         assert_eq!(rows[2].button(), "Cancel");

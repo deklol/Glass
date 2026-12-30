@@ -3,6 +3,8 @@ use serde_json::Value;
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
+    pub profile: Option<Arc<Profile>>,
+    pub presence: Option<super::Presence>,
     pub channel: String,
     pub members: Vec<Member>,
     pub connected: bool,
@@ -28,6 +30,79 @@ pub struct Member {
     pub volume: u16,
     pub local_mute: bool,
     pub(super) hash: String,
+}
+
+#[derive(Clone, Default)]
+pub struct Profile {
+    pub user: Member,
+    pub username: String,
+    pub tag: Option<String>,
+    pub accent: Option<u32>,
+    pub public_flags: u64,
+    pub banner: Option<Arc<[u8]>>,
+    pub(super) banner_hash: String,
+    pub(super) default_avatar: Option<u8>,
+}
+
+impl Profile {
+    pub(super) fn parse(data: &Value, user: &str, old: Option<&Self>) -> Option<Self> {
+        if snowflake(&data["id"])? != user {
+            return None;
+        }
+        let mut next = old
+            .filter(|p| p.user.id == user)
+            .cloned()
+            .unwrap_or_default();
+        next.user.id = user.to_owned();
+        next.user.me = true;
+        if let Some(username) = display_name(data["username"].as_str()) {
+            next.username = username;
+        }
+        if data.get("global_name").is_some() || next.user.name.is_empty() {
+            next.user.name =
+                display_name(data["global_name"].as_str()).unwrap_or_else(|| next.username.clone());
+        }
+        if next.user.name.is_empty() {
+            return None;
+        }
+        if let Some(avatar) = data.get("avatar") {
+            let hash = image_hash(avatar);
+            let default_avatar = avatar
+                .is_null()
+                .then(|| match data["discriminator"].as_str().unwrap_or("0") {
+                    "0" => Some(((user.parse::<u64>().ok()? >> 22) % 6) as u8),
+                    digits => Some((digits.parse::<u16>().ok()? % 5) as u8),
+                })
+                .flatten();
+            if next.user.hash != hash || next.default_avatar != default_avatar {
+                next.user.avatar = None;
+                next.user.hash = hash.into();
+                next.default_avatar = default_avatar;
+            }
+        }
+        if let Some(banner) = data.get("banner") {
+            let hash = image_hash(banner);
+            if hash != next.banner_hash {
+                next.banner_hash = hash.into();
+                next.banner = None;
+            }
+        }
+        if let Some(accent) = data.get("accent_color") {
+            next.accent = accent.as_u64().filter(|c| *c <= 0xffffff).map(|c| c as u32);
+        }
+        if let Some(guild) = data.get("primary_guild") {
+            next.tag = display_name(guild["tag"].as_str())
+                .filter(|s| guild["identity_enabled"] == true && s.chars().count() <= 4);
+        }
+        if let Some(flags) = data["public_flags"].as_u64() {
+            next.public_flags = flags;
+        }
+        Some(next)
+    }
+}
+
+fn image_hash(value: &Value) -> &str {
+    value.as_str().filter(|s| s.len() <= 34).unwrap_or_default()
 }
 
 pub(super) fn snowflake(value: &Value) -> Option<&str> {
@@ -57,7 +132,7 @@ impl Member {
             .or_else(|| previous.map(|p| p.name.clone()))
             .unwrap_or_else(|| "Participant".into());
         let hash = match profile.get("avatar") {
-            Some(v) => v.as_str().filter(|s| s.len() <= 34).unwrap_or_default(),
+            Some(v) => image_hash(v),
             None => previous.map_or("", |m| &m.hash),
         };
         let muted =
@@ -94,7 +169,12 @@ impl Snapshot {
     }
 
     pub(super) fn selected(data: &Value, user: &str, old: &Self) -> Result<Self> {
+        let profile = old.profile.as_ref().filter(|p| p.user.id == user).cloned();
         let mut next = Self {
+            presence: old
+                .presence
+                .filter(|_| profile.is_some() && data.is_null() && !old.in_voice),
+            profile,
             connected: true,
             ..Default::default()
         };
@@ -117,7 +197,13 @@ impl Snapshot {
             old.members.iter().map(|m| (m.id.as_str(), m)).collect();
         for data in list {
             let id = snowflake(&data["user"]["id"]).unwrap_or_default();
-            if let Some(mut member) = Member::parse(data, user, previous.get(id).copied()) {
+            let prior = previous.get(id).copied().or_else(|| {
+                next.profile
+                    .as_deref()
+                    .filter(|p| p.user.id == id)
+                    .map(|p| &p.user)
+            });
+            if let Some(mut member) = Member::parse(data, user, prior) {
                 if old.channel_id != next.channel_id {
                     member.speaking = false
                 }
@@ -190,6 +276,38 @@ mod tests {
     fn participant(id: &str, name: &str) -> Value {
         json!({"user":{"id":id,"username":name},"voice_state":{"self_mute":false}})
     }
+    #[test]
+    fn profile_survives_calls_but_never_leaks_between_accounts() {
+        let data = json!({"id":"12", "username":"test", "global_name":"Sky", "avatar":null,
+            "public_flags":64,"accent_color":0x3366ff,"primary_guild":{"tag":"SKY","identity_enabled":true}});
+        let mut profile = Profile::parse(&data, "12", None).unwrap();
+        assert_eq!(profile.default_avatar, Some(0));
+        assert_eq!(profile.tag.as_deref(), Some("SKY"));
+        assert_eq!(profile.accent, Some(0x3366ff));
+        profile.user.avatar = Some(Arc::from([42u8]));
+        let patch = json!({"id":"12","global_name":null,"avatar":"changed","primary_guild":{"tag":"SKY","identity_enabled":false}});
+        assert!(Profile::parse(&patch, "13", Some(&profile)).is_none());
+        let changed = Profile::parse(&patch, "12", Some(&profile)).unwrap();
+        assert_eq!(changed.user.name, "test");
+        assert!(changed.user.avatar.is_none() && changed.tag.is_none());
+        let idle = Snapshot {
+            connected: true,
+            profile: Some(Arc::new(profile)),
+            presence: Some(super::super::Presence::Busy),
+            ..Default::default()
+        };
+        let call = Snapshot::selected(&json!({"id":"4","voice_states":[]}), "12", &idle).unwrap();
+        assert!(call.in_voice && call.presence.is_none());
+        let left = Snapshot::selected(&Value::Null, "12", &call).unwrap();
+        assert_eq!(left.profile.unwrap().user.name, "Sky");
+        assert!(
+            Snapshot::selected(&Value::Null, "42", &idle)
+                .unwrap()
+                .profile
+                .is_none()
+        );
+    }
+
     #[test]
     fn joined_left_overlap_and_duplicate_events() {
         let mut call = Snapshot::selected(

@@ -74,7 +74,7 @@ fn signed_by_discord(state: HANDLE) -> bool {
     }
 }
 
-fn trusted_server(pipe: HANDLE) -> Option<()> {
+fn trusted_server(pipe: HANDLE) -> Option<u32> {
     let (mut session, mut server_session, mut pid) = (0, 0, 0);
     let mut path = [0u16; 1024];
     let mut len = path.len() as u32;
@@ -127,7 +127,7 @@ fn trusted_server(pipe: HANDLE) -> Option<()> {
             && signed_by_discord(data.hWVTStateData);
         data.dwStateAction = WTD_STATEACTION_CLOSE;
         let _ = WinVerifyTrust(HWND::default(), &mut policy, (&raw mut data).cast());
-        valid.then_some(())
+        valid.then_some(pid)
     }
 }
 
@@ -194,6 +194,7 @@ struct Read {
 }
 
 pub(super) struct Pipe {
+    pub(super) server_pid: u32,
     file: Owned<HANDLE>,
     ready: Owned<HANDLE>,
     read: Box<UnsafeCell<Read>>,
@@ -229,8 +230,9 @@ impl Pipe {
         }
     }
 
-    fn new(file: Owned<HANDLE>) -> Result<Self> {
+    fn new(file: Owned<HANDLE>, server_pid: u32) -> Result<Self> {
         Ok(Self {
+            server_pid,
             file,
             ready: event()?,
             read: Box::new(UnsafeCell::new(Read {
@@ -252,11 +254,11 @@ impl Pipe {
             let Ok(file) = Self::open(&path) else {
                 continue;
             };
-            if trusted_server(*file).is_none() {
+            let Some(pid) = trusted_server(*file) else {
                 failure = UNTRUSTED;
                 continue;
-            }
-            return Self::new(file);
+            };
+            return Self::new(file, pid);
         }
         Err(failure)
     }
@@ -444,7 +446,7 @@ mod tests {
         };
         let file = Pipe::open(&name).unwrap();
         assert!(trusted_server(*file).is_none());
-        let mut pipe = Pipe::new(file).unwrap();
+        let mut pipe = Pipe::new(file, 0).unwrap();
         let cancel = AtomicBool::new(false);
         let short = Duration::from_millis(12);
         server.write_all(b"\x03\0\0\0\x01").unwrap();

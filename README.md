@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.48 · Windows 11 x64 · Rust · MIT licence" />
+  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.49 · Windows 11 x64 · Rust · MIT licence" />
 </p>
 
 <p align="center">
@@ -57,6 +57,10 @@ For a reactive glow, open **Pills → Now Playing and alerts → Customise**. Ad
 ### Paste the file behind a ShareX link
 
 Right-click the bar and choose **Clipboard history → ShareX → Copy file**. If ShareX put an upload URL on your clipboard, you can still paste the original image or video into a chat while the file exists locally. Hiding a ShareX entry leaves the file on disk.
+
+### Open Windows Notification Centre
+
+Click the bell next to volume. A red dot appears when Explorer reports new notifications. The bell reads the count from the Windows button. It never reads or dismisses the alerts. If Windows hides the button or its label is unsupported, press <kbd>Win</kbd> + <kbd>N</kbd>.
 
 ### Check system activity
 
@@ -116,7 +120,7 @@ Right-click the bar and open **Settings**. Search by name or description, or sta
 | I want to… | Where to go |
 | --- | --- |
 | Move the launcher, resize icons or change the spacing | **Bar** · Choose an edge, alignment and icon size. Drag pills into order. |
-| Show Discord on just one display | **Pills → Discord voice → Customise → Show on** · Choose your display, or **None** to hide it and retain the connection settings. |
+| Show Discord on just one display | **Pills → Discord → Customise → Show on** · Choose your display, or **None** to hide it and retain the connection settings. |
 | Give the highlights their own colours | **Appearance → Theme** · Choose **Afterglow** for peach accents on dark glass. Set the hover light, audio glow, preview highlight and active app indicator separately. |
 | Make one pill transparent | **Pills** · Choose **Customise** beside that pill. Set its colour and opacity. Turn off the global override in **Backgrounds** to use individual values. |
 | Hide distractions while gaming | **General → Gaming mode** · Select what disappears when an app goes full screen. The selection stays hidden until the detected app exits. |
@@ -129,7 +133,7 @@ Right-click the bar and open **Settings**. Search by name or description, or sta
 | Plugin | What it adds | How to get started |
 | --- | --- | --- |
 | **Spotify** | See album art and a white progress fill in Now Playing. Open the player to browse the current playlist, search songs, shuffle, repeat or open Spotify. | Choose **Connect** in **Accounts**. Allow playback access separately for an active Premium device. Windows media controls also work without this plugin. |
-| **Discord voice** | See the channel, up to five stacked portraits and a count of everyone else. Speaking rings, join and leave messages, call duration and participant volumes make it easier to follow a busy call. | Authorise the Discord desktop app in **Accounts**. Open the pill for the full participant list and timer. |
+| **Discord** | Click your photo to see your profile and availability. In a call, see the channel, up to five stacked portraits and a count of everyone else. Speaking rings, join and leave messages, call duration and participant volumes make it easier to follow a busy call. | Authorise the Discord desktop app in **Accounts**. Open the pill for the full participant list and timer. |
 | **Gmail** | See the unread count. Optional arrival alerts can detect new messages even if another message was marked read. | Enable the plugin, choose count only or **New email alerts**, then connect Google. Changing the permission can require a fresh sign-in. |
 | **Codex** | See local session status and AI usage limits when available. | Open **Plugins → Codex setup and usage**. The optional status helper provides live session events. No second Codex login is needed. |
 | **Local pill data** | Show a reading from a tool you already run, such as a build result or test count. | Enable the plugin and [pair a local data file](docs/plugin-feed.md) with a custom pill. |
@@ -186,23 +190,23 @@ For external readings, a helper you control writes up to 1 KiB of JSON to a pair
 
 Explorer keeps running while Glass is active. Choose **Exit Glass** or use <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>G</kbd>. If Glass stops responding, use the independent recovery shortcut <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>R</kbd>. Check that the Windows taskbar has returned.
 
-Choose **Settings → General → Uninstall Glass → Review → Open setup**. Glass stays open while you review. Choose **Review uninstall** and confirm to let Setup close Glass, check the Windows taskbars and save a backup before removal. If the saved installer is unavailable, open **GlassSetup.exe** for the installed version. [Installation, rollback and removal guide](packaging/README.md)
+Choose **Settings → About → Updates → Uninstall Glass → Review → Open setup**. Glass stays open while you review. Choose **Review uninstall** and confirm to let Setup close Glass, check the Windows taskbars and save a backup before removal. If the saved installer is unavailable, open **GlassSetup.exe** for the installed version. [Installation, rollback and removal guide](packaging/README.md)
 
 Removal retains recovery copies and saved setup files. Unlink accounts before removal if desired. The local Setup revision can also remove a verified Glass helper for Codex when you select that option. The signing certificate has its own removal steps in the setup guide.
 
 ## File size and RAM
 
-The **0.1.48 Windows x64 installer** contains the compressed package, which includes the application. These sizes overlap.
+The **0.1.49 Windows x64 installer** contains the compressed package, which includes the application. These sizes overlap.
 
 | File | Size |
 | --- | ---: |
-| Download from Glass | **2.76 MiB** |
-| Standalone installer | 2.96 MiB |
-| Signed Windows package | 2.69 MiB |
-| Portable download | 2.47 MiB |
-| Main executable, uncompressed | 5.83 MiB |
+| Download from Glass | **2.79 MiB** |
+| Standalone installer | 2.98 MiB |
+| Signed Windows package | 2.71 MiB |
+| Portable download | 2.49 MiB |
+| Main executable, uncompressed | 5.89 MiB |
 
-**How much RAM does the full desktop use?** We haven’t measured the complete 0.1.48 desktop yet. An isolated offscreen test of the 0.1.38 media pill reached **22.7 MiB** of sampled private working set and **66.7 MiB** of peak total working set. The total includes shareable pages. Neither figure predicts your desktop’s memory use.
+**How much RAM does the full desktop use?** We haven’t measured the complete 0.1.49 desktop yet. An isolated offscreen test of the 0.1.38 media pill reached **22.7 MiB** of sampled private working set and **66.7 MiB** of peak total working set. The total includes shareable pages. Neither figure predicts your desktop’s memory use.
 
 That test submitted 480 frames in four seconds at 125% scaling. Frame preparation took **0.493 ms at the 95th percentile**. Displayed frame rate, GPU usage and latency still need a live desktop test. [Test conditions and release checklist](docs/release-checklist.md)
 
@@ -213,7 +217,7 @@ The Windows app uses Rust and Windows Composition. The HTML demo runs separately
 - **Rendering** — Direct2D and DirectWrite draw into reusable surfaces. Windows Composition handles movement. Glass releases live thumbnail registrations when the switcher closes.
 - **Data** — Components share hardware readings. Hiding a pill lets Glass stop work that no other visible feature needs. Opening a detail panel can request more frequent readings.
 - **Memory** — Separate caches limit decoded pictures to 96 entries or 8 MiB and icon bitmaps to 128 entries or 4 MiB, whichever limit comes first. These limits apply to those caches only.
-- **Updates** — Manual checks are the default. Automatic downloads and installation when idle are optional. The updater runs on demand without adding a resident update service.
+- **Updates** — Glass checks daily by default. Choose **Install and restart Glass** on the notice, or **Do not disturb** to mute update alerts. **Settings → About → Updates** also offers manual checks, automatic downloads and installation when idle.
 
 ## Windows permissions and recovery
 
@@ -225,7 +229,7 @@ Setup never imports certificates or relaxes Windows security settings. A public 
 
 ## Account access and local data
 
-- **Spotify** asks to read your playlists through your browser. Current playback and playback controls require separate approval. **Discord** uses the desktop client for voice activity and controls. [Publisher configuration and access limits](docs/provider-setup.md) apply. Never paste a password, token or client secret into Glass.
+- **Spotify** asks to read your playlists through your browser. Current playback and playback controls require separate approval. **Discord** loads your profile and artwork in memory. It checks the desktop account button for availability outside calls and shows **Connected** if the status is unavailable. In calls it uses the desktop client for voice activity and controls. [Publisher configuration and access limits](docs/provider-setup.md) apply. Never paste a password, token or client secret into Glass.
 - **Gmail** checks the inbox every two minutes or checks for new arrivals every 30 seconds with optional [metadata access](https://developers.google.com/workspace/gmail/api/auth/scopes). Count-only access permits label edits. Metadata access permits headers. Glass requests IDs, labels and counts, skips message contents and makes no mailbox changes. [Remove Google access](https://myaccount.google.com/connections).
 - **Saved connections** · Windows protects Spotify and Gmail refresh tokens for your account in the installed app’s local cache. Glass Setup excludes that cache from recovery copies. Discord handles its own authorisation. Glass can reconnect when the integration is active. Choose **Disconnect** or **Unlink** in **Accounts** to stop reconnection on this PC.
 - **Local pill data** · A paired helper writes a plain-text snapshot. The file may outlast the reading or the pairing. Keep sensitive information out of it and share the copied path only with a trusted helper.

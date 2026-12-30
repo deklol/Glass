@@ -1,4 +1,15 @@
-# Glass 0.1.48 release checklist
+# Glass 0.1.49 release checklist
+
+**Private test build.** Native notification bell, Discord profile outside calls, update notices and an uninstall entry under About.
+
+- [x] Check the Explorer notification button and Discord account control with permission, read-only. Exercise unread parsing, ambiguous or missing controls and presence fallbacks.
+- [x] Inspect offscreen notification, profile and update renders. Check update button placement on 12 themes across four edges, separate hit targets, stale consent, persistent mute, installed versus portable settings and removal review.
+- [x] Formatting, strict Clippy, 888 standard tests, 54 additional app tests and six offscreen Windows Composition tests passed.
+- [x] Verify the signed update (2,922,152 bytes), portable archive (2,611,573 bytes), installer (3,126,552 bytes), simulated recovery, tampered files and release metadata checks.
+- [ ] On a managed installation, click the Windows bell on each display and verify that the dot follows notification changes. Switch Discord presence and enter and leave a call with a connected account.
+- [ ] Test the next real update offer, mute across a restart, confirm the installer handoff and rehearse removal with maximised windows on multiple displays. Check work areas and taskbars after exit.
+
+## Previous release 0.1.48
 
 **Private test build.** Show each selected launcher immediately in Settings. Keep the last confirmed work area available for rollback while changing dock height.
 

@@ -1,18 +1,12 @@
 use super::{
-    Action, Arc, Duration, Instant, Ordering, Result, Shared, Snapshot, auth,
+    Action, Arc, Duration, Instant, Ordering, Profile, Result, Shared, Snapshot, auth,
+    pictures::Pictures,
     pipe::{self, Pipe},
     roster::snowflake,
 };
 use crate::service_web;
 use serde_json::{Value, json};
-use std::{
-    collections::VecDeque,
-    sync::{
-        atomic::AtomicBool,
-        mpsc::{self, Receiver, SyncSender},
-    },
-    thread,
-};
+use std::{collections::VecDeque, thread};
 
 const EVENTS: [&str; 5] = [
     "VOICE_STATE_CREATE",
@@ -28,6 +22,9 @@ const INVALID: &str = "Unexpected Discord desktop reply.";
 const REFRESH: &str = "Refreshing Discord voice…";
 const RENEW: &str = "Renewing Discord access…";
 const RECHECK: Duration = Duration::from_secs(60);
+// All required RPC requests use numeric nonces. An optional subscription
+// must never gate the voice session on a reply or trigger a consent retry.
+const PROFILE_NONCE: &str = "profile-updates";
 
 // Allow only known temporary failures. Consent, invalid grants, unknown protocol
 // errors and account mismatches always require a new explicit connection.
@@ -100,6 +97,13 @@ pub(super) fn run(shared: &Shared, mut interactive: bool) {
             };
             let expires = s.login(prompt)?;
             s.selected()?;
+            let profile_events = json!({
+                "cmd": "SUBSCRIBE",
+                "args": {},
+                "evt": "CURRENT_USER_UPDATE",
+                "nonce": PROFILE_NONCE,
+            });
+            s.pipe.send(1, &profile_events, &shared.stop)?;
             last_status = None;
             let since = Instant::now();
             let result = s.listen(expires);
@@ -157,7 +161,11 @@ impl Session<'_> {
             return Err(CONSENT);
         }
         self.user = snowflake(&auth["user"]["id"]).ok_or(CONSENT)?.into();
+        Arc::make_mut(&mut self.current).profile = Profile::parse(&auth["user"], &self.user, None)
+            .or_else(|| Profile::parse(&ready["data"]["user"], &self.user, None))
+            .map(Arc::new);
         self.request("SUBSCRIBE", json!({}), Some("VOICE_CHANNEL_SELECT"))?;
+        self.pictures.enrich(access, self.user.clone());
         Ok(expires)
     }
 
@@ -219,8 +227,12 @@ impl Session<'_> {
                 }
             }
             // Old speaking packets have no channel ID. Only channel changes can cross this boundary.
-            self.pending
-                .retain(|frame| frame["evt"] == "VOICE_CHANNEL_SELECT");
+            self.pending.retain(|frame| {
+                matches!(
+                    frame["evt"].as_str(),
+                    Some("VOICE_CHANNEL_SELECT" | "CURRENT_USER_UPDATE")
+                )
+            });
             if state.in_voice {
                 for event in EVENTS {
                     self.request(
@@ -246,8 +258,25 @@ impl Session<'_> {
     }
 
     fn dispatch(&mut self, frame: &Value) -> Result<()> {
+        if frame["nonce"] == PROFILE_NONCE {
+            return Ok(());
+        }
         let event = frame["evt"].as_str().unwrap_or_default();
         let data = &frame["data"];
+        if event == "CURRENT_USER_UPDATE" {
+            if let Some(mut profile) =
+                Profile::parse(data, &self.user, self.current.profile.as_deref())
+            {
+                if let Some(flags) = data["flags"].as_u64() {
+                    profile.public_flags = flags;
+                }
+                Arc::make_mut(&mut self.current).profile = Some(Arc::new(profile));
+                self.pictures.profile_updated = true;
+                self.pictures.pending = true;
+                self.shared.publish(&self.current, None);
+            }
+            return Ok(());
+        }
         if event == "VOICE_CHANNEL_SELECT"
             || (event == "VOICE_STATE_DELETE" && data["user"]["id"] == self.user)
         {
@@ -272,7 +301,11 @@ impl Session<'_> {
             while let Some(frame) = self.pending.pop_front() {
                 self.dispatch(&frame)?
             }
-            if self.pictures.update(&mut self.current) {
+            if self.pictures.update(
+                &mut self.current,
+                self.pipe.server_pid,
+                self.shared.expanded.load(Ordering::Relaxed),
+            ) {
                 self.shared.publish(&self.current, None);
             }
             let command = self
@@ -365,88 +398,6 @@ fn control_request(state: &Snapshot, action: Action) -> Result<(&'static str, Va
             json!({"user_id":other(&id)?.id,"volume":value.min(200)}),
         ),
     })
-}
-
-type ImageKey = (String, String);
-type Photo = (ImageKey, Option<Arc<[u8]>>);
-
-// A slow CDN request never blocks the RPC reader. Keep one in flight at a time.
-struct Pictures {
-    send: SyncSender<ImageKey>,
-    recv: Receiver<Photo>,
-    cancel: Arc<AtomicBool>,
-    failed: VecDeque<ImageKey>,
-    pending: bool,
-    busy: bool,
-}
-impl Drop for Pictures {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release)
-    }
-}
-impl Pictures {
-    fn start() -> Result<Self> {
-        let (send, work) = mpsc::sync_channel::<ImageKey>(1);
-        let (result, recv) = mpsc::sync_channel(1);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let stop = cancel.clone();
-        thread::Builder::new()
-            .name("Glass voice portraits".into())
-            .spawn(move || {
-                while let Ok(key) = work.recv() {
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let image = auth::avatar(&key.0, &key.1, &stop);
-                    if result.send((key, image)).is_err() {
-                        break;
-                    }
-                }
-            })
-            .map_err(|_| "Unable to start Discord portraits.")?;
-        Ok(Self {
-            send,
-            recv,
-            cancel,
-            failed: VecDeque::new(),
-            pending: false,
-            busy: false,
-        })
-    }
-
-    fn update(&mut self, state: &mut Arc<Snapshot>) -> bool {
-        if !self.pending {
-            return false;
-        }
-        let mut changed = false;
-        if let Ok((key, image)) = self.recv.try_recv() {
-            self.busy = false;
-            if image.is_none() {
-                if self.failed.len() == 256 {
-                    self.failed.pop_front();
-                }
-                self.failed.push_back(key);
-            } else if let Some(index) = state
-                .members
-                .iter()
-                .position(|m| m.id == key.0 && m.hash == key.1)
-            {
-                Arc::make_mut(state).members[index].avatar = image;
-                changed = true;
-            }
-        }
-        if !self.busy {
-            let next = state.members.iter().take(256).find(|m| {
-                !m.hash.is_empty()
-                    && m.avatar.is_none()
-                    && !self.failed.iter().any(|k| k.0 == m.id && k.1 == m.hash)
-            });
-            self.busy =
-                next.is_some_and(|m| self.send.try_send((m.id.clone(), m.hash.clone())).is_ok());
-            self.pending = self.busy;
-        }
-        changed
-    }
 }
 
 #[test]

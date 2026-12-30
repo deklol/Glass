@@ -77,7 +77,7 @@ pub const DISCORD: Plugin = Plugin {
             }
         },
     }],
-    description: "See your voice channel, participants and who is speaking. Requires Discord desktop.",
+    description: "Show your Discord profile and status. In a call, see participants and who’s speaking.",
 };
 pub const GMAIL: Plugin = Plugin {
     key: "plugin.gmail",

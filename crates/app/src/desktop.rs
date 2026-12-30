@@ -55,6 +55,7 @@ struct HardwareSample {
 #[derive(Clone, Copy, Default)]
 struct Watch {
     badges: bool,
+    bell: bool,
     feeds: crate::plugins::FeedKeys,
     meters: sources::MeterDemand,
     codex: bool,
@@ -69,6 +70,7 @@ impl Watch {
     fn update(&mut self, cfg: &Settings, panel: &str, hidden: Option<&Gaming>) -> bool {
         let active = |id: &str| cfg.needs_pill(id, panel, hidden);
         let hardware = active("hardware");
+        let bell = active("status");
         let badges = cfg.enabled("appBadges") && active("apps");
         // Running Codex adds the session pill to layout. Keep just its process
         // detector eligible when crowded, or each redraw would toggle it back on.
@@ -92,10 +94,12 @@ impl Watch {
             }
         }
         let changed = self.configure(cfg.enabled("game"), hardware)
+            || self.bell != bell
             || self.badges != badges
             || self.feeds != feeds
             || self.codex != codex
             || self.meters != meters;
+        self.bell = bell;
         self.badges = badges;
         self.feeds = feeds;
         self.codex_session = self
@@ -253,7 +257,7 @@ impl Observer {
                     let Some(request) = request else { continue };
                     let windows = tasks.windows();
                     if matches!(request, Request::All) {
-                        indicators.sample(watch.badges, &windows, &publish.badges);
+                        indicators.sample(watch.badges, watch.bell, &windows, &publish.badges);
                     }
                     publish.publish_windows(windows);
                     if matches!(request, Request::Windows) {
@@ -409,6 +413,7 @@ pub struct Desktop {
     pub(crate) switch_filter: panels::switcher::Filter,
     pub(crate) sign_in: glass_platform::startup::Startup,
     pub(crate) updates: glass_platform::updates::Updates,
+    update_prompt: updates::Prompt,
     next_update: Instant,
     pub(crate) review_removal: bool,
     pub(crate) layout_review: Option<Box<crate::settings::PortableLayout>>,
@@ -589,6 +594,7 @@ impl Desktop {
             switch_filter: Default::default(),
             sign_in: Default::default(),
             updates: Default::default(),
+            update_prompt: Default::default(),
             next_update: now + Duration::from_secs(120),
             review_removal: false,
             layout_review: None,
@@ -918,6 +924,7 @@ impl Desktop {
         redraw |= self.widgets.poll_news_photos();
         redraw |= self.badges.poll(
             self.observer.watch.badges,
+            self.observer.watch.bell,
             &self.observer.observations.badges,
             now,
         );
@@ -1552,6 +1559,7 @@ impl Desktop {
                 panels::tools(v, self.top(), self.fullscreen)
             }
             panels::draw(self, v);
+            self.draw_update_prompt(v);
             if !v.fullscreen_client {
                 self.draw_hint(v);
             }
@@ -2734,7 +2742,14 @@ mod observation_tests {
                         );
                     }
                     let rail = d.panel_rect("apps").unwrap();
-                    for key in ["start", "hiddenIcons", "quick", "clockHome", "activate:1"] {
+                    for key in [
+                        "start",
+                        "hiddenIcons",
+                        "quick",
+                        "notificationCentre",
+                        "clockHome",
+                        "activate:1",
+                    ] {
                         let hit = d
                             .actions
                             .iter()

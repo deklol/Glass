@@ -6,7 +6,7 @@
 
 Get the signed Windows x64 installer from a trusted publisher. Check its SHA-256 against the value supplied independently and verify the executable’s publisher under **Properties → Digital Signatures**. Stop if either check fails. Use a local folder without links, cloud redirection or square brackets.
 
-Double-click **Glass-Setup-0.1.48.exe** from your ordinary Windows account. If you received a ZIP, verify it and extract the entire archive to a new folder. Keep the eight setup files and any bundled `Recovery` folder together. Verify and open **GlassSetup.exe**.
+Double-click **Glass-Setup-0.1.49.exe** from your ordinary Windows account. If you received a ZIP, verify it and extract the entire archive to a new folder. Keep the eight setup files and any bundled `Recovery` folder together. Verify and open **GlassSetup.exe**.
 
 1. **Welcome** — Choose **Get started**. Both fresh installs and manual upgrades follow these five steps.
 2. **Preferences** — Choose whether Glass starts at sign-in. This defaults to on for new installations. Upgrades preserve the current choice. Review the optional [administrator close permission](#closing-administrator-windows). Keep **Windows restore point** selected for an automatic request, use a point you created in the last hour or clear the option to skip it.
@@ -25,7 +25,7 @@ Double-click **Glass-Setup-0.1.48.exe** from your ordinary Windows account. If y
 Glass works without connected accounts. Setup offers guides and opens the selected page in Glass. It never collects service credentials. An update keeps your existing choices.
 
 1. Right-click the Glass clock and choose **Settings → Accounts** to start or return later. Pick one service. You can skip the others or close Settings at any time.
-2. Follow the guide for [Spotify playlists](../docs/accounts.html#spotify), [Discord voice](../docs/accounts.html#discord) or [Gmail](../docs/accounts.html#gmail). If the plugin is off, enable it in **Settings → Plugins**. For local Codex, choose **Plugins → Codex setup and usage** instead.
+2. Follow the guide for [Spotify playlists](../docs/accounts.html#spotify), [Discord](../docs/accounts.html#discord) or [Gmail](../docs/accounts.html#gmail). If the plugin is off, enable it in **Settings → Plugins**. For local Codex, choose **Plugins → Codex setup and usage** instead.
 3. Enter a public application or client ID only if Glass shows an empty ID field. Keep passwords, tokens, client secrets and downloaded credentials out of Glass. Check the requested access in the provider’s own sign-in window before approving. You can decline and try again later.
 4. To stop using a connection, choose **Disconnect** or **Unlink** in **Accounts**. Turning off a plugin keeps its sign-in. To withdraw the provider’s grant, follow the removal steps in the [account guide](../docs/accounts.html).
 
@@ -130,7 +130,7 @@ Add `-Standalone` to the standard staging or publisher build. It requires Window
 For a separate read-only check, set `$kit` to the full build output folder. Supply the independently recorded SHA-256 hashes for `GlassSetup.exe`, `Release.json` and the standalone EXE respectively. The verifier checks the signatures and all eight embedded files without launching Setup.
 
 ```powershell
-$single = Join-Path $kit 'Glass-Setup-0.1.48.exe'
+$single = Join-Path $kit 'Glass-Setup-0.1.49.exe'
 .\packaging\Test-GlassStandalone.ps1 -Kit $kit -Standalone $single `
     -SetupHash $setupHash -ReleaseHash $releaseHash -StandaloneHash $standaloneHash `
     -Thumbprint $certificateThumbprint
@@ -181,7 +181,7 @@ Packaged sessions have no ongoing performance sampler or event journal. Errors a
 ### Uninstall from Glass
 
 1. Disconnect any accounts you want Glass to forget.
-2. Search Settings for **Uninstall Glass**. Choose **Review → Open setup**. Glass verifies the saved installer and stays open during review. If the installer cannot be opened, run the matching original **GlassSetup.exe**.
+2. In **Settings → About → Updates**, find **Uninstall Glass** and choose **Review → Open setup**. Glass verifies the saved installer and stays open during review. If the installer cannot be opened, run the matching original **GlassSetup.exe**.
 3. To remove the optional status integration, select **Also remove the Glass helper for Codex**. Setup offers this only when it finds the helper and keeps it unchecked by default. Use the original `CODEX_HOME`. Setup knows the original helper fingerprint. For a different build, expand **Other helper build** and paste the SHA-256 you recorded during registration. Never use a hash derived from the current file as proof of its identity.
 4. Choose **Review uninstall** and confirm. Changed hooks, foreign ownership, linked paths or a mismatched helper block the selected cleanup. Cancel or clear that choice if you prefer to keep the integration. If you enabled administrator window closing, approve removal of its separate task. Cancelling that approval stops removal before the package changes.
 5. Check that the Windows taskbar and Alt+Tab are back. Setup retains backups, saved installers, separately installed certificates and provider permissions. It leaves Codex and chats alone. Direct removal through Windows Installed apps can discard packaged data and leave the separate close task and Codex hooks behind.

@@ -23,6 +23,7 @@ pub(super) struct Status {
 
 impl Status {
     const BATTERY: f32 = 58.;
+    const BELL: f32 = 24.;
     const HIDDEN: f32 = 24.;
     const DATE_SIZE: f32 = 11.5;
     const QUICK: f32 = 9. + 14. + 8. + 15. + 9.;
@@ -86,7 +87,7 @@ impl Status {
     }
 
     pub(super) fn width(&self, compact: bool) -> f32 {
-        let mut width = 2. * self.inset + self.time_width;
+        let mut width = 2. * self.inset + self.time_width + Self::BELL;
         if !compact {
             width += self.date_space();
             if self.battery.is_some() {
@@ -157,7 +158,17 @@ impl Status {
             let volume = d.devices.volume().or_else(|| d.media.system_volume());
             v.icon(speaker, crate::panels::mixer::speaker(volume), 16., v.ink);
             v.hit(quick, "quick");
-            let x = speaker.x - r.x + 27.;
+            notification_bell(
+                d,
+                v,
+                r.at(
+                    quick.width + 16.,
+                    r.height * 0.09,
+                    Self::BELL,
+                    r.height * 0.82,
+                ),
+            );
+            let x = speaker.x - r.x + 27. + Self::BELL;
             self.draw_clock(
                 v,
                 r.at(x, 0., r.width - x, r.height),
@@ -174,14 +185,16 @@ impl Status {
         let button = |x, width| r.at(x, r.height * 0.09, width, r.height * 0.82);
         let edge = self.inset.min(9.);
         let outer = self.inset - edge;
-        let start = if compact {
+        let bell_x = if compact {
             outer
         } else {
             self.inset + Self::HIDDEN + Self::QUICK - 9.
         };
+        let start = bell_x + Self::BELL;
         let home = button(start, r.width - start - outer);
         status_hover(v, home, "home");
         if compact {
+            notification_bell(d, v, button(bell_x, Self::BELL));
             v.center(home, &self.time, 13., v.ink, true);
             return;
         }
@@ -194,7 +207,7 @@ impl Status {
             v.ink,
         );
         v.hit(hidden, "hiddenIcons");
-        let quick = button(outer + Self::HIDDEN, start - outer - Self::HIDDEN);
+        let quick = button(outer + Self::HIDDEN, bell_x - outer - Self::HIDDEN);
         status_hover(v, quick, "quick");
         let volume = d.devices.volume().or_else(|| d.media.system_volume());
         draw_connection(v, quick.at(edge, 0., 14., quick.height), d.stats.connection);
@@ -205,8 +218,29 @@ impl Status {
             v.ink,
         );
         v.hit(quick, "quick");
+        notification_bell(d, v, button(bell_x, Self::BELL));
         self.draw_clock(v, home.at(9., 0., home.width - 9., home.height), false, 13.);
     }
+}
+
+pub(super) fn notification_bell(d: &Desktop, v: &mut View, area: Rect) {
+    status_hover(v, area, "notificationCentre");
+    v.icon(area, '\u{ea8f}', 15., v.ink);
+    if d.badges.notifications.is_some_and(|count| count > 0) {
+        let dot = area.at(area.width * 0.5 + 1., area.height * 0.5 - 10., 8., 8.);
+        v.rect(
+            dot,
+            4.,
+            if v.light_surface() {
+                0xffffff
+            } else {
+                0x211f24
+            },
+            1.,
+        );
+        v.rect(dot.at(1., 1., 6., 6.), 3., 0xf23847, 1.);
+    }
+    v.hit(area, "notificationCentre");
 }
 
 pub(super) fn visible_battery(d: &Desktop) -> Option<Battery> {
@@ -701,21 +735,84 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compact_status_keeps_clock_and_both_paddings_only() {
+    #[ignore = "offscreen notification bells with synthetic counts"]
+    fn render_notification_bells() {
+        if crate::run_fixture_in_child("bar::metrics::tests::render_notification_bells") {
+            return;
+        }
+        use glass_ui::view::{Application, Paint};
+        let mut d = Desktop::new();
+        d.cfg = crate::settings::Settings::default();
+        let mut items = Vec::new();
+        for (i, (theme, count)) in [
+            ("Dark", Some(21)),
+            ("Light", Some(1)),
+            ("Afterglow", Some(0)),
+            ("Metro", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            d.cfg.set_text("theme", theme);
+            d.badges.notifications = count;
+            let mut v = View::new(1920., 1080., (-1., -1.), false);
+            d.draw(&mut v);
+            v.hits.clear();
+            v.layer("bells", Rect::new(0., 0., 340., 224.));
+            let time = LocalTime {
+                year: 2026,
+                month: 12,
+                day: 30,
+                hour: 8,
+                minute: 7,
+                second: 0,
+            };
+            let status = Status::new(&time, "12 h", "Full", 13., d.cfg.compact_layout());
+            let bounds = Rect::new(8., 6. + i as f32 * 56., status.width(false), 44.);
+            crate::bar::themes::material(&mut v, bounds, theme, 22., 1., 0.);
+            status.draw(&d, &mut v, bounds);
+            let button = |key: &str| v.hits.iter().find(|h| h.action == key).unwrap().rect;
+            let volume = button("quick");
+            let bell = button("notificationCentre");
+            assert_eq!(volume.x + volume.width, bell.x);
+            assert!(bell.x + bell.width < bounds.x + bounds.width);
+            let layer = v.layers.pop().unwrap();
+            assert_eq!(
+                layer
+                    .items
+                    .iter()
+                    .any(|item| matches!(item.paint, Paint::Fill(_, 0xf23847, _))),
+                count.is_some_and(|n| n > 0)
+            );
+            items.extend(layer.items);
+        }
+        let pixels = glass_platform::render_fixture(&items, 340, 224).unwrap();
+        assert_eq!(pixels.len(), 340 * 224 * 4);
+        if let Some(path) = std::env::var_os("GLASS_THEME_FIXTURES") {
+            std::fs::write(
+                std::path::Path::new(&path).join("notification-bells.bgra"),
+                pixels,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn compact_status_keeps_bell_clock_and_both_paddings() {
         let status = Status {
             date_width: 37.,
             time_width: 56.,
             inset: 13.,
             ..Status::default()
         };
-        assert_eq!(status.width(true), 82.);
-        assert_eq!(status.width(false), 206.);
+        assert_eq!(status.width(true), 82. + Status::BELL);
+        assert_eq!(status.width(false), 206. + Status::BELL);
         let wider = Status {
             inset: 20.,
             ..status
         };
-        assert_eq!(wider.width(true), 96.);
-        assert_eq!(wider.width(false), 220.);
+        assert_eq!(wider.width(true), 96. + Status::BELL);
+        assert_eq!(wider.width(false), 220. + Status::BELL);
     }
 
     #[test]
@@ -762,7 +859,7 @@ mod tests {
             assert_eq!(hidden.date_space(), 0.);
             assert_eq!(
                 hidden.width(false) - hidden.time_width,
-                if afterglow { 46. } else { 105. }
+                Status::BELL + if afterglow { 46. } else { 105. }
             );
             for date in ["Full", "Short", "DD/MM/YYYY", "MM/DD/YYYY", "YYYY-MM-DD"] {
                 let early = status(&morning, date);
@@ -910,7 +1007,8 @@ mod tests {
                 view.hit(bounds, "clockHome");
                 view.page(bounds, scale, |v, r| status.draw(&desktop, v, r));
                 let hits = &view.hits;
-                assert_eq!(hits.len(), 3);
+                assert_eq!(hits.len(), 4);
+                assert_eq!(hits[3].action, "notificationCentre");
                 assert_eq!(hits[1].action, "hiddenIcons");
                 assert_eq!(hits[2].action, "quick");
                 let hidden = hits[1].rect;
@@ -924,6 +1022,7 @@ mod tests {
                     (glyph.y + glyph.height * 0.5 - (hidden.y + hidden.height * 0.5)).abs() < 0.01
                 );
                 let quick = hits[2].rect;
+                assert!((quick.x + quick.width - hits[3].rect.x).abs() < 0.01);
                 assert!((hidden.x + hidden.width - quick.x).abs() < 0.01);
                 assert!(hidden.x >= bounds.x && quick.x + quick.width < bounds.width);
             }

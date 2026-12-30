@@ -122,6 +122,13 @@ fn windows(class: PCWSTR, pid: u32) -> Vec<Window> {
     result
 }
 
+pub(crate) fn unique_window(class: PCWSTR, pid: u32) -> Option<HWND> {
+    match windows(class, pid).as_slice() {
+        [window] if window.current() => Some(window.hwnd),
+        _ => None,
+    }
+}
+
 fn taskbars() -> Vec<Window> {
     // SAFETY: The shell desktop HWND is borrowed. Ignore any unrelated lookalikes.
     let shell = owner(unsafe { GetShellWindow() });

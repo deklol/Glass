@@ -1,5 +1,6 @@
 //! Discord's visible voice roster. Participant controls always carry a stable
 //! user ID, even when a join or a leave moves other rows under the pointer.
+mod profile;
 use super::Desktop;
 use glass_platform::{
     discord::{Member, Snapshot},
@@ -9,6 +10,7 @@ use glass_ui::{
     style::mix,
     view::{Rect, View, wrap},
 };
+use profile::{identity, idle_profile, profile_height, profile_panel};
 
 const HEADER: f32 = 76.;
 const FOOTER: f32 = 65.;
@@ -227,6 +229,8 @@ fn caption(v: &mut View, r: Rect, label: &str, size: f32, ink: u32, scroll: bool
 fn channel(s: &Snapshot) -> &str {
     if s.in_voice && !s.channel.is_empty() {
         &s.channel
+    } else if let Some(profile) = idle_profile(s) {
+        &profile.user.name
     } else {
         "Discord"
     }
@@ -238,7 +242,7 @@ fn state_label(s: &Snapshot) -> &'static str {
     } else if s.connecting {
         "Connecting…"
     } else if s.connected {
-        "Not in voice"
+        s.presence.map_or("Connected", |status| status.label())
     } else {
         "Connect"
     }
@@ -246,7 +250,7 @@ fn state_label(s: &Snapshot) -> &'static str {
 
 pub fn side_pill(d: &Desktop, v: &mut View, r: Rect) {
     let s = d.discord.snapshot();
-    logo(d.apps.position("Discord"), v, r.at(22., 8., 20., 20.));
+    identity(s, d.apps.position("Discord"), v, r.at(22., 8., 20., 20.));
     v.media_title(r.at(5., 30., 54., 15.), channel(s), 11.);
     let (label, ink) = if s.in_voice {
         let size = if s.members.len() > 5 { 11.5 } else { 14. };
@@ -308,7 +312,7 @@ fn draw_pill(voice: &VoiceView<'_>, v: &mut View, r: Rect, inset: f32) -> f32 {
     let size = diameter(r.height);
     let mid = r.height * 0.5;
     let top = mid - size * 0.5;
-    logo(voice.app, v, r.at(inset, top, size, size));
+    identity(s, voice.app, v, r.at(inset, top, size, size));
     let x = inset + size + 8.;
     let available = r.width - x - inset;
     let h = mid.min(16.);
@@ -340,7 +344,15 @@ fn draw_pill(voice: &VoiceView<'_>, v: &mut View, r: Rect, inset: f32) -> f32 {
     if v.collect_access {
         v.labels.insert(
             "openDiscord".into(),
-            format!("Discord voice · {} · {label}", channel(s)),
+            format!(
+                "{} · {} · {label}",
+                if s.in_voice {
+                    "Discord voice"
+                } else {
+                    "Discord"
+                },
+                channel(s)
+            ),
         );
     }
     travel
@@ -358,6 +370,8 @@ pub fn height(d: &Desktop) -> f32 {
     let s = d.discord.snapshot();
     if s.in_voice {
         HEADER + warning(s) + 2. * GUTTER + ROW * s.members.len().clamp(1, 8) as f32 + FOOTER
+    } else if let Some(p) = idle_profile(s) {
+        profile_height(p, d.apps.position("Discord").is_some())
     } else {
         196.
     }
@@ -708,6 +722,10 @@ pub fn panel(d: &Desktop, v: &mut View, r: Rect) -> f32 {
 
 fn draw_panel(voice: &VoiceView<'_>, v: &mut View, r: Rect, scroll: f32, time: f32) -> f32 {
     let s = voice.snapshot;
+    if let Some(profile) = idle_profile(s) {
+        profile_panel(voice, profile, v, r);
+        return 0.;
+    }
     header(voice, v, r);
     if !s.in_voice {
         disconnected(voice, v, r);
@@ -835,6 +853,139 @@ mod tests {
                     assert!(overlap.width <= 0. || overlap.height <= 0.);
                 }
             }
+        }
+    }
+
+    fn signed_in() -> Snapshot {
+        let mut state = Snapshot::default();
+        state.connected = true;
+        let mut profile = glass_platform::discord::Profile::default();
+        profile.user.name = "River".into();
+        profile.user.id = "345678901234567890".into();
+        profile.username = "river.stone".into();
+        profile.tag = Some("DUSK".into());
+        profile.public_flags = (1 << 9) | (1 << 7);
+        state.profile = Some(profile.into());
+        state
+    }
+
+    #[test]
+    fn profile_is_only_used_outside_voice_and_unavailable_presence_is_neutral() {
+        use glass_platform::discord::Presence;
+        let mut state = signed_in();
+        for (status, label) in [
+            (Some(Presence::Online), "Online"),
+            (Some(Presence::Away), "Away"),
+            (Some(Presence::Busy), "Busy"),
+            (Some(Presence::Invisible), "Invisible"),
+            (None, "Connected"),
+        ] {
+            state.presence = status;
+            let voice = VoiceView {
+                snapshot: &state,
+                notice: "",
+                app: Some(7),
+            };
+            let mut v = View::new(384., 450., (-1., -1.), false);
+            v.collect_access = true;
+            draw_pill(&voice, &mut v, Rect::new(0., 0., 170., 44.), 12.);
+            assert_eq!(
+                v.labels["openDiscord"],
+                format!("Discord · River · {label}")
+            );
+            let height = profile_height(idle_profile(&state).unwrap(), true);
+            let panel = Rect::new(0., 50., 384., height);
+            v.layer("panel:discord", panel);
+            assert_eq!(draw_panel(&voice, &mut v, panel, 0., 0.), 0.);
+            let hits: Vec<_> = v.hits.iter().map(|h| h.action.as_str()).collect();
+            assert_eq!(hits, ["close", "launch:7"]);
+            for text in ["River", "@river.stone", "DUSK", label, "Member since"] {
+                assert!(
+                    v.layers
+                        .last()
+                        .unwrap()
+                        .items
+                        .iter()
+                        .any(|i| matches!(&i.paint, Paint::Text {value,..} if value == text))
+                );
+            }
+        }
+        state.in_voice = true;
+        state.channel = "General".into();
+        state.members = members(2);
+        let voice = VoiceView {
+            snapshot: &state,
+            notice: "",
+            app: Some(7),
+        };
+        let mut v = View::new(384., 300., (-1., -1.), false);
+        draw_panel(&voice, &mut v, Rect::new(0., 0., 384., 263.), 0., 0.);
+        assert!(v.hits.iter().any(|h| h.action == "discord:leave"));
+        assert!(!v.hits.iter().any(|h| h.action == "launch:7"));
+        state.in_voice = false;
+        state.connected = false;
+        assert!(idle_profile(&state).is_none());
+    }
+
+    #[test]
+    #[ignore = "offscreen Discord profile with synthetic accounts and native type"]
+    fn render_discord_profiles() {
+        if crate::run_fixture_in_child("panels::discord::tests::render_discord_profiles") {
+            return;
+        }
+        use glass_platform::discord::Presence;
+        let mut d = Desktop::new();
+        d.cfg = Default::default();
+        let mut items = vec![];
+        for (i, (theme, status)) in [
+            ("Dark", Presence::Online),
+            ("Light", Presence::Away),
+            ("Metro", Presence::Busy),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut state = signed_in();
+            state.presence = Some(status);
+            let profile = std::sync::Arc::make_mut(state.profile.as_mut().unwrap());
+            if i == 1 {
+                profile.user.name = "A long display name with spaces".into();
+                profile.accent = Some(0x198fae);
+            }
+            if i == 2 {
+                profile.tag = None;
+                profile.public_flags = 0;
+                profile.user.avatar = Some(std::sync::Arc::from(
+                    include_bytes!("../../assets/author.png").as_slice(),
+                ));
+            }
+            let height = profile_height(profile, true);
+            let voice = VoiceView {
+                snapshot: &state,
+                notice: "",
+                app: Some(0),
+            };
+            d.cfg.set_text("theme", theme);
+            let mut v = View::new(1280., 800., (-1., -1.), false);
+            d.draw(&mut v);
+            v.layer("fixture", Rect::new(0., 0., 1200., 430.));
+            let x = i as f32 * 400.;
+            let panel = Rect::new(x + 8., 8., 384., height);
+            crate::bar::themes::material(&mut v, panel, theme, 22., 1., 0.);
+            draw_panel(&voice, &mut v, panel, 0., 0.);
+            let pill = Rect::new(x + 119., 376., 162., 44.);
+            crate::bar::themes::material(&mut v, pill, theme, 22., 1., 0.);
+            draw_pill(&voice, &mut v, pill, 12.);
+            items.extend(v.layers.pop().unwrap().items);
+        }
+        let pixels = glass_platform::render_fixture(&items, 1200, 430).unwrap();
+        assert_eq!(pixels.len(), 1200 * 430 * 4);
+        if let Some(path) = std::env::var_os("GLASS_THEME_FIXTURES") {
+            std::fs::write(
+                std::path::Path::new(&path).join("discord-profile.bgra"),
+                pixels,
+            )
+            .unwrap();
         }
     }
 

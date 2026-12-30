@@ -8,15 +8,20 @@ Installed Glass can check for stable releases from this private repository. The 
 
 | Automatic updates | Behaviour |
 | --- | --- |
-| Manual (default) | Choose **Check now**, **Download**, then **Restart Glass** when ready. |
+| Notify (default) | Check two minutes after launch and then daily. Offer a newer version without downloading it. |
+| Manual | Choose **Check now**, **Download**, then **Restart Glass** when ready. |
 | Download | Check after two minutes and then once a day while running. Verify and stage a newer kit. Wait for **Restart Glass**. |
 | Install when idle | Also request installation after five minutes without input. This can restart Glass. |
+
+Glass keeps a saved update policy, including **Manual**. With **Show update notifications** enabled, a themed notice appears beside the bar when a new version is available. Glass waits while a game, full-screen client or panel is in the way. **Install and restart Glass** authorises the displayed version only. If Setup needs to review a permission, finish there. Closing the notice dismisses it for now.
+
+**Do not disturb** turns off Glass update notices until you enable **Show update notifications** again in **Settings → About → Updates**. This does not change your update policy or Windows notification settings. Choose **Manual** to stop automatic checks.
 
 The idle option waits while Glass detects a game, voice call, playing media, timer, open panel or pending close. It checks Windows inactivity again just before stopping Glass. The signed controller backs up the previous package and preferences, verifies the restart and attempts recovery if the update fails. A deliberate manual restart clears in-memory timers. Neither route reboots Windows.
 
 Glass keeps downloaded kits under `%LOCALAPPDATA%\Glass.Updates\Glass-<version>`. On restart it checks the stable tag, digest, publisher, signed setup and installed version again. The matching previous kit must be in this cache, the command-line tool's default folder or an accessible release with that exact tag. Recovery receipts are in `%LOCALAPPDATA%\Glass.Recovery`. Keep the original kits and your independently recorded digests for rollback.
 
-When the optional administrator close task is installed, Glass downloads and verifies the update, then shows **Open Setup** instead of restarting automatically. Selecting it checks the release, signature, cached files and recovery kit again before opening the signed update wizard. Keep Glass running to review your choices. Setup may ask for separate Windows approval to remove the old permission and register the new one. Neither background mode opens Setup or changes permissions.
+When the optional administrator close task is installed, Glass downloads and verifies the update, then shows **Open Setup** instead of restarting automatically. Selecting it checks the release, signature, cached files and recovery kit again before opening the signed update wizard. Keep Glass running to review your choices. Setup may ask for separate Windows approval to remove the old permission and register the new one. Background checks never open Setup or change permissions.
 
 If the previous kit is unavailable or Windows keeps the updater inside the package being replaced, use the reviewed manual setup below. Background updates cannot change certificate trust or request elevation. A different signer requires a separate migration.
 

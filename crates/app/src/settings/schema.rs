@@ -37,7 +37,7 @@ pub(crate) const ISLANDS: [(&str, &str); 17] = [
     ("weather", "Weather"),
     ("hardware", "Hardware monitor"),
     ("chatgpt", "ChatGPT"),
-    ("discord", "Discord voice"),
+    ("discord", "Discord"),
     ("gmail", "Gmail"),
 ];
 pub(crate) const WIDGETS: [(&str, &str, i32); 4] = [
@@ -618,7 +618,7 @@ const FORMS: [&[Field]; PAGES.len()] = [
     &[
         ("settings:Plugins", "Plugins", Action("Open")),
         ("manualClients", "Manual app setup", Toggle(false)),
-        ("", "Discord voice", Heading),
+        ("", "Discord", Heading),
         (
             "accounts:discord",
             "Step-by-step guide",
@@ -737,8 +737,9 @@ const FORMS: [&[Field]; PAGES.len()] = [
         (
             "updatePolicy",
             "Automatic updates",
-            Choice(&["Manual", "Download", "Install when idle"], 0),
+            Choice(&["Manual", "Notify", "Download", "Install when idle"], 1),
         ),
+        ("updateAlerts", "Show update notifications", Toggle(true)),
         (
             "checkUpdate",
             "Check for a new release",
@@ -747,7 +748,7 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ("openReleases", "GitHub releases", Action("View updates")),
         (
             "",
-            "Private releases require GitHub CLI signed in to GitHub. Download checks daily and waits for you. Install when idle can restart Glass after five minutes without input. Windows stays running.",
+            "Notify checks daily. Manual checks only when asked. Download waits for you to restart Glass. Install when idle can restart it after five minutes without input. Private updates require GitHub CLI sign-in.",
             Note,
         ),
         ("", "Help and exit", Heading),
@@ -1012,7 +1013,7 @@ impl Settings {
                     "discord:connect"
                         if self.enabled("island:discord") && !self.pill_active("discord") =>
                     {
-                        Some("Choose a display for Discord voice under Pills first")
+                        Some("Choose a display for Discord under Pills first")
                     }
                     "clearWindows" => Some("No preview windows"),
                     "altKey" if glass_platform::diagnostics::trial_alt_tab() == Some(false) => {

@@ -13,6 +13,7 @@ pub(crate) mod preferences;
 pub(crate) mod quick;
 pub mod start;
 pub(crate) mod switcher;
+pub(crate) mod update_prompt;
 mod walls;
 
 use crate::desktop::Desktop;
