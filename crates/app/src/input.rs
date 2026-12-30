@@ -1756,7 +1756,7 @@ impl Desktop {
 
     pub(crate) fn sync_theme_visibility(&mut self) {
         // The dock state belongs to the outgoing theme, including its edge.
-        self.hidden = (self.panel.is_empty() || self.panel == "settings")
+        self.hidden = self.panel.is_empty()
             && self.should_hide_bar(self.display)
             && !self.at_edge(self.pointer.0, self.pointer.1);
         self.reveal_origin = None;
@@ -1781,6 +1781,11 @@ impl Desktop {
     }
 
     pub(crate) fn should_hide_bar(&self, screen: Option<glass_platform::Display>) -> bool {
+        // Settings owns input, so the usual reveal edge is unavailable.
+        // Keep the launchers visible while the user compares layouts.
+        if self.panel == "settings" {
+            return false;
+        }
         let mode = self.cfg.display_hide(screen);
         let covered = mode == "When in the way"
             && match screen {

@@ -302,6 +302,9 @@ impl Host for Desktop {
         // Only the active surface owns panel placement, editing and pointer state.
         // Draw with the same bar and widget code, without cloning the Desktop.
         let display = self.display.replace(screen);
+        // Resolve visibility before taking the active panel out of the layout.
+        let hide_peer = self.should_hide_bar(Some(screen));
+        let hidden = mem::replace(&mut self.hidden, hide_peer);
         let panel = mem::take(&mut self.panel);
         let bar = mem::take(&mut self.bar);
         let app_scroll = self.app_scroll;
@@ -330,6 +333,7 @@ impl Host for Desktop {
         self.bar = bar;
         self.app_scroll = app_scroll;
         self.panel = panel;
+        self.hidden = hidden;
         self.display = display;
     }
 }

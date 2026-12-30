@@ -96,7 +96,7 @@ pub(crate) fn publish(hwnd: HWND, area: Option<WorkArea>, scale: f32) -> bool {
     }
 }
 
-fn info(id: isize) -> Option<MONITORINFO> {
+pub(crate) fn info(id: isize) -> Option<MONITORINFO> {
     let mut m = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -107,15 +107,23 @@ fn info(id: isize) -> Option<MONITORINFO> {
         .then_some(m)
 }
 
-// Apply every monitor's final rectangle before sending one WM_SETTINGCHANGE.
-// SendNotifyMessage rejects this message across threads (ERROR_MESSAGE_SYNC_ONLY).
-#[derive(Default)]
+// Explorer owns the hidden tray. Broadcasting WM_SETTINGCHANGE can cause
+// it to reserve that strip again. Only the child and stale clients need an update.
 struct WorkAreaBatch {
     candidates: Vec<reflow::Candidate>,
+    overlay: Option<Window>,
     changed: bool,
 }
 
+fn validate_recipient(target: HWND) -> Result<HWND, u32> {
+    if target.is_invalid() || target == HWND_BROADCAST {
+        return Err(windows::Win32::Foundation::ERROR_INVALID_WINDOW_HANDLE.0);
+    }
+    Ok(target)
+}
+
 fn notify_work_area(target: HWND) -> Result<(), u32> {
+    let target = validate_recipient(target)?;
     // SAFETY: Windows marshals this system message. No pointer is passed.
     // The timeout is per recipient. Skip hung queues and never wait indefinitely.
     unsafe {
@@ -141,13 +149,8 @@ impl Drop for WorkAreaBatch {
         if std::thread::panicking() {
             return;
         }
-        for window in &mut self.candidates {
-            window.prepare();
-        }
-        if self.changed
-            && let Err(code) = notify_work_area(HWND_BROADCAST)
-        {
-            crate::diagnostics::failure("guardian.work_area_notify", i64::from(code));
+        if self.changed {
+            super::post_display_event(self.overlay.as_slice(), crate::window::WORK_AREA_CHANGED);
         }
         for window in &self.candidates {
             window.finish();
@@ -156,14 +159,30 @@ impl Drop for WorkAreaBatch {
 }
 
 impl WorkAreaBatch {
-    fn capture(displays: impl Iterator<Item = isize> + Clone) -> Self {
+    fn capture(displays: impl Iterator<Item = isize> + Clone, overlays: &[Window]) -> Self {
         Self {
             candidates: reflow::capture(displays),
+            overlay: overlays.iter().copied().find(|w| w.ready()),
             changed: false,
         }
     }
 
+    fn released(&mut self, old: &Request) {
+        let work = info(old.id)
+            .filter(|m| m.rcMonitor == old.monitor)
+            .map(|m| m.rcWork);
+        self.target(old.id, work);
+    }
+
+    fn target(&mut self, id: isize, work: Option<RECT>) {
+        for window in &mut self.candidates {
+            window.target(id, work);
+        }
+    }
+
     fn set(&mut self, id: isize, target: RECT) -> bool {
+        // A failed final write must never leave an intermediate restore as the goal.
+        self.target(id, None);
         let mut input = target;
         // SAFETY: Stack input. No profile write or intermediate broadcast.
         if let Err(e) = unsafe {
@@ -186,6 +205,7 @@ impl WorkAreaBatch {
             return false;
         }
         self.changed = true;
+        self.target(id, Some(target));
         true
     }
 }
@@ -217,7 +237,7 @@ pub(crate) fn detach(hwnd: HWND, id: isize) {
         && applied.rect(m.rcMonitor) == m.rcWork
         && original.rect(m.rcMonitor) != m.rcWork
     {
-        WorkAreaBatch::capture(std::iter::once(id)).set(id, original.rect(m.rcMonitor));
+        WorkAreaBatch::capture(std::iter::once(id), &[]).set(id, original.rect(m.rcMonitor));
     }
     // SAFETY: Called before destroying this Glass window.
     unsafe {
@@ -248,7 +268,9 @@ struct Saved {
     id: isize,
     monitor: RECT,
     original: RECT,
+    // Keep rollback ownership separate from a pending dock resize.
     applied: RECT,
+    desired: RECT,
     reverted_at: Option<Instant>,
     retried: bool,
 }
@@ -263,14 +285,14 @@ enum Recheck {
 }
 
 impl Saved {
-    // Only correct a return to the exact pre-change rectangle. Another
-    // appbar, a changed display or a second refusal ends our claim.
+    // Retry only on the original reservation or our last confirmed rectangle.
     fn review(&mut self, m: &MONITORINFO, now: Instant) -> Recheck {
-        if self.owns(m) {
+        if m.rcMonitor == self.monitor && m.rcWork == self.desired {
+            self.applied = self.desired;
             self.reverted_at = None;
             return Recheck::Stable;
         }
-        if m.rcMonitor != self.monitor || m.rcWork != self.original {
+        if m.rcMonitor != self.monitor || (m.rcWork != self.original && !self.owns(m)) {
             return Recheck::Yield;
         }
         if self.retried {
@@ -288,21 +310,24 @@ impl Saved {
         self.monitor == m.rcMonitor && self.applied == m.rcWork
     }
 
-    fn apply(&self, hwnd: HWND, batch: &mut WorkAreaBatch) -> bool {
+    fn apply(&mut self, hwnd: HWND, batch: &mut WorkAreaBatch) -> bool {
         // Publish rollback information before the call so an interrupted
         // handoff is recoverable. The UI also checks the actual rectangle.
-        if !write(hwnd, APPLIED, Insets::between(self.monitor, self.applied)) {
+        if !write(hwnd, APPLIED, Insets::between(self.monitor, self.desired)) {
             return false;
         }
-        if batch.set(self.id, self.applied) {
+        if batch.set(self.id, self.desired) {
+            self.applied = self.desired;
             return true;
         }
-        write(hwnd, APPLIED, Insets::between(self.monitor, self.original));
+        write(hwnd, APPLIED, Insets::between(self.monitor, self.applied));
         false
     }
 
     fn restore(&self, batch: &mut WorkAreaBatch) -> bool {
-        !info(self.id).is_some_and(|m| self.owns(&m)) || batch.set(self.id, self.original)
+        self.applied == self.original
+            || !info(self.id).is_some_and(|m| self.owns(&m))
+            || batch.set(self.id, self.original)
     }
 }
 
@@ -463,6 +488,19 @@ struct Request {
 }
 
 impl Request {
+    fn fixed_edges(&self) -> [(u32, i32); 3] {
+        let [left, top, right, _] = self.insets.0;
+        [(ABE_TOP, top), (ABE_LEFT, left), (ABE_RIGHT, right)]
+    }
+
+    fn same_surface(&self, next: &Self) -> bool {
+        self.id == next.id && self.monitor == next.monitor && self.hwnd == next.hwnd
+    }
+
+    fn keeps_fixed_edges(&self, next: &Self) -> bool {
+        self.same_surface(next) && self.fixed_edges() == next.fixed_edges()
+    }
+
     // Compare only geometry supplied by Glass. rcWork is an output, and may
     // be changed independently by Explorer or a third-party desktop toolbar.
     fn matches(&self, id: isize, monitor: RECT, hwnd: HWND, insets: Insets) -> bool {
@@ -480,9 +518,14 @@ pub(super) struct Reservations {
 
 impl Reservations {
     pub(super) fn restore(&mut self) -> bool {
-        let mut batch = WorkAreaBatch::capture(self.current.iter().map(|r| r.id));
+        let mut batch = WorkAreaBatch::capture(self.current.iter().map(|r| r.id), &[]);
         self.saved.retain(|s| !s.restore(&mut batch));
         self.fixed.clear();
+        for old in &self.current {
+            if !self.saved.iter().any(|s| s.id == old.id) {
+                batch.released(old);
+            }
+        }
         self.current.clear();
         self.saved.is_empty()
     }
@@ -538,61 +581,109 @@ impl Reservations {
                     Recheck::Stable | Recheck::Wait => true,
                     Recheck::Retry => self.current.iter().find(|r| r.id == s.id).is_some_and(|r| {
                         let batch = retry.get_or_insert_with(|| {
-                            WorkAreaBatch::capture(self.current.iter().map(|r| r.id))
+                            WorkAreaBatch::capture(self.current.iter().map(|r| r.id), overlays)
                         });
-                        s.apply(r.hwnd, batch)
+                        s.apply(r.hwnd, batch) || s.owns(&m)
                     }),
                     Recheck::Yield => false,
                     Recheck::Refused => {
                         crate::diagnostics::failure(
                             "guardian.work_area_reverted",
-                            i64::from(s.applied.bottom - m.rcWork.bottom),
+                            i64::from(s.desired.bottom - m.rcWork.bottom),
                         );
-                        false
+                        s.desired = s.applied;
+                        s.owns(&m) && s.applied != s.original
                     }
                 }
             });
             return;
         }
 
-        let mut batch = WorkAreaBatch::capture(self.current.iter().chain(&self.next).map(|r| r.id));
+        let mut batch = WorkAreaBatch::capture(
+            self.current.iter().chain(&self.next).map(|r| r.id),
+            overlays,
+        );
+        // A change in dock height needs only the final work area. Keep the
+        // original for rollback instead of briefly restoring Explorer's gap.
+        let keep_edges = self.current.len() == self.next.len()
+            && self
+                .current
+                .iter()
+                .all(|old| self.next.iter().any(|r| old.keeps_fixed_edges(r)));
+        let mut restore_failed = false;
+        self.saved.retain(|s| {
+            if keep_edges && info(s.id).is_some_and(|m| s.owns(&m)) {
+                return true;
+            }
+            let failed = !s.restore(&mut batch);
+            restore_failed |= failed;
+            failed
+        });
         // Update fixed edges before reclaiming the hidden Explorer strip.
         // A shell appbar change can recalculate work areas on every screen.
         // Do not chase a rejected request on every supervisor heartbeat.
-        self.saved.retain(|s| !s.restore(&mut batch));
-        if !self.saved.is_empty() {
+        if restore_failed {
             crate::diagnostics::failure("guardian.work_area_restore", 1);
             return;
         }
-        self.fixed.retain(|(id, _)| {
-            self.current
-                .iter()
-                .any(|old| old.id == *id && self.next.contains(old))
+        let old_count = self.fixed.len();
+        self.fixed.retain(|(id, bar)| {
+            self.current.iter().any(|old| {
+                old.id == *id
+                    && self.next.iter().any(|r| {
+                        old.same_surface(r) && r.fixed_edges().contains(&(bar.edge, bar.width))
+                    })
+            })
         });
+        batch.changed |= self.fixed.len() != old_count;
         for r in &self.next {
-            if self.current.contains(r) {
-                continue;
-            }
-            let [left, top, right, _] = r.insets.0;
-            for (edge, size) in [(ABE_TOP, top), (ABE_LEFT, left), (ABE_RIGHT, right)] {
-                if size > 0 {
+            for (edge, size) in r.fixed_edges() {
+                if size > 0
+                    && !self
+                        .fixed
+                        .iter()
+                        .any(|(id, bar)| *id == r.id && bar.edge == edge)
+                {
                     if let Some(bar) = AppBar::attach(r.monitor, edge, size) {
                         self.fixed.push((r.id, bar));
+                        batch.changed = true;
                     } else {
                         crate::diagnostics::failure("guardian.appbar_register", i64::from(edge));
                     }
                 }
             }
         }
+        // A removed fixed edge can change the result of restoring Explorer's
+        // rectangle. Capture its final value only on the released monitor.
+        for old in &self.current {
+            if !self.next.iter().any(|r| r.id == old.id) {
+                batch.released(old);
+            }
+        }
         std::mem::swap(&mut self.current, &mut self.next);
         for r in &self.current {
+            batch.target(r.id, None);
             let Some(m) = info(r.id).filter(|m| m.rcMonitor == r.monitor) else {
                 continue;
             };
-            let Some(target) = plan(r.monitor, m.rcWork, r.tray, r.insets) else {
+            let previous = self.saved.iter_mut().find(|s| s.id == r.id);
+            let original = previous.as_ref().map_or(m.rcWork, |s| s.original);
+            let Some(target) = plan(r.monitor, original, r.tray, r.insets) else {
                 continue;
             };
+            if let Some(saved) = previous {
+                if saved.owns(&m) {
+                    saved.desired = target;
+                    saved.retried = false;
+                    saved.reverted_at = None;
+                    if target != m.rcWork {
+                        saved.apply(r.hwnd, &mut batch);
+                    }
+                }
+                continue;
+            }
             if target == m.rcWork {
+                batch.target(r.id, Some(target));
                 continue;
             }
             if !write(r.hwnd, ORIGINAL, Insets::between(r.monitor, m.rcWork)) {
@@ -602,13 +693,12 @@ impl Reservations {
                 id: r.id,
                 monitor: r.monitor,
                 original: m.rcWork,
-                applied: target,
+                applied: m.rcWork,
+                desired: target,
                 reverted_at: None,
                 retried: false,
             };
             if !saved.apply(r.hwnd, &mut batch) {
-                // A shell update may still be settling. Retry only if Windows
-                // continues to report exactly the original reservation.
                 saved.reverted_at = Some(Instant::now());
             }
             self.saved.push(saved);
@@ -619,6 +709,16 @@ impl Reservations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_broadcast_and_null_are_never_valid_reflow_recipients() {
+        for hwnd in [HWND_BROADCAST, HWND::default()] {
+            assert_eq!(
+                validate_recipient(hwnd),
+                Err(windows::Win32::Foundation::ERROR_INVALID_WINDOW_HANDLE.0)
+            );
+        }
+    }
 
     #[test]
     fn work_area_notification_reaches_a_separate_window_thread() {
@@ -693,6 +793,47 @@ mod tests {
     }
 
     #[test]
+    fn dock_height_changes_use_the_original_tray_instead_of_the_last_dock() {
+        let screen = RECT {
+            right: 2560,
+            bottom: 1440,
+            ..Default::default()
+        };
+        let original = RECT {
+            bottom: 1392,
+            ..screen
+        };
+        let request = Request {
+            id: 1,
+            hwnd: HWND::default(),
+            monitor: screen,
+            insets: Insets([0, 0, 0, 72]),
+            tray: Some(RECT {
+                top: 1392,
+                ..screen
+            }),
+        };
+        for height in [72, 52, 0, 60] {
+            let next = Request {
+                insets: Insets([0, 0, 0, height]),
+                ..request
+            };
+            assert!(request.keeps_fixed_edges(&next));
+            assert_eq!(
+                plan(screen, original, next.tray, next.insets)
+                    .unwrap()
+                    .bottom,
+                1440 - height
+            );
+        }
+        assert!(!request.keeps_fixed_edges(&Request {
+            insets: Insets([0, 32, 0, 0]),
+            ..request
+        }));
+        assert!(!request.keeps_fixed_edges(&Request { id: 2, ..request }));
+    }
+
+    #[test]
     fn a_changed_work_area_is_not_a_new_layout_request() {
         let monitor = RECT {
             left: 2560,
@@ -734,6 +875,60 @@ mod tests {
     }
 
     #[test]
+    fn failed_resize_keeps_rollback_and_retries_the_requested_height_only() {
+        let start = Instant::now();
+        let monitor = RECT {
+            right: 2560,
+            bottom: 1440,
+            ..Default::default()
+        };
+        let original = RECT {
+            bottom: 1392,
+            ..monitor
+        };
+        let applied = RECT {
+            bottom: 1368,
+            ..monitor
+        };
+        let desired = RECT {
+            bottom: 1388,
+            ..monitor
+        };
+        for work in [applied, original] {
+            let mut m = MONITORINFO {
+                rcMonitor: monitor,
+                rcWork: work,
+                ..Default::default()
+            };
+            let mut saved = Saved {
+                id: 1,
+                monitor,
+                original,
+                applied,
+                desired,
+                reverted_at: None,
+                retried: false,
+            };
+            assert_eq!(saved.review(&m, start), Recheck::Wait);
+            assert_eq!(
+                saved.review(&m, start + Duration::from_millis(300)),
+                Recheck::Retry
+            );
+            assert_eq!((saved.applied, saved.desired), (applied, desired));
+            assert_eq!(
+                saved.review(&m, start + Duration::from_secs(1)),
+                Recheck::Refused
+            );
+            m.rcWork = desired;
+            assert_eq!(
+                saved.review(&m, start + Duration::from_secs(2)),
+                Recheck::Stable
+            );
+            assert!(saved.owns(&m));
+        }
+    }
+
+    #[test]
     fn two_monitors_can_recover_a_single_shell_reset_without_an_endless_loop() {
         let start = Instant::now();
         for (x, w, h) in [(0, 2560, 1440), (2560, 1920, 1080)] {
@@ -760,6 +955,7 @@ mod tests {
                     monitor,
                     original,
                     applied,
+                    desired: applied,
                     reverted_at: None,
                     retried: false,
                 };
@@ -848,6 +1044,7 @@ mod tests {
                 monitor: m,
                 original,
                 applied,
+                desired: applied,
                 reverted_at: None,
                 retried: false,
             };

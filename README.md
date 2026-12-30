@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.47 · Windows 11 x64 · Rust · MIT licence" />
+  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.48 · Windows 11 x64 · Rust · MIT licence" />
 </p>
 
 <p align="center">
@@ -89,7 +89,7 @@ Start in **Settings → Appearance**. Choose **Dark** or **Light**, follow Windo
 
 **Mac** starts with a bottom dock and **Linux** with a centred left launcher. Both keep a separate menu visible. **Drive** has instrument dials, **Modern** has a continuous rail, **Minimalist** uses a single light surface with fine dividers and **Clean** uses light cards.
 
-Choose a theme in **Settings → Appearance**. Open **Bar** to move the launcher to any edge. Glass remembers the layout for each theme. **Displays** lets you override it for an individual monitor. Choose **Default** there to follow the shared layout again.
+Choose a theme in **Settings → Appearance**. While Settings is open, Glass keeps enabled launchers visible on each screen so you can compare themes. Close Settings to resume auto-hide. Open **Bar** to move the launcher to any edge. Glass remembers the layout for each theme. **Displays** lets you override it for an individual monitor. Choose **Default** there to follow the shared layout again.
 
 | Mac and Linux launcher | Menu bar |
 | --- | --- |
@@ -99,7 +99,7 @@ Choose a theme in **Settings → Appearance**. Open **Bar** to move the launcher
 
 Side launchers keep icons upright and slide over windows on edge hover by default. The bottom docks in Mac, Drive, Clean, Minimalist, Frosted and Metro also hide automatically. Choose **Never** under **Hide the launcher** or **Hide the taskbar** to keep it visible.
 
-Glass registers fixed top and side bars with Windows so maximised apps can use the space beside them. Where the hidden Explorer taskbar accounts for the bottom gap, Glass requests that space back for the session. It checks the Windows work area, allows one retry for the original strip and leaves the Windows auto-hide preference alone. When you change themes, Glass asks Windows to update maximised apps. If an eligible window still matches the previous work area, Glass requests its new size without taking focus. On exit it releases its bars and restores work areas it still owns.
+Glass registers fixed top and side bars with Windows so maximised apps can use the space beside them. Where the hidden Explorer taskbar accounts for the bottom gap, Glass requests that space back for the session. It checks the Windows work area, allows one retry for the original strip and leaves the Windows auto-hide preference alone. When you change themes, Glass notifies only maximised apps that still fit the previous work area. If the app leaves its window there, Glass rechecks the frame and requests its new size without taking focus. On exit it releases its bars and restores work areas it still owns.
 
 Pill panels open separately by default, leaving their buttons in place. Search Settings for **Open pill panels separately** to change this on layouts that support attached panels. Metro and Frosted use a continuous tinted surface without a white outer border.
 
@@ -166,7 +166,7 @@ For external readings, a helper you control writes up to 1 KiB of JSON to a pair
 
 ## Install or update
 
-[**Download Glass 0.1.47 for Windows 11 x64**](https://github.com/deklol/Glass/releases/tag/downloads-v0.1.47) · Private test builds
+[**Glass downloads for Windows 11 x64**](https://github.com/deklol/Glass/releases) · Private test builds
 
 - **Installer** adds Glass to your Start menu, offers sign-in startup and supports in-app updates.
 - **Portable** runs the desktop bar without installation. Exit any running Glass first. Extract the ZIP into a writable local folder and open **Glass-Portable.exe**. Keep the **Data** folder private. [Portable guide](packaging/Portable.txt)
@@ -192,17 +192,17 @@ Removal retains recovery copies and saved setup files. Unlink accounts before re
 
 ## File size and RAM
 
-The **0.1.47 Windows x64 installer** contains the compressed package, which includes the application. These sizes overlap.
+The **0.1.48 Windows x64 installer** contains the compressed package, which includes the application. These sizes overlap.
 
 | File | Size |
 | --- | ---: |
 | Download from Glass | **2.76 MiB** |
 | Standalone installer | 2.96 MiB |
 | Signed Windows package | 2.69 MiB |
-| Portable download | 2.46 MiB |
-| Main executable, uncompressed | 5.82 MiB |
+| Portable download | 2.47 MiB |
+| Main executable, uncompressed | 5.83 MiB |
 
-**How much RAM does the full desktop use?** We haven’t measured the complete 0.1.47 desktop yet. An isolated offscreen test of the 0.1.38 media pill reached **22.7 MiB** of sampled private working set and **66.7 MiB** of peak total working set. The total includes shareable pages. Neither figure predicts your desktop’s memory use.
+**How much RAM does the full desktop use?** We haven’t measured the complete 0.1.48 desktop yet. An isolated offscreen test of the 0.1.38 media pill reached **22.7 MiB** of sampled private working set and **66.7 MiB** of peak total working set. The total includes shareable pages. Neither figure predicts your desktop’s memory use.
 
 That test submitted 480 frames in four seconds at 125% scaling. Frame preparation took **0.493 ms at the 95th percentile**. Displayed frame rate, GPU usage and latency still need a live desktop test. [Test conditions and release checklist](docs/release-checklist.md)
 

@@ -73,6 +73,15 @@ fn move_selection(before: &Model, after: &Model) -> bool {
         && displaced(before.bounds, after.bounds)
 }
 
+fn taskbar_layer(model: &Model) -> bool {
+    model.wave.is_some()
+        || model.key.starts_with("bar:")
+        || matches!(
+            model.key.as_str(),
+            "menu-strip" | "theme-shelf" | "taskbar-glass"
+        )
+}
+
 fn animate_change(before: &Model, after: &Model) -> bool {
     before.effect != after.effect
         || before.bounds != after.bounds
@@ -987,6 +996,7 @@ impl Scene {
         };
         let liquid_colour = view.liquid_colour();
         for (index, mut model) in view.layers.drain(..).enumerate() {
+            let snap_bar = view.theme_changed && taskbar_layer(&model);
             let r = model.bounds;
             if r.width <= 0. || r.height <= 0. {
                 continue;
@@ -1110,7 +1120,7 @@ impl Scene {
                         &layer,
                         &model,
                         scale,
-                        self.motion && !restoring && pivot.is_none(),
+                        self.motion && !restoring && !snap_bar && pivot.is_none(),
                     )?));
                 }
                 reorder = true;
@@ -1219,13 +1229,22 @@ impl Scene {
             if model.underlight.is_some() || layer.underlight.is_some() {
                 layer.sync_underlight(c, &model, prior.as_ref(), scale, &self.curves.highlight)?;
             }
-            if view.theme_changed && model.wave.is_some() {
+            if snap_bar {
                 // Reuse the painted surface, but never inherit a retiring dock's
                 // scale, delay or off-screen position on a new theme.
                 if !fresh {
                     layer.host.SetOffset(Vector3::default())?;
                     layer.host.SetScale(zoom(1.))?;
                     layer.host.SetOpacity(1.)?;
+                    layer
+                        .visual
+                        .SetOffset(layer_offset(model.effect, r, scale, 0.))?;
+                    layer.visual.SetScale(zoom(1.))?;
+                    if let Effect::Launcher { open, .. } = model.effect {
+                        layer
+                            .face
+                            .SetRotationAngleInDegrees(if open { 90. } else { 0. })?;
+                    }
                     if matches!(model.effect, Effect::Launcher { .. })
                         || model.key.starts_with("marker:")
                     {
@@ -1321,15 +1340,18 @@ impl Scene {
                         })?;
                 }
             }
+            // Treat a theme's geometry as the initial pose. Keep cached paint,
+            // lens bindings and ordinary in-theme animation state intact.
+            let previous_pose = prior.as_ref().filter(|_| !snap_bar);
             self.layout_frame(
                 &layer,
                 &model,
-                prior.as_ref(),
+                previous_pose,
                 reopening,
                 panel_open,
                 // Open the final layout once. A simultaneous frame expansion
                 // and page fade would compound the preview's scale and opacity.
-                restoring || pivot.is_some(),
+                restoring || snap_bar || pivot.is_some(),
             )?;
             // DPI or preference changes recreate surfaces in place without
             // manufacturing a new open, launch or capture event.
@@ -1358,14 +1380,14 @@ impl Scene {
                         | Effect::Companion { .. }
                         | Effect::Shade
                 ))
-                && (reopening || prior.as_ref().is_none_or(|p| animate_change(p, &model)))
+                && (reopening || previous_pose.is_none_or(|p| animate_change(p, &model)))
             {
                 self.animate(
                     &layer,
                     &model,
-                    prior.as_ref(),
-                    reopening,
-                    fresh,
+                    previous_pose,
+                    reopening && !snap_bar,
+                    fresh || snap_bar,
                     close_shift.as_ref(),
                 )?;
             }
@@ -1396,7 +1418,7 @@ impl Scene {
             let sample = matches!(item.model.effect, Effect::SampleWindow { .. });
             if !self.motion
                 || view.fullscreen_client
-                || (view.theme_changed && item.model.wave.is_some())
+                || (view.theme_changed && taskbar_layer(&item.model))
                 // Replacing the newspaper list pops in the new section directly.
                 || item.model.key.starts_with("news:section:")
                 // Never reveal stale icon placeholders as live previews detach.

@@ -411,6 +411,10 @@ impl Region {
         let area = Rect::new(0., 0., view.width, view.height);
         self.next.clear();
         // The renderer also owns outgoing layers until their animation ends.
+        if view.theme_changed {
+            // The compositor snaps the bar. Its old strip must stop taking input too.
+            self.bars = Default::default();
+        }
         let mut strips = [None; 2];
         for (layer, opening, current) in scene.visible_models() {
             if let Some(piece) = shape(

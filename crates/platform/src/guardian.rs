@@ -326,19 +326,13 @@ impl CoverageWait {
     }
 }
 
-fn refresh_displays(overlays: &[Window]) {
+fn post_display_event(overlays: &[Window], message: u32) {
     // All surfaces share one UI thread. The message carries no pointers and
     // only requests the same monitor enumeration as a Windows display change.
     if let Some(window) = overlays.iter().find(|window| window.current()) {
         // SAFETY: Revalidated child HWND. Never block on a stalled dispatcher.
-        if let Err(error) = unsafe {
-            PostMessageW(
-                Some(window.hwnd),
-                crate::window::REFRESH_DISPLAYS,
-                WPARAM(0),
-                LPARAM(0),
-            )
-        } {
+        let posted = unsafe { PostMessageW(Some(window.hwnd), message, WPARAM(0), LPARAM(0)) };
+        if let Err(error) = posted {
             crate::diagnostics::failure("guardian.refresh_failed", i64::from(error.code().0));
         }
     }
@@ -436,7 +430,9 @@ fn supervise(
                         crate::diagnostics::failure(reason, limit.as_secs() as i64);
                         return Err(io::Error::other("Glass could not cover every taskbar"));
                     }
-                    Recovery::Refresh => refresh_displays(&overlays),
+                    Recovery::Refresh => {
+                        post_display_event(&overlays, crate::window::REFRESH_DISPLAYS)
+                    }
                     Recovery::Wait => {}
                 }
                 sleep(if wait.refreshed { STEP } else { READINESS });

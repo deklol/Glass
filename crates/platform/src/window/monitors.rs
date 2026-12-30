@@ -11,7 +11,7 @@ use windows::{
         Foundation::{E_FAIL, ERROR_INSUFFICIENT_BUFFER, RECT},
         Graphics::Gdi::{
             DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR,
-            MONITORINFOEXW,
+            MONITORINFO, MONITORINFOEXW,
         },
         Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash},
         UI::WindowsAndMessaging::MONITORINFOF_PRIMARY,
@@ -182,6 +182,30 @@ fn dimensions(area: RECT) -> Result<(u32, u32)> {
     Ok((span(area.left, area.right)?, span(area.top, area.bottom)?))
 }
 
+fn insets(info: &MONITORINFO) -> (i32, i32) {
+    (
+        info.rcWork.top - info.rcMonitor.top,
+        info.rcMonitor.bottom - info.rcWork.bottom,
+    )
+}
+
+impl Screen {
+    pub(super) fn refresh_insets(&mut self) -> bool {
+        crate::guardian::work_area::info(self.display.id)
+            .is_some_and(|info| self.update_insets(&info))
+    }
+
+    fn update_insets(&mut self, info: &MONITORINFO) -> bool {
+        if self.work != info.rcMonitor
+            || self.display.primary != (info.dwFlags & MONITORINFOF_PRIMARY != 0)
+        {
+            return false;
+        }
+        self.reserved = insets(info);
+        true
+    }
+}
+
 pub(super) fn enumerate(all: bool) -> Result<(Vec<Screen>, Vec<Monitor>)> {
     let displays = crate::sources::screens().ok_or(E_FAIL)?;
     let targets = active_targets();
@@ -198,10 +222,7 @@ pub(super) fn enumerate(all: bool) -> Result<(Vec<Screen>, Vec<Monitor>)> {
             display,
             work: surface_bounds(&info),
             reserved: if crate::guardian::supervised_desktop() {
-                (
-                    info.rcWork.top - info.rcMonitor.top,
-                    info.rcMonitor.bottom - info.rcWork.bottom,
-                )
+                insets(&info)
             } else {
                 (0, 0)
             },
@@ -275,6 +296,40 @@ mod tests {
                 height: 600,
             },
         )
+    }
+
+    #[test]
+    fn changing_reserved_strips_preserves_the_surface_until_topology_changes() {
+        let (mut screen, _) = entry(2, -1920, 30);
+        let initial = screen;
+        let mut info = MONITORINFO {
+            rcMonitor: screen.work,
+            rcWork: screen.work,
+            dwFlags: if screen.display.primary {
+                MONITORINFOF_PRIMARY
+            } else {
+                0
+            },
+            ..Default::default()
+        };
+        for (top, bottom) in [(0, 48), (32, 0), (36, 0), (0, 60)] {
+            info.rcWork.top = screen.work.top + top;
+            info.rcWork.bottom = screen.work.bottom - bottom;
+            assert!(screen.update_insets(&info));
+            assert_eq!(
+                screen,
+                Screen {
+                    reserved: (top, bottom),
+                    ..initial
+                }
+            );
+        }
+        info.dwFlags ^= MONITORINFOF_PRIMARY;
+        assert!(!screen.update_insets(&info));
+        info.dwFlags ^= MONITORINFOF_PRIMARY;
+        info.rcMonitor.left += 1;
+        assert!(!screen.update_insets(&info));
+        assert_eq!(screen.reserved, (0, 60));
     }
 
     #[test]

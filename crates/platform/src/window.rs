@@ -52,7 +52,7 @@ use windows::{
 
 // Synchronous notifications may arrive inside a nested Windows menu or
 // move loop. A wakeup can be consumed there, so keep our dirty flags separately.
-thread_local! { static PENDING: Cell<u8> = const { Cell::new(0) }; }
+thread_local! { static PENDING: Cell<u16> = const { Cell::new(0) }; }
 thread_local! { static PRIOR_WINDOW: Cell<Option<isize>> = const { Cell::new(None) }; }
 thread_local! { static INPUT_OWNER: Cell<Option<HWND>> = const { Cell::new(None) }; }
 thread_local! { static EXIT_REQUESTED: Cell<bool> = const { Cell::new(false) }; }
@@ -240,14 +240,15 @@ impl CloseInput {
 pub(crate) fn requested_exit() -> bool {
     EXIT_REQUESTED.get()
 }
-const RESIZE: u8 = 1;
-const CANCEL: u8 = 2;
-const CAPTURE_LOST: u8 = 4;
-const SETTINGS: u8 = 8;
-const BLUR: u8 = 16;
-const ACCESS_LAYOUT: u8 = 32;
-const TOPOLOGY: u8 = 64;
-const SETUP: u8 = 128;
+const RESIZE: u16 = 1;
+const CANCEL: u16 = 2;
+const CAPTURE_LOST: u16 = 4;
+const SETTINGS: u16 = 8;
+const BLUR: u16 = 16;
+const ACCESS_LAYOUT: u16 = 32;
+const TOPOLOGY: u16 = 64;
+const SETUP: u16 = 128;
+const WORK_INSETS: u16 = 256;
 
 const SAMPLE: usize = 1;
 const RETIRE: usize = 2;
@@ -256,6 +257,7 @@ pub(crate) const VOICE_CHANGE: u32 = WM_APP + 19;
 const OPEN_SETUP: u32 = WM_APP + 20;
 pub(crate) const ALERT_CHANGE: u32 = WM_APP + 21;
 pub(crate) const REFRESH_DISPLAYS: u32 = WM_APP + 22;
+pub(crate) const WORK_AREA_CHANGED: u32 = WM_APP + 23;
 const CLASS: windows::core::PCWSTR = w!("Glass.Preview");
 
 pub fn run<A: Host>(app: impl FnOnce() -> A) -> Result<()> {
@@ -598,6 +600,13 @@ unsafe extern "system" fn window_message(
             WM_DISPLAYCHANGE | REFRESH_DISPLAYS => RESIZE | TOPOLOGY | CANCEL,
             WM_DEVICECHANGE if w.0 == DBT_DEVNODES_CHANGED as usize => TOPOLOGY,
             WM_MOVE | WM_SETFOCUS => ACCESS_LAYOUT,
+            // Only the work rectangles changed. Keep input capture and the theme.
+            WORK_AREA_CHANGED => WORK_INSETS,
+            WM_SETTINGCHANGE
+                if w.0 == SPI_SETWORKAREA.0 as usize && crate::guardian::supervised_desktop() =>
+            {
+                WORK_INSETS
+            }
             WM_SETTINGCHANGE => SETTINGS | TOPOLOGY,
             WM_THEMECHANGED | WM_SYSCOLORCHANGE => SETTINGS,
             WM_KILLFOCUS if crate::accessibility::owns(HWND(w.0 as *mut _)) => ACCESS_LAYOUT,
@@ -928,7 +937,17 @@ fn pump(
                 if !IsWindow(Some(hwnd)).as_bool() {
                     return Ok(Route::Quit);
                 }
-                if pending & TOPOLOGY != 0 {
+                // A reserved strip can change without a monitor, DPI or device
+                // change. Reuse the existing surfaces and display identities.
+                if pending & TOPOLOGY != 0
+                    || (pending & WORK_INSETS != 0
+                        && peers.iter_mut().chain([&mut *active]).any(|surface| {
+                            surface
+                                .screen
+                                .as_mut()
+                                .is_some_and(|screen| !screen.refresh_insets())
+                        }))
+                {
                     if let Some(mode) = mode {
                         let (current, monitors) =
                             monitors::enumerate(mode.all || crate::guardian::supervised_desktop())?;
@@ -990,7 +1009,8 @@ fn pump(
                         period = refresh_period();
                     }
                 }
-                update_peers |= pending & (RESIZE | SETTINGS | TOPOLOGY | ACCESS_LAYOUT) != 0;
+                update_peers |=
+                    pending & (RESIZE | SETTINGS | TOPOLOGY | WORK_INSETS | ACCESS_LAYOUT) != 0;
                 dirty |= pending != ACCESS_LAYOUT || active.bridge.active() || !peers.is_empty();
                 if pending & SETUP != 0
                     && let Some(mut request) = SETUP_REQUEST.get()
@@ -1110,12 +1130,17 @@ fn pump(
                     update_peers = true;
                     continue;
                 }
-                dirty |= active.bridge.poll(app);
+                if active.bridge.poll(app) {
+                    dirty = true;
+                    update_peers = true;
+                }
             }
             if dirty && !hidden && width > 0. && height > 0. {
                 frame = Instant::now();
                 active.layout(app, cursor, motion, system_light, true);
                 diagnostics::layout(&active.view);
+                // Keyboard, accessibility and pointer choices share this paint.
+                update_peers |= active.view.theme_changed;
                 let edge = app.reveal_edge(active.display());
                 let result = active.render(edge).and_then(|mut unavailable| {
                     for peer in peers.iter_mut() {

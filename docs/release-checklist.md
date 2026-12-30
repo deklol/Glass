@@ -1,4 +1,15 @@
-# Glass 0.1.47 release checklist
+# Glass 0.1.48 release checklist
+
+**Private test build.** Show each selected launcher immediately in Settings. Keep the last confirmed work area available for rollback while changing dock height.
+
+- [x] Reproduce the missing Dark to Mac launcher before editing. Exercise 132 ordered theme pairs with Settings on either screen. Each test clicks through the transition, redraws after a timeout, switches back and forward without a timer, and checks auto-hide on exit. Verify the synthetic window list stays in place.
+- [x] Exercise a secondary-only change through the accessible display editor. Verify the primary theme stays in place. Inspect the offscreen picker and bar renders.
+- [x] Check fixed-edge reuse, changing dock heights, failed resize recovery, monitor geometry changes, one bounded retry, targeted notifications and rejection of broadcast recipients.
+- [x] Formatting, strict Clippy, 878 standard tests, 50 additional application tests and six offscreen Windows Composition tests passed.
+- [x] Verify the signed update (2,895,474 bytes), portable archive (2,587,461 bytes), installer (3,099,928 bytes) and simulated recovery.
+- [ ] On a live desktop, rapidly alternate split and single bars on both screens. Check for missing frames, Explorer flashes and stale hit regions. Verify maximised app placement, normal restore bounds, focus, fullscreen media, sleep recovery and exit. The offline run made no desktop changes.
+
+## Previous release 0.1.47
 
 **Private test build.** Reconcile the launcher on the first frame of a theme switch. Signal layout changes directly and correct maximised windows left at the old work area.
 

@@ -1419,11 +1419,7 @@ impl Desktop {
             Surface::Companion => primary && !editing,
         };
         let enabled = surface == Surface::Game || self.cfg.display_bar(self.display);
-        let hidden = if surface == Surface::Companion {
-            self.should_hide_bar(self.display)
-        } else {
-            self.hidden
-        };
+        let hidden = self.hidden;
         let frosted = bar::themes::frosted_header(self);
         let split = bar::themes::split(self.cfg.text("theme")) || frosted;
         let menu_only = hidden && split && self.cfg.display_hide(self.display) != "Never";
@@ -1855,7 +1851,7 @@ mod observation_tests {
 
     #[test]
     #[ignore = "two offscreen displays and native text layout"]
-    fn trial_theme_switch_reveals_fixed_bar_on_first_frame_with_settings_open() {
+    fn trial_theme_switch_reveals_each_launcher_until_settings_closes() {
         use glass_platform::{Display, Host};
         let appearance = crate::settings::PAGES
             .iter()
@@ -1900,6 +1896,19 @@ mod observation_tests {
                 d.draw(first);
                 d.draw_companion(other, peer);
             };
+            let select = |d: &mut Desktop, to: &str| {
+                let choice = format!("set:theme:{to}");
+                let hit = d
+                    .actions
+                    .iter()
+                    .find(|hit| hit.action == choice)
+                    .unwrap()
+                    .clone();
+                let x = hit.rect.x + hit.rect.width / 2.;
+                let y = hit.rect.y + hit.rect.height / 2.;
+                d.input(Event::Down(Some(hit.clone()), x, y, None));
+                d.input(Event::Up(Some(hit), x, y));
+            };
             for &from in themes {
                 for &to in themes.iter().filter(|&&name| name != from) {
                     d.open("");
@@ -1911,41 +1920,63 @@ mod observation_tests {
                     }
                     d.command("settings:Appearance");
                     draw(&mut d, &mut first, &mut other);
-                    let choice = format!("set:theme:{to}");
-                    let hit = d
-                        .actions
-                        .iter()
-                        .find(|hit| hit.action == choice)
-                        .unwrap()
-                        .clone();
-                    let x = hit.rect.x + hit.rect.width / 2.;
-                    let y = hit.rect.y + hit.rect.height / 2.;
-                    d.input(Event::Down(Some(hit.clone()), x, y, None));
-                    d.input(Event::Up(Some(hit), x, y));
+                    select(&mut d, to);
                     assert_eq!(d.cfg.text("theme"), to);
                     assert_eq!(d.panel, "settings");
                     draw(&mut d, &mut first, &mut other);
                     assert_eq!(d.windows.as_ptr(), windows);
                     assert_eq!(d.windows[0].id, 42);
-                    for (name, frame, screen) in
-                        [("peer", &other, peer), ("active", &first, active)]
-                    {
-                        let launch = frame.layers.iter().find(|l| l.key == "bar:apps");
-                        let expected = !d.should_hide_bar(Some(screen));
-                        assert_eq!(
-                            launch.is_some(),
-                            expected,
-                            "{from} to {to}, {name}, primary={primary}"
-                        );
-                        if let Some(layer) = launch {
-                            assert!(layer.bounds.y > frame.height - 100.);
-                            assert!(frame.layers.iter().any(|l| l.key.starts_with("launcher:")));
+                    let visible = |frame: &View, name: &str| {
+                        let launch = frame
+                            .layers
+                            .iter()
+                            .find(|l| l.key == "bar:apps")
+                            .unwrap_or_else(|| {
+                                panic!("{from} to {to}, {name}, primary={primary} missing launcher")
+                            });
+                        if to == "Linux" {
+                            assert!(launch.bounds.x < 100.);
+                        } else {
+                            assert!(launch.bounds.y > frame.height - 100.);
                         }
-                        assert!(frame.theme_changed);
-                    }
-                    assert_eq!(d.hidden, d.should_hide_bar(Some(active)));
+                        assert!(frame.layers.iter().any(|l| l.key.starts_with("launcher:")));
+                    };
+                    assert!(first.theme_changed && other.theme_changed);
+                    visible(&first, "active");
+                    visible(&other, "peer");
+                    assert!(!d.hidden);
+                    let work = (first.work_area, other.work_area);
+                    d.last_seen = Instant::now() - Duration::from_secs(2);
+                    d.check_deadlines();
                     draw(&mut d, &mut first, &mut other);
+                    visible(&first, "active repaint");
+                    visible(&other, "peer repaint");
                     assert!(!first.theme_changed && !other.theme_changed);
+                    // Switch back and forward with Settings still open and no
+                    // intervening timer, edge hover or monitor rebind.
+                    for next in [from, to] {
+                        select(&mut d, next);
+                        draw(&mut d, &mut first, &mut other);
+                        assert_eq!(d.cfg.text("theme"), next);
+                        assert!(first.theme_changed && other.theme_changed);
+                        assert_eq!(d.windows.as_ptr(), windows);
+                        for frame in [&first, &other] {
+                            assert!(frame.layers.iter().any(|l| l.key == "bar:apps"));
+                        }
+                    }
+                    visible(&first, "active rapid switch");
+                    visible(&other, "peer rapid switch");
+                    assert_eq!((first.work_area, other.work_area), work);
+                    d.open("");
+                    d.last_seen = Instant::now() - Duration::from_secs(2);
+                    d.check_deadlines();
+                    draw(&mut d, &mut first, &mut other);
+                    assert_eq!((first.work_area, other.work_area), work);
+                    for (frame, screen) in [(&first, active), (&other, peer)] {
+                        let hidden = d.should_hide_bar(Some(screen));
+                        assert_eq!(frame.layers.iter().any(|l| l.key == "bar:apps"), !hidden);
+                        assert_eq!(d.reveal_edge(Some(screen)).is_some(), hidden);
+                    }
                 }
             }
         }
@@ -2504,6 +2535,36 @@ mod observation_tests {
         assert!(hidden.layers.iter().any(|l| l.key == "menu-strip"));
         assert!(!hidden.layers.iter().any(|l| l.key == "bar:apps"));
         assert!(!hidden.hits.iter().any(|h| h.action == "start"));
+
+        // Change just the companion via the accessible display editor.
+        // The main display's theme flag cannot be relied on for this repaint.
+        d.command("settings:Displays");
+        d.command(&format!("editDisplay:{}", secondary.key));
+        first.reset(1920., 1080., (-1., -1.), true);
+        first.collect_access = true;
+        d.draw(&mut first);
+        let select = format!("set:{}:Linux", secondary_key("theme"));
+        let hit = d
+            .actions
+            .iter()
+            .find(|h| h.action == select)
+            .unwrap()
+            .clone();
+        assert!(d.input(Event::Access(hit, glass_ui::view::AccessAction::Invoke)));
+        first.reset(1920., 1080., (-1., -1.), true);
+        hidden.reset(1920., 1080., (-1., -1.), true);
+        d.draw(&mut first);
+        d.draw_companion(&mut hidden, secondary.display);
+        assert!(!first.theme_changed && hidden.theme_changed);
+        assert_eq!(d.cfg.display_theme(main), "Dark");
+        assert_eq!(d.cfg.display_theme(other), "Linux");
+        assert!(
+            hidden
+                .hits
+                .iter()
+                .any(|h| h.action == "start" && h.rect.x > 1700.)
+        );
+        d.open("");
         d.cfg
             .set_text(&format!("screen.{}.bar", primary.key), "Off");
         assert!(!d.cfg.display_bar(main));

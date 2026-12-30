@@ -83,32 +83,40 @@ pub(super) fn capture(displays: impl Iterator<Item = isize> + Clone) -> Vec<Cand
 }
 
 impl Candidate {
-    pub(super) fn prepare(&mut self) {
-        self.target = super::info(self.before.display)
-            .filter(|m| m.rcMonitor == self.monitor && m.rcWork != self.before.visible)
-            .map(|m| m.rcWork);
+    pub(super) fn target(&mut self, display: isize, work: Option<RECT>) {
+        if display == self.before.display {
+            self.target = work.filter(|area| *area != self.before.visible);
+        }
+    }
+
+    fn pending(&self, work: RECT) -> bool {
+        let Some(screen) = super::info(self.before.display) else {
+            return false;
+        };
+        screen.rcMonitor == self.monitor
+            && screen.rcWork == work
+            && Frame::read(self.hwnd).is_some_and(|now| {
+                now.matches(
+                    self.before,
+                    crate::gaming::covers_monitor(self.hwnd, &screen, false),
+                )
+            })
     }
 
     pub(super) fn finish(&self) {
         let Some(work) = self.target else { return };
-        let Some(screen) = super::info(self.before.display) else {
-            return;
-        };
-        if screen.rcMonitor != self.monitor || screen.rcWork != work {
+        if !self.pending(work) {
             return;
         }
-        // Re-read after notification. Even a one-pixel move or a changed owner
-        // cancels the request. Preserve the invisible DWM resize borders.
-        let Some(current) = Frame::read(self.hwnd) else {
-            return;
-        };
-        if !current.matches(
-            self.before,
-            crate::gaming::covers_monitor(self.hwnd, &screen, false),
-        ) {
+        // Only the eligible maximised client gets the notification. Its handler
+        // may move, restore or destroy the window, or change monitor geometry.
+        if let Err(code) = super::notify_work_area(self.hwnd) {
+            crate::diagnostics::failure("guardian.work_area_notify", i64::from(code));
+        }
+        if !self.pending(work) {
             return;
         }
-        let Some(r) = resize_target(current.outer, current.visible, work) else {
+        let Some(r) = resize_target(self.before.outer, self.before.visible, work) else {
             return;
         };
         // SAFETY: Only a geometry request to the rechecked HWND. No show-state,
@@ -147,6 +155,40 @@ fn resize_target(outer: RECT, old: RECT, work: RECT) -> Option<RECT> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_confirmed_final_target_on_the_same_monitor_survives() {
+        let old = RECT {
+            left: 0,
+            top: 32,
+            right: 2560,
+            bottom: 1392,
+        };
+        let full = RECT {
+            bottom: 1440,
+            ..old
+        };
+        let mut window = Candidate {
+            hwnd: HWND::default(),
+            before: Frame {
+                owner: 9,
+                display: 1,
+                outer: old,
+                visible: old,
+            },
+            monitor: RECT { top: 0, ..full },
+            target: None,
+        };
+        window.target(2, Some(full));
+        assert!(window.target.is_none());
+        window.target(1, Some(full));
+        window.target(2, None);
+        assert_eq!(window.target, Some(full));
+        window.target(1, None);
+        assert!(window.target.is_none());
+        window.target(1, Some(old));
+        assert!(window.target.is_none());
+    }
 
     #[test]
     fn changed_or_fullscreen_windows_are_left_alone() {
