@@ -108,6 +108,7 @@ pub(super) fn launcher(
     let size = cfg.number("iconSize") as f32 * scale;
     let theme = cfg.text("theme");
     let mono = cfg.enabled("mono");
+    let indicators = cfg.enabled("appBadges");
     let slot = strip.slot * scale;
     let gap = strip.gap * scale;
     let lens = cfg
@@ -222,7 +223,12 @@ pub(super) fn launcher(
             edge,
         );
         draw_marker(v, hit, &key, (cfg, layout), marker, hovered, scale);
-        v.layer(format!("launcher:{key}"), icon);
+        let surface = if indicators && window.is_some() {
+            indicator_surface(icon, hit, scale)
+        } else {
+            icon
+        };
+        v.layer(format!("launcher:{key}"), surface);
         v.effect(Effect::Launcher {
             button_height: across,
             hop: d
@@ -254,8 +260,8 @@ pub(super) fn launcher(
         } else if let Tile::App(id, name) = tile {
             let image = window.map_or_else(|| id.into(), |w| d.apps.window_icon(w));
             v.app_icon(icon, image, name);
-            if let Some(status) = window.and_then(|w| d.badges.get(w)) {
-                draw_status(v, icon, scale, status);
+            if indicators && let Some(status) = window.and_then(|w| d.badges.get(w)) {
+                draw_status(v, icon, surface, scale, status);
             }
         } else {
             start_icon::selected(v, icon, cfg);
@@ -271,18 +277,22 @@ pub(super) fn launcher(
     skip
 }
 
+// Keep the texture centred on the icon and stable as counts change. The hit
+// target limits overhang on compact strips and on vertical bars.
+fn indicator_surface(icon: Rect, hit: Rect, scale: f32) -> Rect {
+    let margin = 7. * scale;
+    let dx = margin.min((hit.width - icon.width) * 0.5);
+    let dy = margin.min((hit.height - icon.height) * 0.5);
+    icon.at(-dx, -dy, icon.width + 2. * dx, icon.height + 2. * dy)
+}
+
 fn draw_status(
     v: &mut View,
     icon: Rect,
+    surface: Rect,
     scale: f32,
     status: &glass_platform::guardian::tray::TaskButtonStatus,
 ) {
-    let accent = v.effects.indicator.unwrap_or(v.accent);
-    let ink = if glass_ui::style::bright(accent) {
-        0
-    } else {
-        0xffffff
-    };
     if let Some(value) = status.progress {
         let rail = icon.at(0., icon.height - 3. * scale, icon.width, 3. * scale);
         v.rect(rail.inset(-scale), 2.5 * scale, v.base, 0.96);
@@ -307,8 +317,7 @@ fn draw_status(
         } else {
             count.to_string()
         };
-        // The compositor crops each launcher to its icon, including the outer rim.
-        let face = icon.inset(scale);
+        let face = surface.inset(scale);
         let height = (icon.height * 0.54)
             .clamp(11. * scale, 16. * scale)
             .min(face.height);
@@ -316,8 +325,8 @@ fn draw_status(
         let badge = face.at(face.width - width, 0., width, height);
         let font = (height * 0.69).min(width / (0.7 * label.len() as f32));
         v.rect(badge.inset(-scale), height / 2. + scale, v.base, 1.);
-        v.rect(badge, height / 2., accent, 1.);
-        v.center(badge, label, font, ink, true);
+        v.rect(badge, height / 2., 0xd92138, 1.);
+        v.center(badge, label, font, 0xffffff, true);
     }
 }
 
@@ -422,6 +431,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notification_overlaps_the_upper_right_corner_in_red() {
+        use glass_platform::guardian::tray::TaskButtonStatus;
+        use glass_ui::view::Paint;
+        let mut v = View::new(128., 128., (-1., -1.), false);
+        let icon = Rect::new(8., 8., 26., 26.);
+        let hit = Rect::new(0., 0., 42., 42.);
+        v.layer("launcher:test", hit);
+        v.effects.indicator = Some(0x00ff00);
+        let status = TaskButtonStatus {
+            window_id: 1,
+            identity: 1,
+            badge: Some(4),
+            progress: None,
+        };
+        draw_status(&mut v, icon, indicator_surface(icon, hit, 1.), 1., &status);
+        let items = &v.layers[0].items;
+        let face = &items[1];
+        assert!(face.rect.y < icon.y && face.rect.y + face.rect.height > icon.y);
+        assert!(
+            face.rect.x < icon.x + icon.width
+                && face.rect.x + face.rect.width > icon.x + icon.width
+        );
+        assert!(matches!(face.paint, Paint::Fill(_, 0xd92138, _)));
+        assert!(matches!(&items[2].paint, Paint::Text { rgb: 0xffffff, value, .. } if value=="4"));
+        assert!(v.hits.is_empty());
+    }
+
+    #[test]
     fn badges_fit_the_actual_launcher_texture() {
         use glass_platform::guardian::tray::TaskButtonStatus;
         use glass_ui::view::Paint;
@@ -430,14 +467,16 @@ mod tests {
                 for scale in [0.8, 1., 1.5] {
                     let mut v = View::new(128., 128., (-1., -1.), false);
                     let icon = Rect::new(12., 12., size * scale, size * scale);
-                    v.layer("launcher:test", icon);
+                    let hit = icon.inset(-2.5 * scale);
+                    let surface = indicator_surface(icon, hit, scale);
+                    v.layer("launcher:test", surface);
                     let status = TaskButtonStatus {
                         window_id: 1,
                         identity: 1,
                         badge: Some(count),
                         progress: None,
                     };
-                    draw_status(&mut v, icon, scale, &status);
+                    draw_status(&mut v, icon, surface, scale, &status);
                     let items = &v.layers[0].items;
                     assert!(
                         matches!(&items.last().unwrap().paint, Paint::Text { value, .. } if value == label)
@@ -447,8 +486,8 @@ mod tests {
                         assert!(
                             r.x >= -0.001
                                 && r.y >= -0.001
-                                && r.x + r.width <= icon.width + 0.001
-                                && r.y + r.height <= icon.height + 0.001,
+                                && r.x + r.width <= surface.width + 0.001
+                                && r.y + r.height <= surface.height + 0.001,
                             "{r:?}"
                         );
                     }
@@ -472,11 +511,11 @@ mod tests {
                     badge: None,
                     progress: None,
                 };
-                draw_status(&mut v, icon, scale, &status);
+                draw_status(&mut v, icon, icon, scale, &status);
                 assert!(v.layers[0].items.is_empty());
                 status.badge = Some(102);
                 status.progress = Some(25);
-                draw_status(&mut v, icon, scale, &status);
+                draw_status(&mut v, icon, icon, scale, &status);
                 let items = &v.layers[0].items;
                 assert!(v.hits.is_empty());
                 assert_eq!(items[2].rect.width, icon.width * 0.25);

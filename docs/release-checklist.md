@@ -1,4 +1,12 @@
-# Glass 0.1.41 release checklist
+# Glass 0.1.42 release checklist
+
+**Private test build.** White counts on red overlap the top-right of running app icons. Space for the indicator stays within each button as the count changes.
+
+- [x] Reproduce the inset position on 0.1.41. Check upper-right overlap, colour independence, compact slot bounds and the existing pinned count lifecycle. Inspect the offscreen app icon at 16, 26 and 44 logical pixels with three sample counts.
+- [x] Pass formatting, strict Clippy, both optimized builds, 863 standard tests and 41 offscreen checks. Validate the signed update (2,855,172 bytes), standalone installer (3,059,480 bytes), portable ZIP (2,542,071 bytes) and simulated recovery.
+- [ ] Check the installed 0.1.42 badge while hovering and switching taskbar edges.
+
+## Previous release 0.1.41
 
 **Private test build.** Taskbar badges now read explicit notification counts from Explorer help text and match pinned app labels. The reader ignores ambiguous windows and conflicting counts. Apps must expose a supported numeric indicator to Windows.
 
