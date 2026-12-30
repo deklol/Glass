@@ -2,7 +2,7 @@
 //! shortcut name. Resolve artwork only. This never grants control of an app.
 use super::{APPS, Entry, LIMIT, Target, shell_icon, shell_name};
 use crate::sources::{firefox_key, is_spotify, known_browser};
-use std::{cell::RefCell, path::Path, sync::RwLock};
+use std::{cell::RefCell, sync::RwLock};
 use windows::{
     Win32::UI::Shell::{
         IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
@@ -15,6 +15,7 @@ type SystemIcon = (isize, i32);
 struct Registered {
     id: Box<str>,
     icon: Option<SystemIcon>,
+    firefox: bool,
 }
 
 static ACTIVE: RwLock<Option<Registered>> = RwLock::new(None);
@@ -48,6 +49,58 @@ fn catalogued(source: &str) -> Option<usize> {
     LOOKUP.with_borrow_mut(|cache| cache.resolve(&entries, source))
 }
 
+fn executable(source: &str) -> &str {
+    if is_spotify(source) {
+        "Spotify.exe"
+    } else if source.eq_ignore_ascii_case("VideoLAN.VLC") {
+        "vlc.exe"
+    } else if source.eq_ignore_ascii_case("com.squirrel.Discord.Discord") {
+        "Discord.exe"
+    } else {
+        known_browser(source).unwrap_or(source)
+    }
+}
+
+fn without_exe(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("exe") => stem,
+        _ => name,
+    }
+}
+
+/// Display and custom artwork only. Never substitute this label for a media
+/// session ID, audio target, launcher key or process image.
+pub fn display_name(source: &str) -> Option<&str> {
+    let file = source.rsplit(['/', '\\']).next()?.trim();
+    if file.is_empty() || file.chars().any(|c| {
+        c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }) {
+        return None;
+    }
+    if let Some(key) = firefox_key(file) {
+        // A hex ID alone says nothing about which app is playing.
+        return ACTIVE
+            .try_read()
+            .ok()?
+            .as_ref()
+            .filter(|item| item.firefox && item.id.as_ref() == key)
+            .map(|_| "Firefox");
+    }
+    let stem = without_exe(executable(file));
+    let name = match stem {
+        "firefox" => "Firefox",
+        "chrome" => "Chrome",
+        "msedge" => "Microsoft Edge",
+        "brave" => "Brave",
+        "opera" => "Opera",
+        "vivaldi" => "Vivaldi",
+        s if s.eq_ignore_ascii_case("vlc") => "VLC",
+        s if s.eq_ignore_ascii_case("discord") => "Discord",
+        s => s,
+    };
+    (!name.is_empty()).then_some(name)
+}
+
 pub(super) fn installed(entries: &[Entry], source: &str) -> Option<usize> {
     if source.contains([':', '/', '\\']) {
         // Compare only against existing catalogue paths. Never dereference
@@ -58,24 +111,7 @@ pub(super) fn installed(entries: &[Entry], source: &str) -> Option<usize> {
                 .is_some_and(|file| file.path.as_os_str().eq_ignore_ascii_case(source))
         });
     }
-    let executable = if is_spotify(source) {
-        "Spotify.exe"
-    } else if source.eq_ignore_ascii_case("VideoLAN.VLC") {
-        "vlc.exe"
-    } else if source.eq_ignore_ascii_case("com.squirrel.Discord.Discord") {
-        "Discord.exe"
-    } else {
-        known_browser(source).unwrap_or(source)
-    };
-    let path = Path::new(executable);
-    let name = if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-    {
-        path.file_stem()?.to_str()?
-    } else {
-        executable
-    };
+    let name = without_exe(executable(source));
     let mut program = None;
     let mut label = None;
     for (index, entry) in entries.iter().enumerate() {
@@ -112,7 +148,7 @@ fn app_id(source: &str) -> Option<&str> {
     .then_some(id)
 }
 
-fn registered(id: &str) -> Option<SystemIcon> {
+fn registered(id: &str) -> Option<(Option<SystemIcon>, bool)> {
     // The volume-only fallback reports Discord's process name. Its installer
     // registers a Squirrel AppID and its argument-bearing shortcut is ineligible
     // for the launcher.
@@ -129,16 +165,12 @@ fn registered(id: &str) -> Option<SystemIcon> {
         .is_some_and(|name| name.eq_ignore_ascii_case(id));
     // Unpackaged Firefox may return its shortcut path instead of the opaque
     // ID. Require the same AppsFolder display name as the audio resolver.
-    if !exact {
-        firefox_key(id)?;
-        if !matches!(
+    let firefox = firefox_key(id).is_some()
+        && matches!(
             shell_name(&item, SIGDN_NORMALDISPLAY).as_deref(),
             Some("Firefox" | "Mozilla Firefox")
-        ) {
-            return None;
-        }
-    }
-    shell_icon(&item, None)
+        );
+    (exact || firefox).then(|| (shell_icon(&item, None), firefox))
 }
 
 /// Called on the existing media apartment. No shell discovery while drawing.
@@ -152,9 +184,13 @@ pub(crate) fn prepare_media_icon(source: Option<&str>) {
     {
         return;
     }
-    let value = id.map(|id| Registered {
-        id: id.into(),
-        icon: registered(id),
+    let value = id.map(|id| {
+        let (icon, firefox) = registered(id).unwrap_or_default();
+        Registered {
+            id: id.into(),
+            icon,
+            firefox,
+        }
     });
     if let Ok(mut active) = ACTIVE.write() {
         *active = value;
@@ -190,6 +226,27 @@ pub fn resolve_media_icon(source: &str) -> Option<isize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_names_are_consistent_without_treating_unknown_ids_as_firefox() {
+        for source in [
+            "Firefox",
+            "FIREFOX.ExE",
+            "Mozilla.Firefox",
+            "Mozilla.Firefox_n80bbvh6b1yt2!App",
+            r"C:\Apps\firefox.exe",
+        ] {
+            assert_eq!(display_name(source), Some("Firefox"));
+        }
+        assert_eq!(display_name("VideoLAN.VLC"), Some("VLC"));
+        assert_eq!(
+            display_name("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"),
+            Some("Spotify")
+        );
+        assert_eq!(display_name("Other.Tool.ExE"), Some("Other.Tool"));
+        assert_eq!(display_name("0123456789abcdef"), None);
+        assert_eq!(display_name("misleading\u{202e}exe.exe"), None);
+    }
 
     #[test]
     fn only_one_registered_component_can_reach_the_shell() {

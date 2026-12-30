@@ -1,15 +1,22 @@
+pub(crate) mod folders;
+
 use crate::{
     desktop::Desktop,
     settings::{PAGES, WALLPAPERS},
+    widgets::calendar::{DAYS, Date},
 };
-use glass_ui::view::{Rect, View};
-use std::borrow::Cow;
+use glass_ui::view::{Key, Rect, View};
+use std::{borrow::Cow, sync::Arc};
 
 const ROW: f32 = 50.;
 const FOOT: f32 = 6. + 1. + 10. + 36.;
 const CHROME: f32 = 2. * 18. + 48. + 12. + FOOT;
 const RESULTS: f32 = 380.;
 const GUTTER: f32 = 8.;
+const CAPTION: f32 = 26.36;
+const LETTER: f32 = 29.;
+const ENTRY: f32 = 42.;
+const TILE: f32 = 89.;
 
 fn calculate(query: &str) -> Option<String> {
     let (i, op) = query
@@ -48,17 +55,91 @@ fn calculate(query: &str) -> Option<String> {
     })
 }
 
-fn timer(query: &str, default_minutes: i32) -> Option<Row> {
-    let duration = query.strip_prefix("timer ")?;
-    if duration.len() > 3 || !duration.bytes().all(|c| c.is_ascii_digit()) {
-        return None;
+fn date_answer(query: &str, today: Date) -> Option<String> {
+    let query = query.trim();
+    if let Some(value) = query.strip_suffix("today")
+        && let Some(date) = value.trim_end().strip_suffix('-')
+    {
+        let date = Date::parse(date.trim())?;
+        let days = date.epoch_days() - today.epoch_days();
+        return Some(format!(
+            "{days} {}",
+            if days.abs() == 1 { "day" } else { "days" }
+        ));
     }
-    let minutes = match duration.parse::<i32>().ok()? {
+    let offset = query.strip_prefix("today")?.trim();
+    let date = if offset.is_empty() {
+        today
+    } else {
+        let sign = match offset.as_bytes()[0] {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        let value = offset[1..].trim();
+        if !value.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let days = value.parse::<i32>().ok().filter(|n| *n <= 36_525)?;
+        today.add_days(sign * days)?
+    };
+    Some(format!(
+        "{} {} {} {}",
+        DAYS[date.weekday()],
+        date.day,
+        date.month_name(),
+        date.year
+    ))
+}
+
+fn timer_minutes(duration: &str) -> Option<i32> {
+    let digits = |s: &str| {
+        (s.len() <= 3 && s.bytes().all(|c| c.is_ascii_digit()))
+            .then(|| s.parse::<i32>().ok())
+            .flatten()
+    };
+    let (hours, minutes) = if let Some((h, m)) = duration.split_once(':') {
+        let m = m.strip_suffix(":00").unwrap_or(m);
+        if m.len() != 2 {
+            return None;
+        }
+        (digits(h)?, digits(m)?)
+    } else if let Some((h, rest)) = duration.split_once('h') {
+        let minutes = if rest.is_empty() {
+            0
+        } else {
+            let m = rest.trim_start();
+            digits(m.strip_suffix('m').unwrap_or(m))?
+        };
+        if let Some((whole, fraction)) = h.split_once('.') {
+            if !rest.is_empty() {
+                return None;
+            }
+            let base = if whole.is_empty() {
+                0
+            } else {
+                digits(whole)? * 60
+            };
+            let numerator = digits(fraction)? * 60;
+            let divisor = 10_i32.pow(fraction.len() as u32);
+            let total = base + numerator / divisor;
+            return (numerator % divisor == 0 && (1..=999).contains(&total)).then_some(total);
+        }
+        (digits(h)?, minutes)
+    } else {
+        return digits(duration.strip_suffix('m').unwrap_or(duration));
+    };
+    let total = hours * 60 + minutes;
+    (minutes < 60 && (1..=999).contains(&total)).then_some(total)
+}
+
+fn timer(query: &str, default_minutes: i32) -> Option<Row> {
+    let minutes = match timer_minutes(query.strip_prefix("timer ")?)? {
         0 => default_minutes.clamp(1, 999),
         n => n,
     };
     Some(Row::action(
-        format!("{query} min"),
+        format!("Timer · {minutes} min"),
         format!("home:timer:{minutes}"),
     ))
 }
@@ -176,8 +257,66 @@ fn search<'a>(
 #[derive(Default)]
 pub(crate) struct Search {
     query: String,
-    options: Option<(Files, i32)>,
+    options: Option<(Files, i32, bool)>,
+    today: Option<Date>,
     rows: Vec<Row>,
+    alphabet: Option<Alphabet>,
+    pub(crate) pin_slots: Option<Arc<[usize]>>,
+    folder_rows: Option<Vec<usize>>,
+    list_height: f32,
+    highlighted: Option<usize>,
+}
+
+// Only catalogue indices survive between frames. Appending a browsed executable
+// can break alphabetical order, but launch and menu actions must keep their IDs.
+struct Alphabet {
+    indices: Vec<usize>,
+    sections: Vec<Section>,
+}
+
+struct Section {
+    label: char,
+    first: usize,
+    top: f32,
+}
+
+fn initial(name: &str) -> char {
+    name.trim_start()
+        .chars()
+        .next()
+        .filter(|c| c.is_alphabetic())
+        .and_then(|c| c.to_uppercase().next())
+        .unwrap_or('#')
+}
+
+impl Alphabet {
+    fn new(apps: &[String]) -> Self {
+        let mut indices: Vec<_> = (0..apps.len()).collect();
+        let folded = |i: usize| apps[i].trim_start().chars().flat_map(char::to_lowercase);
+        indices.sort_unstable_by(|&a, &b| {
+            initial(&apps[a])
+                .cmp(&initial(&apps[b]))
+                .then_with(|| folded(a).cmp(folded(b)))
+                .then_with(|| a.cmp(&b))
+        });
+        let mut sections = Vec::<Section>::new();
+        for (i, &index) in indices.iter().enumerate() {
+            let letter = initial(&apps[index]);
+            if sections.last().is_none_or(|prior| prior.label != letter) {
+                sections.push(Section {
+                    label: letter,
+                    first: i,
+                    top: sections.len() as f32 * LETTER + i as f32 * ENTRY,
+                });
+            }
+        }
+        Self { indices, sections }
+    }
+
+    fn top(&self, index: usize) -> f32 {
+        let headers = self.sections.partition_point(|s| s.first <= index);
+        index as f32 * ENTRY + headers as f32 * LETTER
+    }
 }
 
 impl Search {
@@ -194,22 +333,140 @@ impl Search {
 
 // Desktop::set_apps discards the indices even if the replacement has the same length.
 pub(crate) fn prepare_search(d: &mut Desktop) {
+    if !d.start_page.root() {
+        folders::prepare(d);
+        return;
+    }
     let query = d.query.trim();
     if query.is_empty() {
-        d.start_search = Search::default();
+        if d.cfg.text("startView") == "List" && d.cfg.enabled("allApps") && !d.apps.is_empty() {
+            if d.start_search.alphabet.is_none() {
+                d.start_search = Search {
+                    alphabet: Some(Alphabet::new(&d.apps)),
+                    ..Default::default()
+                };
+            }
+        } else if d.start_search.alphabet.is_some() || d.start_search.options.is_some() {
+            d.start_search = Search::default();
+        }
+        if d.cfg.enabled("showPinned") && d.start_search.pin_slots.is_none() {
+            d.start_search.pin_slots = Some(folders::slots(d).into());
+        }
         return;
     }
-    let options = (Files::for_start(d), d.cfg.number("focus"));
+    let options = (Files::for_start(d), d.cfg.number("focus"), d.overlay);
+    let today = Date::new(d.time.year, d.time.month, d.time.day);
     let cache = &mut d.start_search;
-    if cache.query == query && cache.options == Some(options) {
+    cache.alphabet = None;
+    cache.highlighted = None;
+    if cache.query == query && cache.options == Some(options) && cache.today == today {
         return;
     }
+    cache.today = today;
     query.clone_into(&mut cache.query);
     cache.options = Some(options);
     cache.rows.clear();
-    cache
-        .rows
-        .extend(search(&query.to_lowercase(), &d.apps, options.0, options.1));
+    let lower = query.to_lowercase();
+    if let Some(answer) = today.and_then(|date| date_answer(&lower, date)) {
+        let command = format!("answer:{answer}");
+        cache.rows.push(Row::action(answer, command));
+    }
+    let aliases = if d.overlay && !d.apps.is_empty() {
+        glass_platform::catalog::executable_matches(query, &d.apps)
+    } else {
+        Vec::new()
+    };
+    cache.rows.extend(aliases.iter().copied().map(Row::Program));
+    if d.overlay && lower.len() >= 2 {
+        cache.rows.extend(
+            super::menu::START_TOOLS
+                .iter()
+                .filter(|(name, _, _)| {
+                    matches_query(name, &lower) && d.apps.position(name).is_none()
+                })
+                .map(|&(name, _, cmd)| Row::action(name.into(), cmd.into())),
+        );
+    }
+    cache.rows.extend(
+        search(&lower, &d.apps, options.0, options.1)
+            .filter(|row| !matches!(row, Row::Program(i) if aliases.binary_search(i).is_ok())),
+    );
+}
+
+pub(crate) fn app_menu(d: &mut Desktop) -> bool {
+    prepare_search(d);
+    let Some(&Row::Program(index)) = d.start_search.rows.get(d.selected) else {
+        return false;
+    };
+    open_app_menu(d, index)
+}
+
+fn open_app_menu(d: &mut Desktop, index: usize) -> bool {
+    let key = format!("launch:{index}");
+    let mut hits = d
+        .actions
+        .iter()
+        .skip(d.focus_base)
+        .filter(|hit| hit.action == key);
+    // Search also has an Open button. In the list, pinned copies come first.
+    let target = if d.start_search.alphabet.is_some() {
+        hits.next_back()
+    } else {
+        hits.next()
+    };
+    let Some(anchor) = target.map(|hit| hit.rect) else {
+        return false;
+    };
+    d.menu_scroll = 0.;
+    d.focus = None;
+    d.menu = Some((key, anchor.x + anchor.width, anchor.y));
+    true
+}
+
+pub(crate) fn navigate_list(d: &mut Desktop, key: Key) -> bool {
+    if !d.start_page.root() {
+        return folders::navigate(d, key);
+    }
+    if !d.query.trim().is_empty() || !matches!(key, Key::Up | Key::Down | Key::Enter | Key::Right) {
+        return false;
+    }
+    prepare_search(d);
+    let Some(alphabet) = &d.start_search.alphabet else {
+        return false;
+    };
+    let current = d.start_search.highlighted;
+    if matches!(key, Key::Enter | Key::Right) {
+        let Some(i) = current else { return false };
+        let index = alphabet.indices[i];
+        if key == Key::Right {
+            return open_app_menu(d, index);
+        }
+        d.command(&format!("launch:{index}"));
+        return true;
+    }
+    let last = alphabet.indices.len() - 1;
+    let selected = match (current, key) {
+        (Some(i), Key::Up) => i.saturating_sub(1),
+        (Some(i), _) => (i + 1).min(last),
+        (None, Key::Up) => last,
+        _ => 0,
+    };
+    let mut top = alphabet.top(selected);
+    List::new(d).layout(list_screen(d, d.size.0), |title, offset, _, _, _| {
+        if title == "All apps" {
+            top += offset + CAPTION;
+        }
+    });
+    let viewport = d.start_search.list_height.max(ENTRY);
+    let min = (top + ENTRY - viewport).max(0.);
+    let max = if selected == 0 {
+        min
+    } else {
+        (top - LETTER).max(min)
+    };
+    d.scroll = d.scroll.clamp(min, max);
+    d.start_search.highlighted = Some(selected);
+    true
 }
 
 fn indices(apps: &crate::desktop::AppNames, names: &[String], limit: usize) -> Vec<usize> {
@@ -232,15 +489,23 @@ fn columns(screen: f32) -> usize {
 }
 
 struct List {
-    pinned: Vec<usize>,
+    pinned: Arc<[usize]>,
     recent: Vec<usize>,
     all: usize,
+    alphabet_height: Option<f32>,
 }
 
 impl List {
     fn new(d: &Desktop) -> Self {
         Self {
-            pinned: indices(&d.apps, &d.pins.start, d.pins.start.len()),
+            pinned: if d.cfg.enabled("showPinned") {
+                d.start_search
+                    .pin_slots
+                    .clone()
+                    .unwrap_or_else(|| folders::slots(d).into())
+            } else {
+                Arc::default()
+            },
             recent: indices(
                 &d.apps,
                 &d.pins.recent,
@@ -251,6 +516,11 @@ impl List {
             } else {
                 0
             },
+            alphabet_height: d
+                .start_search
+                .alphabet
+                .as_ref()
+                .map(|a| a.top(a.indices.len())),
         }
     }
 
@@ -262,7 +532,7 @@ impl List {
     ) -> f32 {
         let mut height = 0.;
         for (title, count, indices) in [
-            ("Pinned", self.pinned.len(), self.pinned.as_slice()),
+            ("Pinned", self.pinned.len(), self.pinned.as_ref()),
             ("Recent", self.recent.len(), self.recent.as_slice()),
             ("All apps", self.all, &[][..]),
         ] {
@@ -273,13 +543,18 @@ impl List {
             let recent = title == "Recent";
             let cols = if recent { 2 } else { columns(screen) };
             section(title, height, count, cols, indices);
+            if title == "All apps"
+                && let Some(full_height) = self.alphabet_height
+            {
+                height += CAPTION + full_height;
+                continue;
+            }
             let rows = count.div_ceil(cols) as f32;
-            height += 18.36
-                + 8.
+            height += CAPTION
                 + if recent {
                     rows * (ROW + 3.) - 3.
                 } else {
-                    rows * 89.
+                    rows * TILE
                 };
         }
         height
@@ -287,17 +562,60 @@ impl List {
 }
 
 fn nominal_width(d: &Desktop) -> f32 {
-    if d.query.is_empty() { 640. } else { 800. }
+    let search = d.start_page.root() && !d.query.trim().is_empty();
+    match d.cfg.text("startSize") {
+        "Compact" => {
+            if search {
+                680.
+            } else {
+                496.
+            }
+        }
+        "Large" => {
+            if search {
+                920.
+            } else {
+                784.
+            }
+        }
+        _ => {
+            if search {
+                800.
+            } else {
+                640.
+            }
+        }
+    }
+}
+
+fn list_screen(d: &Desktop, screen: f32) -> f32 {
+    if d.cfg.text("startSize") == "Compact" {
+        screen.min(680.)
+    } else {
+        screen
+    }
+}
+
+fn height_limits(d: &Desktop) -> (f32, f32) {
+    match d.cfg.text("startSize") {
+        "Compact" => (390., 310.),
+        "Large" => (675., 510.),
+        _ => (535., RESULTS),
+    }
 }
 
 pub fn size(d: &Desktop, screen: f32) -> (f32, f32) {
     let query = d.query.trim();
-    let height = if query.is_empty() {
-        List::new(d).layout(screen, |_, _, _, _, _| {}).min(535.)
+    let height = if !d.start_page.root() {
+        folders::height(d)
+    } else if query.is_empty() {
+        List::new(d)
+            .layout(list_screen(d, screen), |_, _, _, _, _| {})
+            .min(height_limits(d).0)
     } else if d.start_search.rows.is_empty() {
         78.
     } else {
-        RESULTS
+        height_limits(d).1
     };
     (nominal_width(d), (CHROME + height).ceil())
 }
@@ -313,13 +631,17 @@ pub fn scroll_to_selected(d: &Desktop) -> f32 {
         Some(anchor) if d.cfg.enabled("floating") => 36. + anchor.height,
         Some(_) => 20.,
     };
-    let height = RESULTS.min(super::page_height(d, nominal_width(d), margin) - CHROME);
+    let height = height_limits(d)
+        .1
+        .min(super::page_height(d, nominal_width(d), margin) - CHROME);
     reveal(d.selected, height, d.scroll)
 }
 
 fn field(d: &Desktop, v: &mut View, r: Rect) {
     let empty = d.query.is_empty();
-    let hint = if d.cfg.enabled("files") {
+    let hint = if let Some(hint) = d.start_page.hint() {
+        hint
+    } else if d.cfg.enabled("files") {
         "Search apps, files and settings"
     } else {
         "Search apps and settings"
@@ -334,7 +656,14 @@ fn field(d: &Desktop, v: &mut View, r: Rect) {
     }
     v.icon(
         r.at(13., 0., 17., r.height),
-        '\u{E721}',
+        if matches!(
+            d.start_page,
+            folders::Page::New(_) | folders::Page::Rename(_)
+        ) {
+            '\u{E70F}'
+        } else {
+            '\u{E721}'
+        },
         17.,
         v.accent_text(),
     );
@@ -346,7 +675,7 @@ fn field(d: &Desktop, v: &mut View, r: Rect) {
     }
 }
 
-fn app_tile(v: &mut View, tile: Rect, clip: Rect, section: &str, index: usize, name: &str) {
+fn app_tile(d: &Desktop, v: &mut View, tile: Rect, clip: Rect, section: &str, index: usize) {
     let key = format!("{section}:{index}");
     let over = v.over(tile.intersection(clip));
     let hover = v.fade(&key, over);
@@ -361,7 +690,21 @@ fn app_tile(v: &mut View, tile: Rect, clip: Rect, section: &str, index: usize, n
     let side = 37. * r.height / tile.height;
     let top = (r.height - side - 23.) / 2.;
     let icon = r.at((r.width - side) / 2., top - 3. * lift, side, side);
-    v.app_icon(icon, -(index as isize) - 1, name);
+    let (name, action) = if section == "Pinned" {
+        if over {
+            folders::drop_hint(d, v, tile, index);
+        }
+        let name = folders::pin_icon(d, v, icon, index);
+        let action = format!("startPin:{index}");
+        if v.collect_access {
+            v.labels.insert(action.clone(), format!("Open {name}"));
+        }
+        (name, action)
+    } else {
+        let name = d.apps[index].as_str();
+        v.app_icon(icon, -(index as isize) - 1, name);
+        (name, format!("launch:{index}"))
+    };
     v.center(
         r.at(4., top + side + 7., r.width - 8., 16.),
         name,
@@ -369,23 +712,17 @@ fn app_tile(v: &mut View, tile: Rect, clip: Rect, section: &str, index: usize, n
         v.ink,
         false,
     );
-    v.button_hit(tile, format!("launch:{index}"), 13.);
+    v.button_hit(tile, action, 13.);
 }
 
 fn recent(d: &Desktop, v: &mut View, tile: Rect, index: usize) {
     let name = &d.apps[index];
-    let title = d
-        .windows
-        .iter()
-        .find(|w| w.app.eq_ignore_ascii_case(name))
-        .map_or(name.as_str(), |w| w.title.as_str());
+    let window = d.windows.iter().find(|w| w.matches_app(name));
+    let title = window.map_or(name.as_str(), |w| w.title.as_str());
+    let icon = window.map_or_else(|| (-(index as isize) - 1).into(), |w| d.apps.window_icon(w));
     let cmd = format!("launch:{index}");
     let r = v.button_face(tile, &cmd, false);
-    v.app_icon(
-        r.at(10., (r.height - 26.) / 2., 26., 26.),
-        -(index as isize) - 1,
-        name,
-    );
+    v.app_icon(r.at(10., (r.height - 26.) / 2., 26., 26.), icon, name);
     v.text(r.at(47., 8., r.width - 57., 18.), name, 13., v.ink, false);
     v.text(
         r.at(47., 26., r.width - 57., 16.),
@@ -398,38 +735,107 @@ fn recent(d: &Desktop, v: &mut View, tile: Rect, index: usize) {
 }
 
 fn app_list(d: &Desktop, v: &mut View, body: Rect, list: &List) {
-    list.layout(d.size.0, |title, top, count, cols, indices| {
-        let y = top - d.scroll;
-        v.text(
-            body.at(6., y, body.width - 12., 18.36),
-            title,
-            13.5,
-            v.ink,
-            true,
-        );
-        let is_recent = title == "Recent";
-        let gap = if is_recent { 3. } else { 0. };
-        let w = (body.width - gap * (cols - 1) as f32) / cols as f32;
-        let h = if is_recent { ROW } else { 89. };
-        let first_row = ((-y - 26.36) / (h + gap)).floor().max(0.) as usize;
-        for i in first_row * cols..count {
-            let tile = body.at(
-                (i % cols) as f32 * (w + gap),
-                y + 26.36 + (i / cols) as f32 * (h + gap),
-                w,
-                h,
+    list.layout(
+        list_screen(d, d.size.0),
+        |title, top, count, cols, indices| {
+            let y = top - d.scroll;
+            v.text(
+                body.at(6., y, body.width - 12., 18.36),
+                title,
+                13.5,
+                v.ink,
+                true,
             );
-            if tile.y >= body.y + body.height {
-                break;
+            if title == "All apps"
+                && let Some(alphabet) = &d.start_search.alphabet
+            {
+                alphabetical_rows(d, v, body, y + CAPTION, alphabet);
+                return;
             }
-            let index = indices.get(i).copied().unwrap_or(i);
-            if is_recent {
-                recent(d, v, tile, index);
-            } else {
-                app_tile(v, tile, body, title, index, &d.apps[index]);
+            let is_recent = title == "Recent";
+            let gap = if is_recent { 3. } else { 0. };
+            let w = (body.width - gap * (cols - 1) as f32) / cols as f32;
+            let h = if is_recent { ROW } else { TILE };
+            let first_row = ((-y - CAPTION) / (h + gap)).floor().max(0.) as usize;
+            for i in first_row * cols..count {
+                let tile = body.at(
+                    (i % cols) as f32 * (w + gap),
+                    y + CAPTION + (i / cols) as f32 * (h + gap),
+                    w,
+                    h,
+                );
+                if tile.y >= body.y + body.height {
+                    break;
+                }
+                let index = indices.get(i).copied().unwrap_or(i);
+                if is_recent {
+                    recent(d, v, tile, index);
+                } else {
+                    app_tile(d, v, tile, body, title, index);
+                }
             }
+        },
+    );
+}
+
+fn alphabetical_rows(d: &Desktop, v: &mut View, body: Rect, offset: f32, alphabet: &Alphabet) {
+    let sections = &alphabet.sections;
+    // Locate the visible letter without walking earlier sections or app rows.
+    let low = sections.partition_point(|s| s.top < -offset);
+    for group in low.saturating_sub(1)..sections.len() {
+        let Section { label, first, top } = sections[group];
+        let y = offset + top;
+        if y >= body.height {
+            break;
         }
-    });
+        if y + LETTER > 0. {
+            v.center(
+                body.at(9., y, 29., LETTER),
+                label.to_string(),
+                13.,
+                v.accent_text(),
+                true,
+            );
+            v.rect(
+                body.at(48., y + 14., (body.width - 56.).max(0.), 1.),
+                0.,
+                v.ink,
+                0.1,
+            );
+        }
+        let rows_top = y + LETTER;
+        let end = sections
+            .get(group + 1)
+            .map_or(alphabet.indices.len(), |s| s.first);
+        let skip = (-rows_top / ENTRY).floor().max(0.) as usize;
+        for i in first + skip..end {
+            let y = rows_top + (i - first) as f32 * ENTRY;
+            if y >= body.height {
+                return;
+            }
+            let index = alphabet.indices[i];
+            result_row(
+                v,
+                body.at(0., y, body.width, ENTRY),
+                &d.apps[index],
+                Row::Program(index).command(),
+                d.start_search.highlighted == Some(i),
+            );
+        }
+    }
+}
+
+fn result_row(v: &mut View, row: Rect, name: &str, action: Cow<'_, str>, selected: bool) {
+    let r = v.button_face(row, &action, selected);
+    result_icon(v, r.at(10., (r.height - 27.) / 2., 27., 27.), name, &action);
+    v.text(
+        r.at(48., 0., (r.width - 58.).max(0.), r.height),
+        name,
+        13.,
+        v.ink,
+        false,
+    );
+    v.button_hit(row, action, 10.);
 }
 
 fn app_index(cmd: &str) -> Option<usize> {
@@ -507,7 +913,17 @@ fn detail(d: &Desktop, v: &mut View, card: Rect, title: &str, cmd: &str) {
     );
     let inset = if card.width < 185. { 4. } else { 16. };
     let row = card.at(inset, top + header, card.width - 2. * inset, 38.);
-    option(v, row, "Open", cmd, '\u{E76C}');
+    if cmd.starts_with("answer:") {
+        option(
+            v,
+            row,
+            "Copy result",
+            &cmd.replacen("answer:", "copyAnswer:", 1),
+            '\u{E8C8}',
+        );
+    } else {
+        option(v, row, "Open", cmd, '\u{E76C}');
+    }
     if let Some(index) = app {
         for (i, (action, label, pins)) in [
             ("pinStart", "Start", &d.pins.start),
@@ -573,16 +989,7 @@ fn search_list(d: &mut Desktop, v: &mut View, body: Rect) {
         }
         let name = item.title(&d.apps);
         let action = item.command();
-        let r = v.button_face(row, &action, i == d.selected);
-        result_icon(v, r.at(10., (r.height - 27.) / 2., 27., 27.), name, &action);
-        v.text(
-            r.at(48., 0., r.width - 58., r.height),
-            name,
-            13.,
-            v.ink,
-            false,
-        );
-        v.button_hit(row, action, 10.);
+        result_row(v, row, name, action, i == d.selected);
     }
     scrollbar(v, list, d.scroll, d.max_scroll);
     let card = body.at(w + 14., 0., body.width - w - 14., body.height);
@@ -650,12 +1057,17 @@ fn footer(d: &Desktop, v: &mut View, body: Rect) {
 }
 
 pub fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
+    if !d.start_page.root() {
+        folders::draw(d, v, r.inset(18.));
+        return;
+    }
     let body = r.inset(18.);
     field(d, v, body.at(0., 0., body.width, 48.));
     let list = body.at(0., 60., body.width, r.height - CHROME);
     if d.query.trim().is_empty() {
+        d.start_search.list_height = list.height;
         let apps = List::new(d);
-        let height = apps.layout(d.size.0, |_, _, _, _, _| {});
+        let height = apps.layout(list_screen(d, d.size.0), |_, _, _, _, _| {});
         d.max_scroll = (height - list.height).max(0.);
         d.scroll = d.scroll.clamp(0., d.max_scroll);
         v.clip(Some(list));
@@ -702,6 +1114,29 @@ mod tests {
     }
 
     #[test]
+    fn date_search_handles_leap_days_and_never_evaluates_commands() {
+        let today = Date::new(2024, 2, 28).unwrap();
+        for (query, expected) in [
+            ("today + 1", "Thursday 29 February 2024"),
+            ("today+2", "Friday 1 March 2024"),
+            ("today - 28", "Wednesday 31 January 2024"),
+            ("2025-02-28 - today", "366 days"),
+            ("2024-02-27-today", "-1 day"),
+        ] {
+            assert_eq!(date_answer(query, today).as_deref(), Some(expected));
+        }
+        for invalid in [
+            "2025-02-29 - today",
+            "today +-2",
+            "today+99999999",
+            "today +",
+            "today + 1 && exit",
+        ] {
+            assert_eq!(date_answer(invalid, today), None);
+        }
+    }
+
+    #[test]
     fn terminal_aliases_select_an_existing_entry_without_parsing_commands() {
         let apps = [
             "Other".into(),
@@ -728,6 +1163,23 @@ mod tests {
         assert_eq!(found.next().unwrap().command(), "home:timer:3");
         assert_eq!(found.next().unwrap().command(), "launch:0");
         assert_eq!(timer("timer 0", 30).unwrap().command(), "home:timer:30");
+        for (duration, minutes) in [
+            ("1:30", 90),
+            ("1:30:00", 90),
+            ("1.5h", 90),
+            ("1h 30m", 90),
+            ("1h30", 90),
+            ("2h", 120),
+            (".5h", 30),
+            ("45m", 45),
+        ] {
+            assert_eq!(timer_minutes(duration), Some(minutes));
+        }
+        for bad in [
+            "30s", "1:75", "1h60", "1:5", "123h", ".0001h", "1hm", "1h+5",
+        ] {
+            assert_eq!(timer_minutes(bad), None);
+        }
         for query in ["timer +2", "timer ", "timer  1", "timer 1234"] {
             assert!(timer(query, 25).is_none());
         }
@@ -852,11 +1304,111 @@ mod tests {
     }
 
     #[test]
+    fn alphabetical_sections_keep_launcher_indices_and_group_symbols() {
+        let apps = [
+            "Zoo",
+            "access",
+            "Änderung",
+            "3D",
+            "Apple",
+            "地图",
+            " ACCESS",
+        ]
+        .map(str::to_owned);
+        let a = Alphabet::new(&apps);
+        assert_eq!(a.indices, [3, 1, 6, 4, 0, 2, 5]);
+        assert_eq!(
+            a.sections.iter().map(|s| s.label).collect::<String>(),
+            "#AZÄ地"
+        );
+        for group in &a.sections {
+            assert_eq!(a.top(group.first), group.top + LETTER);
+        }
+        assert_eq!(a.top(a.indices.len()), 7. * ENTRY + 5. * LETTER);
+    }
+
+    #[test]
+    fn list_view_respects_section_options_and_invalidates_cached_ids() {
+        let mut d = Desktop::new();
+        d.overlay = false;
+        d.open("start");
+        d.set_apps(vec!["Beta".into(), "Alpha".into()]);
+        d.pins.start = vec!["Beta".into()];
+        d.pins.recent = vec!["Alpha".into()];
+        assert_eq!(nominal_width(&d), 640.);
+        assert!(!navigate_list(&mut d, Key::Down));
+        d.cfg.set_text("startView", "List");
+        prepare_search(&mut d);
+        let list = List::new(&d);
+        assert_eq!(list.pinned.as_ref(), [0]);
+        assert_eq!(list.recent, [1]);
+        d.cfg.toggle("showPinned");
+        assert!(List::new(&d).pinned.is_empty());
+        assert_eq!(d.pins.start, ["Beta"]);
+        assert!(navigate_list(&mut d, Key::Down));
+        let a = d.start_search.alphabet.as_ref().unwrap();
+        assert_eq!(a.indices[d.start_search.highlighted.unwrap()], 1);
+        d.set_apps(vec!["Alpha".into(), "Beta".into()]);
+        prepare_search(&mut d);
+        assert_eq!(d.start_search.alphabet.as_ref().unwrap().indices, [0, 1]);
+        assert!(d.start_search.highlighted.is_none());
+        d.query = "beta".into();
+        prepare_search(&mut d);
+        assert_eq!(d.start_search.command(0).as_deref(), Some("launch:1"));
+        assert!(d.start_search.alphabet.is_none());
+        d.query.clear();
+        d.cfg.toggle("allApps");
+        assert!(!navigate_list(&mut d, Key::Down));
+        assert!(d.start_search.alphabet.is_none());
+        for (name, width) in [("Compact", 496.), ("Standard", 640.), ("Large", 784.)] {
+            d.cfg.set_text("startSize", name);
+            assert_eq!(nominal_width(&d), width);
+        }
+    }
+
+    #[test]
+    #[ignore = "offscreen Start list with synthetic catalogue and Windows text metrics"]
+    fn trial_start_list_clips_visible_apps_and_keyboard_targets_the_right_catalogue_id() {
+        let mut d = Desktop::new();
+        d.overlay = false;
+        d.open("start");
+        d.cfg.set_text("startView", "List");
+        d.cfg.set_text("startSize", "Compact");
+        d.set_apps((0..1000).rev().map(|i| format!("Program {i:04}")).collect());
+        d.size = (480., 650.);
+        let render =
+            |d: &mut Desktop| {
+                prepare_search(d);
+                let bounds = Rect::new(0., 0., 360., 480.);
+                let mut v = View::new(360., 480., (-1., -1.), false);
+                v.layer("start", bounds);
+                draw(d, &mut v, bounds);
+                let apps: Vec<_> = v
+                    .hits
+                    .iter()
+                    .filter(|h| h.action.starts_with("launch:"))
+                    .collect();
+                assert!(apps.len() < 12);
+                assert!(apps.iter().all(
+                    |h| h.rect.y >= 78. && h.rect.y + h.rect.height <= 480. - FOOT - 18. + 0.01
+                ));
+                d.actions = v.hits;
+            };
+        render(&mut d);
+        assert!(d.actions.iter().any(|h| h.action == "launch:999"));
+        assert!(navigate_list(&mut d, Key::Up));
+        render(&mut d);
+        assert!(navigate_list(&mut d, Key::Right));
+        assert_eq!(d.menu.as_ref().unwrap().0, "launch:0");
+    }
+
+    #[test]
     fn narrow_layout_wraps_tiles_and_arrows_scroll_only_when_needed() {
         let list = List {
-            pinned: vec![],
+            pinned: Arc::default(),
             recent: vec![],
             all: 6,
+            alphabet_height: None,
         };
         let height = |screen| list.layout(screen, |_, _, _, _, _| {});
         assert!((height(680.) - height(681.) - 89.).abs() < 0.001);

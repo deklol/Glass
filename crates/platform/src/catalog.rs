@@ -8,7 +8,7 @@ pub use actions::{ProgramAction, ProgramRequests, ProgramTarget};
 pub use art::Discovery;
 pub(crate) use art::{discard_unused, package_image, take_prepared};
 pub(crate) use media::prepare_media_icon;
-pub use media::resolve_media_icon;
+pub use media::{display_name, resolve_media_icon};
 use serde_json::{Value, json};
 use std::{
     cmp::Ordering,
@@ -147,6 +147,11 @@ struct Catalog {
     by_identity: Vec<usize>,
 }
 
+pub(crate) enum PackageId {
+    App(String),
+    Family(String),
+}
+
 impl Deref for Catalog {
     type Target = [Entry];
 
@@ -197,6 +202,24 @@ impl Catalog {
             .copied()
             .or_else(|| self.iter().position(|e| e.name.eq_ignore_ascii_case(stem)))?;
         Some(-1 - index as isize)
+    }
+
+    // A process may have package identity without an application ID. A
+    // family identifies artwork only if it contains a single catalogue app.
+    fn package_icon(&self, identity: &PackageId) -> Option<isize> {
+        let mut matches = self.iter().enumerate().filter(|(_, entry)| {
+            let Target::Package(id, _) = &entry.target else {
+                return false;
+            };
+            match identity {
+                PackageId::App(app) => id.eq_ignore_ascii_case(app),
+                PackageId::Family(name) => id
+                    .split_once('!')
+                    .is_some_and(|(family, _)| family.eq_ignore_ascii_case(name)),
+            }
+        });
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(-1 - index as isize)
     }
 }
 
@@ -562,6 +585,15 @@ fn scan(saved: &Value, skipped: &mut usize) -> Vec<Entry> {
         crate::diagnostics::record("catalog.registered_unavailable", i64::from(error.code().0));
     }
     *skipped = restore(&mut entries, saved, inspect);
+    // Keep existing pins and explicit selections ahead of desktop shortcuts
+    // with the same label. Never recurse into desktop folders or cloud links.
+    for folder in [FOLDERID_Desktop, FOLDERID_PublicDesktop] {
+        if let Some(root) = known_folder(&folder)
+            && files::local_directory(&root).is_ok()
+        {
+            collect(&root, 1, &mut entries);
+        }
+    }
     entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
     entries.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
     entries
@@ -570,6 +602,36 @@ fn scan(saved: &Value, skipped: &mut usize) -> Vec<Entry> {
 /// Discover once on the worker. User additions only append to the index.
 pub fn discover(saved: &Value) -> (Vec<String>, usize) {
     discover_with(saved, |_| {})
+}
+
+/// Search only validated catalogue entries. The query never becomes a path
+/// or process argument. Acquire one read guard per query, never one per row.
+pub fn executable_matches(query: &str, names: &[String]) -> Vec<usize> {
+    if query.is_empty() || query.contains(['/', '\\', ':']) {
+        return Vec::new();
+    }
+    let Some(apps) = APPS.get().and_then(|apps| apps.try_read().ok()) else {
+        return Vec::new();
+    };
+    match_programs(&apps, names, query)
+}
+
+fn match_programs(entries: &[Entry], names: &[String], query: &str) -> Vec<usize> {
+    entries
+        .iter()
+        .zip(names)
+        .enumerate()
+        .filter_map(|(index, (entry, name))| {
+            let path = &entry.program()?.path;
+            let matches = |value: Option<&OsStr>| {
+                value
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(query))
+            };
+            (entry.name == *name && (matches(path.file_stem()) || matches(path.file_name())))
+                .then_some(index)
+        })
+        .collect()
 }
 
 fn discover_with(saved: &Value, prepare: impl FnOnce(&[String])) -> (Vec<String>, usize) {
@@ -606,6 +668,10 @@ pub(crate) fn window_app(path: &str, package: Option<&str>) -> Option<(String, i
 
 pub(crate) fn program_icon(path: &str) -> Option<isize> {
     APPS.get()?.try_read().ok()?.program_icon(path)
+}
+
+pub(crate) fn package_icon(identity: &PackageId) -> Option<isize> {
+    APPS.get()?.try_read().ok()?.package_icon(identity)
 }
 
 /// Called after an explicit selection on the picker STA. A conflicting label
@@ -865,6 +931,21 @@ mod tests {
     }
 
     #[test]
+    fn executable_search_preserves_identity_and_never_parses_commands() {
+        let mut program = entry("editor", 1);
+        program.name = "Text Editor".into();
+        let entries = [program];
+        let names = ["Text Editor".to_owned()];
+        for name in ["Editor", "EDITOR.EXE"] {
+            assert_eq!(match_programs(&entries, &names, name), [0]);
+        }
+        for name in ["edit", "editor.exe /admin", r"C:\Programs\editor.exe"] {
+            assert!(match_programs(&entries, &names, name).is_empty());
+        }
+        assert!(match_programs(&entries, &["Other".into()], "editor").is_empty());
+    }
+
+    #[test]
     fn media_sources_resolve_by_identity_before_friendly_name() {
         let spotify = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify";
         let package = |name: &str, id: &str| Entry {
@@ -996,6 +1077,19 @@ mod tests {
         );
         assert_eq!(apps.installed_app(image, None), Some(("CalculatorApp", -1)));
         assert_eq!(apps.installed_app(image, Some("Other!App")), None);
+        let family = PackageId::Family("Microsoft.WindowsCalculator_8wekyb3d8bbwe".into());
+        assert_eq!(apps.package_icon(&family), Some(-2));
+        let lower = id.to_ascii_lowercase();
+        assert_eq!(apps.installed_app(image, Some(&lower)), None);
+        assert_eq!(apps.package_icon(&PackageId::App(lower)), Some(-2));
+        let other = Entry {
+            name: "Converter".into(),
+            target: Target::Package(id.replace("!App", "!Converter"), None),
+            icon: None,
+        };
+        let multiple = Catalog::new(vec![apps[1].clone(), other]);
+        assert_eq!(multiple.package_icon(&family), None);
+        assert_eq!(multiple.package_icon(&PackageId::App(id.into())), Some(-1));
     }
 
     #[test]

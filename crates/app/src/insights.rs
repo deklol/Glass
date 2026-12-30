@@ -1,5 +1,6 @@
 //! Small, user-requested readings. Painting the bar never starts a network request.
 mod fetch;
+mod forecast;
 
 use crate::{desktop::Desktop, settings::Settings};
 use fetch::{Activity, Weather};
@@ -120,6 +121,20 @@ pub(crate) struct Insights {
 }
 
 impl Insights {
+    pub fn weather_height(&self, width: f32) -> f32 {
+        186. + self
+            .weather
+            .reading
+            .as_ref()
+            .map_or(0., |(_, w)| w.outlook.height(width))
+    }
+
+    pub fn select_forecast(&mut self, arg: &str) {
+        if let Some((_, weather)) = &mut self.weather.reading {
+            weather.outlook.select(arg);
+        }
+    }
+
     pub fn refresh(&mut self, cfg: &Settings, id: &str) -> Reading<()> {
         match id {
             "weather" if cfg.text("themeCity").trim().is_empty() => {
@@ -138,6 +153,7 @@ impl Insights {
         }
     }
 
+    // Only explicit refresh starts these jobs. Temporary hiding must not discard the result.
     pub fn poll(&mut self, cfg: &Settings, panel: &str) -> bool {
         let weather = !self.weather.key.is_empty()
             && self.weather.poll(
@@ -154,13 +170,17 @@ impl Insights {
 }
 
 const BOLT: char = '\u{e945}';
-fn temperature(cfg: &Settings, weather: &Weather) -> String {
-    let c = weather.temperature;
+fn degrees(cfg: &Settings, c: f32) -> (f32, char) {
     if cfg.text("temp") == "°F" {
-        format!("{:.0}°F", c.mul_add(1.8, 32.))
+        (c.mul_add(1.8, 32.), 'F')
     } else {
-        format!("{c:.0}°C")
+        (c, 'C')
     }
+}
+
+fn temperature(cfg: &Settings, weather: &Weather) -> String {
+    let (value, unit) = degrees(cfg, weather.temperature);
+    format!("{value:.0}°{unit}")
 }
 
 fn quota(cfg: &Settings, used: u8) -> u8 {
@@ -270,17 +290,14 @@ pub fn details(d: &Desktop, v: &mut View, area: Rect, id: &str) {
                     true,
                 );
                 line(v, 48., &format!("Wind {:.0} km/h", data.wind), false);
+                data.outlook
+                    .draw(v, area.at(0., 76., w, data.outlook.height(w)), cfg);
             } else {
-                line(v, 0., "Local weather", true);
-                line(v, 24., "Choose a town, then refresh to share it", false);
-                line(v, 46., "with Open-Meteo for a forecast.", false);
+                line(v, 0., "Seven-day forecast", true);
+                line(v, 24., "Set a town in Settings. Refresh", false);
+                line(v, 46., "shares it with Open-Meteo.", false);
             }
-            line(
-                v,
-                75.,
-                "Weather by Open-Meteo · Locations by GeoNames",
-                false,
-            );
+            line(v, area.height - 96., "Open-Meteo · GeoNames", false);
             source.status()
         }
         "github" => {
@@ -405,6 +422,7 @@ mod tests {
             temperature: 10.,
             wind: 0.,
             condition: "",
+            outlook: Default::default(),
         };
         assert_eq!(temperature(&cfg, &weather), "10°C");
         cfg.set_text("temp", "°F");

@@ -1,5 +1,5 @@
-//! A pill describes text, local readings and a built-in destination. It never runs code.
-use crate::{bar, desktop::Desktop, widgets::calendar::Date};
+//! Declarative pills and optional native panels. External data is always literal.
+use crate::{bar, desktop::Desktop};
 use glass_platform::{
     pill_feed::{Snapshot, valid_label},
     sources::{LocalTime, MeterDemand, Stats},
@@ -27,6 +27,16 @@ pub(crate) struct Pill {
     width: Option<u16>,
     icon: Option<Icon>,
     colour: Option<String>,
+    open: Option<Panel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rows: Vec<Reading>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reading {
+    label: String,
+    value: Line,
     open: Option<Panel>,
 }
 
@@ -56,6 +66,26 @@ enum Panel {
     Memory,
     Disk,
     Network,
+    Player,
+    Mixer,
+}
+
+impl Panel {
+    fn action(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Start => "start",
+            Self::Quick => "quick",
+            Self::Pills => "settings:Pills",
+            Self::Hardware => "hardware",
+            Self::Cpu => "widget:cpu",
+            Self::Memory => "widget:memory",
+            Self::Disk => "widget:disk",
+            Self::Network => "widget:network",
+            Self::Player => "player",
+            Self::Mixer => "quick:Mixer",
+        }
+    }
 }
 
 impl Pill {
@@ -84,6 +114,16 @@ impl Pill {
         if self.width.is_some_and(|w| !(64..=280).contains(&w)) {
             return Err("Set the content width between 64 and 280.");
         }
+        if self.rows.len() > 8 || (!self.rows.is_empty() && self.open.is_some()) {
+            return Err("Use up to eight panel rows or one destination.");
+        }
+        if self
+            .rows
+            .iter()
+            .any(|row| !valid_label(&row.label, 32) || row.label.trim() != row.label)
+        {
+            return Err("Use short row labels up to 32 characters.");
+        }
         if let Some(colour) = &self.colour
             && (self.icon.is_none() || parse_hex(colour).is_none())
         {
@@ -101,32 +141,35 @@ impl Pill {
     }
 
     pub fn action(&self) -> &'static str {
-        match self.open.unwrap_or(Panel::Home) {
-            Panel::Home => "home",
-            Panel::Start => "start",
-            Panel::Quick => "quick",
-            Panel::Pills => "settings:Pills",
-            Panel::Hardware => "hardware",
-            Panel::Cpu => "widget:cpu",
-            Panel::Memory => "widget:memory",
-            Panel::Disk => "widget:disk",
-            Panel::Network => "widget:network",
-        }
+        self.open.unwrap_or(Panel::Home).action()
     }
 
-    fn fields(&self) -> impl Iterator<Item = Field> {
+    pub fn has_panel(&self) -> bool {
+        !self.rows.is_empty()
+    }
+
+    pub fn destination(&self, index: usize) -> Option<&'static str> {
+        Some(self.rows.get(index)?.open?.action())
+    }
+
+    fn fields(&self, expanded: bool) -> impl Iterator<Item = Field> {
         std::iter::once(&self.text)
             .chain(&self.detail)
+            .chain(self.rows.iter().filter(move |_| expanded).map(|r| &r.value))
             .flat_map(|line| line.fields.iter().map(|(_, field)| *field))
     }
 
     pub fn uses_feed(&self) -> bool {
-        self.fields()
+        self.needs_feed(true)
+    }
+
+    pub fn needs_feed(&self, expanded: bool) -> bool {
+        self.fields(expanded)
             .any(|field| matches!(field, Field::Value | Field::Detail))
     }
 
-    pub fn add_demand(&self, demand: &mut MeterDemand) {
-        for field in self.fields() {
+    pub fn add_demand(&self, demand: &mut MeterDemand, expanded: bool) {
+        for field in self.fields(expanded) {
             match field {
                 Field::Cpu => demand.cpu = true,
                 Field::Memory => demand.memory = true,
@@ -139,6 +182,60 @@ impl Pill {
 
     pub fn width(&self, padding: f32) -> f32 {
         f32::from(self.width.unwrap_or(116)) + 2. * padding
+    }
+
+    pub fn height(&self) -> f32 {
+        68. + 54. * self.rows.len() as f32
+    }
+
+    pub fn panel(&self, d: &Desktop, v: &mut View, r: Rect) -> f32 {
+        let w = r.width - 32.;
+        let max = (self.height() - r.height).max(0.);
+        let header = r.at(16., 10., w, 32.);
+        v.text(
+            header.at(0., 0., w - 76., 32.),
+            &self.name,
+            16.,
+            v.ink,
+            true,
+        );
+        v.tool(
+            header.at(w - 68., 0., 32., 32.),
+            '\u{e713}',
+            format!("configurePill:{}", d.panel),
+        );
+        v.tool(header.at(w - 32., 0., 32., 32.), '\u{e711}', "close");
+        let outer = v.current_clip();
+        let body = r.at(16., 52., w, (r.height - 64.).max(0.));
+        v.clip(Some(outer.map_or(body, |clip| clip.intersection(body))));
+        let feed = d.pill_snapshot(&d.panel);
+        for (i, item) in self.rows.iter().enumerate() {
+            let row = body.at(0., 54. * i as f32 - d.scroll.clamp(0., max), w, 50.);
+            if row.y + row.height <= body.y || row.y >= body.y + body.height {
+                continue;
+            }
+            let text = item.value.show(d, feed);
+            let mut width = w - 24.;
+            v.rect(row, 12., v.ink, 0.055);
+            let face = if item.open.is_some() {
+                let action = format!("pillRow:{}:{i}", d.panel);
+                let face = v.button_face(row, &action, false);
+                v.icon(face.at(w - 32., 0., 20., 50.), '\u{e76c}', 12., v.dim);
+                if v.collect_access {
+                    v.labels
+                        .insert(action.clone(), format!("{} · {text}", item.label));
+                }
+                v.button_hit(row, action, 12.);
+                width -= 24.;
+                face
+            } else {
+                row
+            };
+            v.text(face.at(12., 4., width, 18.), &item.label, 12., v.dim, false);
+            v.scrolling_text(face.at(12., 22., width, 22.), &text, 14., v.ink, true);
+        }
+        v.clip(outer);
+        max
     }
 
     pub fn draw(&self, d: &Desktop, v: &mut View, r: Rect, feed: Option<&Snapshot>) {
@@ -175,8 +272,7 @@ impl Pill {
             x += 23.;
         }
         let width = (r.width - x - pad).max(0.);
-        let render =
-            |line: &Line| line.render(&d.stats, d.time, d.cfg.text("clock"), d.windows.len(), feed);
+        let render = |line: &Line| line.show(d, feed);
         if stacked {
             let top = if self.icon.is_some() {
                 26.
@@ -197,22 +293,22 @@ impl Pill {
         } else if let Some(detail) = &self.detail {
             let mid = r.height * 0.5;
             let h = mid.min(16.);
-            v.text(
+            v.scrolling_text(
                 r.at(x, mid - h, width, h),
-                render(&self.text),
+                &render(&self.text),
                 12.5,
                 v.ink,
                 true,
             );
-            v.text(r.at(x, mid, width, h), render(detail), 12., v.dim, false);
+            v.scrolling_text(r.at(x, mid, width, h), &render(detail), 12., v.dim, false);
         } else {
-            v.center(
-                r.at(x, 0., width, r.height),
-                render(&self.text),
-                13.,
-                v.ink,
-                true,
-            );
+            let area = r.at(x, 0., width, r.height);
+            let text = render(&self.text);
+            if v.title_speed.is_some() && glass_platform::text_width(&text, 13., true) > width {
+                v.scrolling_text(area, &text, 13., v.ink, true);
+            } else {
+                v.center(area, text, 13., v.ink, true);
+            }
         }
     }
 }
@@ -273,11 +369,23 @@ impl TryFrom<String> for Line {
 }
 
 impl Line {
+    fn show(&self, d: &Desktop, feed: Option<&Snapshot>) -> String {
+        self.render(
+            &d.stats,
+            d.time,
+            d.cfg.taskbar_time(),
+            d.cfg.text("taskbarDate"),
+            d.windows.len(),
+            feed,
+        )
+    }
+
     fn render(
         &self,
         stats: &Stats,
         time: LocalTime,
         clock: &str,
+        date: &str,
         windows: usize,
         feed: Option<&Snapshot>,
     ) -> String {
@@ -309,8 +417,13 @@ impl Line {
                     text.push_str(&bar::rate(if *field == Field::Down { down } else { up }));
                 }
                 Field::Time => text.push_str(&bar::clock(&time, clock)),
-                Field::Date if Date::new(time.year, time.month, time.day).is_some() => {
-                    write!(text, "{:02}/{:02}/{}", time.day, time.month, time.year).unwrap();
+                Field::Date => {
+                    let [first, second] = bar::status_date(&time, date);
+                    text.push_str(&first);
+                    if !second.is_empty() {
+                        text.push(' ');
+                        text.push_str(&second);
+                    }
                 }
                 Field::Windows => write!(text, "{windows}").unwrap(),
                 Field::Value if let Some(data) = feed => text.push_str(&data.value),
@@ -346,14 +459,15 @@ mod tests {
             network: Some((1 << 20, 4 << 10)),
             ..Stats::default()
         };
-        let show = |line: &Line| line.render(&stats, LocalTime::default(), "24 h", 0, None);
+        let show =
+            |line: &Line| line.render(&stats, LocalTime::default(), "24 h", "DD/MM/YYYY", 0, None);
         assert_eq!(show(&pill.text), "Down 1.0 MB/s");
         assert_eq!(show(pill.detail.as_ref().unwrap()), "Up 4 KB/s");
         let mut demand = MeterDemand {
             memory: true,
             ..MeterDemand::default()
         };
-        pill.add_demand(&mut demand);
+        pill.add_demand(&mut demand, false);
         assert_eq!(
             demand,
             MeterDemand {
@@ -393,14 +507,21 @@ mod tests {
         assert!(pill.uses_feed());
         assert!(!Pill::parse(TEMPLATE.as_bytes()).unwrap().uses_feed());
         let mut demand = MeterDemand::default();
-        pill.add_demand(&mut demand);
+        pill.add_demand(&mut demand, false);
         assert_eq!(demand, MeterDemand::default());
         let snapshot = Snapshot {
             value: "{cpu}".into(),
             detail: "Café ☕".into(),
         };
         let show = |line: &Line, feed: Option<&Snapshot>| {
-            line.render(&Stats::default(), LocalTime::default(), "24 h", 0, feed)
+            line.render(
+                &Stats::default(),
+                LocalTime::default(),
+                "24 h",
+                "DD/MM/YYYY",
+                0,
+                feed,
+            )
         };
         assert_eq!(show(&pill.text, None), "—");
         assert_eq!(show(&pill.text, Some(&snapshot)), "{cpu}");
@@ -429,7 +550,7 @@ mod tests {
             br#"{"version":1,"name":"System","text":"{cpu} {memory} {diskFree}","detail":"{date} {time} ({windows})"}"#
         ).unwrap();
         let mut demand = MeterDemand::default();
-        pill.add_demand(&mut demand);
+        pill.add_demand(&mut demand, false);
         assert!(demand.cpu && demand.memory && demand.disk && !demand.network);
         let time = LocalTime {
             year: 2028,
@@ -444,16 +565,30 @@ mod tests {
             disk: Some((3, 1)),
             ..Stats::default()
         };
-        assert_eq!(pill.text.render(&stats, time, "24 h", 0, None), "— — —");
+        assert_eq!(
+            pill.text
+                .render(&stats, time, "24 h", "DD/MM/YYYY", 0, None),
+            "— — —"
+        );
         stats.cpu = Some(0.);
         stats.memory = Some((8, 7));
         stats.disk = Some((1 << 30, 2 << 30));
         assert_eq!(
-            pill.text.render(&stats, time, "24 h", 0, None),
+            pill.text
+                .render(&stats, time, "24 h", "DD/MM/YYYY", 0, None),
             "0% 13% 1 GB"
         );
+        let detail = pill.detail.unwrap();
         assert_eq!(
-            pill.detail.unwrap().render(&stats, time, "12 h", 8, None),
+            detail.render(&stats, time, "24 h seconds", "YYYY-MM-DD", 8, None),
+            "2028-02-29 13:04:00 (8)"
+        );
+        assert_eq!(
+            detail.render(&stats, time, "24 h", "Full", 8, None),
+            "Tuesday 29th February 2028 13:04 (8)"
+        );
+        assert_eq!(
+            detail.render(&stats, time, "12 h", "DD/MM/YYYY", 8, None),
             "29/02/2028 1:04 PM (8)"
         );
     }
@@ -465,14 +600,46 @@ mod tests {
         )
         .unwrap();
         let mut demand = MeterDemand::default();
-        pill.add_demand(&mut demand);
+        pill.add_demand(&mut demand, false);
         assert_eq!(demand, MeterDemand::default());
         assert_eq!(pill.action(), "home");
         let line = Line::try_from("Café ☕ {windows}件".to_owned()).unwrap();
         assert_eq!(
-            line.render(&Stats::default(), LocalTime::default(), "24 h", 3, None),
+            line.render(
+                &Stats::default(),
+                LocalTime::default(),
+                "24 h",
+                "DD/MM/YYYY",
+                3,
+                None
+            ),
             "Café ☕ 3件"
         );
+    }
+
+    #[test]
+    fn panel_rows_only_subscribe_while_open_and_never_accept_arbitrary_commands() {
+        let sample = include_bytes!("../../../examples/dashboard.json");
+        let pill = Pill::parse(sample).unwrap();
+        assert!(pill.has_panel());
+        let mut demand = MeterDemand::default();
+        pill.add_demand(&mut demand, false);
+        assert!(!demand.network && !demand.cpu);
+        assert!(pill.uses_feed() && !pill.needs_feed(false));
+        pill.add_demand(&mut demand, true);
+        assert!(demand.network && demand.cpu && pill.needs_feed(true));
+        assert_eq!(pill.destination(0), Some("hardware"));
+        assert_eq!(pill.destination(3), None);
+        assert_eq!(pill.destination(usize::MAX), None);
+        assert_eq!(
+            serde_json::from_slice::<Pill>(&serde_json::to_vec(&pill).unwrap()).unwrap(),
+            pill
+        );
+        let mut invalid = serde_json::from_slice::<serde_json::Value>(sample).unwrap();
+        invalid["rows"][0]["open"] = json!("launch:0");
+        assert!(Pill::parse(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        invalid["rows"] = json!(vec![json!({"label":"row","value":"{cpu}"}); 9]);
+        assert!(Pill::parse(&serde_json::to_vec(&invalid).unwrap()).is_err());
     }
 
     #[test]

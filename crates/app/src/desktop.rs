@@ -1,4 +1,5 @@
 mod apps;
+mod badges;
 mod host;
 pub(crate) use apps::AppNames;
 pub(crate) mod samples;
@@ -53,6 +54,7 @@ struct HardwareSample {
 
 #[derive(Clone, Copy, Default)]
 struct Watch {
+    badges: bool,
     feeds: crate::plugins::FeedKeys,
     meters: sources::MeterDemand,
     codex: bool,
@@ -65,11 +67,16 @@ struct Watch {
 
 impl Watch {
     fn update(&mut self, cfg: &Settings, panel: &str, hidden: Option<&Gaming>) -> bool {
-        let details = panel.strip_prefix("widget:").unwrap_or(panel);
-        let active = |id: &str| details == id || cfg.pill_active(id);
+        let active = |id: &str| cfg.needs_pill(id, panel, hidden);
         let hardware = active("hardware");
-        let codex = cfg.enabled(crate::plugins::CODEX.key) && (active("chatgpt") || active("ai"));
+        let badges = cfg.enabled("appBadges") && active("apps");
+        // Running Codex adds the session pill to layout. Keep just its process
+        // detector eligible when crowded, or each redraw would toggle it back on.
+        let session = cfg.pill_active("chatgpt") && !hidden.is_some_and(|g| g.hides("chatgpt"));
+        let codex = cfg.enabled(crate::plugins::CODEX.key)
+            && (session || panel == "chatgpt" || active("ai"));
         let mut meters = sources::MeterDemand {
+            battery: active("status") && cfg.text("battery") != "Hidden",
             cpu: hardware || active("cpu"),
             memory: active("memory"),
             disk: active("disk"),
@@ -77,17 +84,19 @@ impl Watch {
         };
         let mut feeds = crate::plugins::FeedKeys::default();
         for (slot, (id, pill)) in cfg.custom_pills().enumerate() {
-            if cfg.pill_active(id) && !hidden.is_some_and(|g| g.hides(id)) {
-                pill.add_demand(&mut meters);
-                if pill.uses_feed() && cfg.enabled(crate::plugins::LOCAL.key) {
+            if active(id) {
+                pill.add_demand(&mut meters, panel == id);
+                if pill.needs_feed(panel == id) && cfg.enabled(crate::plugins::LOCAL.key) {
                     feeds[slot] = cfg.feed_key(id);
                 }
             }
         }
         let changed = self.configure(cfg.enabled("game"), hardware)
+            || self.badges != badges
             || self.feeds != feeds
             || self.codex != codex
             || self.meters != meters;
+        self.badges = badges;
         self.feeds = feeds;
         self.codex_session = self
             .codex_session
@@ -123,6 +132,7 @@ impl Watch {
 
 #[derive(Default)]
 struct Observations {
+    badges: Arc<badges::Results>,
     // The bounded channel only wakes the sampler. A queued wakeup always
     // picks up the latest settings, even after a rapid off/on sequence.
     requested: Mutex<Watch>,
@@ -205,6 +215,7 @@ impl Observer {
             .spawn(move || {
                 let mut counters = Sources::default();
                 let mut tasks = sources::TaskList::default();
+                let mut indicators = badges::Reader::default();
                 let mut hardware = None;
                 let mut detector = Detector::default();
                 let mut codex = glass_platform::codex::DesktopProcess::default();
@@ -238,7 +249,11 @@ impl Observer {
                     watch = next;
                     publish.publish_game(watch, detector.sample(watch.gaming));
                     let Some(request) = request else { continue };
-                    publish.publish_windows(tasks.windows());
+                    let windows = tasks.windows();
+                    if matches!(request, Request::All) {
+                        indicators.sample(watch.badges, &windows, &publish.badges);
+                    }
+                    publish.publish_windows(windows);
                     if matches!(request, Request::Windows) {
                         continue;
                     }
@@ -316,6 +331,8 @@ impl Observer {
 pub struct Pins {
     pub bar: Vec<String>,
     pub start: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) folders: Vec<panels::start::folders::Folder>,
     pub recent: Vec<String>,
     pub hidden: Vec<String>,
     pub tray: Vec<String>,
@@ -335,6 +352,7 @@ fn every_saved_launch_reference_keeps_the_file_identity() {
     let pins = Pins {
         bar: vec!["Bar".into()],
         start: vec!["Start".into()],
+        folders: vec![],
         recent: vec!["Recent".into()],
         tray: vec!["Tray".into()],
         hidden: vec!["Hidden".into()],
@@ -383,13 +401,16 @@ pub struct Desktop {
     pub codex_running: bool,
     pub(crate) settings_search: crate::panels::preferences::Search,
     pub(crate) start_search: panels::start::Search,
+    pub(crate) start_page: panels::start::folders::Page,
     pub(crate) switch_filter: panels::switcher::Filter,
     pub(crate) sign_in: glass_platform::startup::Startup,
     pub(crate) updates: glass_platform::updates::Updates,
     next_update: Instant,
     pub(crate) review_removal: bool,
+    pub(crate) layout_review: Option<Box<crate::settings::PortableLayout>>,
     pub(crate) selected_pill: Option<&'static str>,
     pub(crate) selected_account: Option<panels::preferences::Account>,
+    pub(crate) account_guide: Option<panels::preferences::AccountGuide>,
     pub(crate) welcome_open: bool,
     pub(crate) selected_display: Option<String>,
     pub(crate) light_mode: bool,
@@ -403,6 +424,8 @@ pub struct Desktop {
     pub game_active: bool,
     pub pins: Pins,
     pub windows: Vec<Window>,
+    pub(crate) badges: badges::Badges,
+    pub(crate) file_hover: crate::input::FileHover,
     closed_launchers: Vec<isize>,
     pub(crate) hidden_icons: glass_platform::guardian::tray::HiddenIcons,
     pub(crate) tray_hint_dismissed: bool,
@@ -531,7 +554,10 @@ impl Desktop {
             widgets.open_news_photos(folder);
         }
         if let Some(values) = cfg.extra("home") {
-            home.restore(values)
+            home.restore(values);
+            if cfg.enabled("resumeTimer") {
+                home.restore_timer(values);
+            }
         }
         home.set_agenda(widgets.agenda());
         let pins: Pins = cfg
@@ -552,13 +578,16 @@ impl Desktop {
             codex_running: false,
             settings_search: Default::default(),
             start_search: Default::default(),
+            start_page: Default::default(),
             switch_filter: Default::default(),
             sign_in: Default::default(),
             updates: Default::default(),
             next_update: now + Duration::from_secs(120),
             review_removal: false,
+            layout_review: None,
             selected_pill: None,
             selected_account: None,
+            account_guide: None,
             welcome_open: false,
             selected_display: None,
             light_mode: false,
@@ -590,6 +619,8 @@ impl Desktop {
             night: false,
             devices: Default::default(),
             windows: Vec::new(),
+            badges: Default::default(),
+            file_hover: Default::default(),
             closed_launchers: Vec::new(),
             hidden_icons: Default::default(),
             tray_hint_dismissed: false,
@@ -694,7 +725,7 @@ impl Desktop {
         }
         self.hidden = false;
         self.last_seen = Instant::now();
-        if self.cfg.enabled("inPill") && self.cfg.pill_active("pill") && !self.suppressed("pill") {
+        if self.cfg.enabled("inPill") && self.needs_pill("pill") {
             self.toast = Some((
                 title,
                 text.to_owned(),
@@ -752,6 +783,9 @@ impl Desktop {
             return Ok(());
         }
         let mut home = self.home.save();
+        if self.cfg.enabled("resumeTimer") {
+            self.home.save_timer(&mut home);
+        }
         home["launcher"] = serde_json::json!(&self.pins);
         home["trayVolume"] = self.example_mix.save();
         self.cfg.set_extra("home", home);
@@ -826,6 +860,13 @@ impl Desktop {
 
     pub(crate) fn set_apps(&mut self, names: Vec<String>) {
         self.start_search = Default::default();
+        if self.panel == "start" {
+            // Catalogue indices in a pending gesture may now describe another app.
+            self.menu = None;
+            self.pressed = None;
+            self.focus = None;
+            self.actions.clear();
+        }
         self.apps = names.into();
         self.widgets.set_apps(self.apps.clone());
         self.devices.set_icon_catalog(&self.apps);
@@ -847,13 +888,23 @@ impl Desktop {
             && self.discord.snapshot().members.iter().any(|m| m.speaking)
     }
 
+    fn watch_visible(&self) -> bool {
+        self.panel == "home" && self.cfg.enabled("timer") && self.home.watch_running()
+    }
+
     fn tick(&mut self) -> bool {
         let now = Instant::now();
         let current = sources::local_time();
         let second = current != self.time;
         self.time = current;
-        let mut redraw = self.update_wallpaper() || second;
+        let watch_changed = self.watch_visible() && self.home.watch_tick(now);
+        let mut redraw = self.update_wallpaper() || second || watch_changed;
         redraw |= self.widgets.poll_news_photos();
+        redraw |= self.badges.poll(
+            self.observer.watch.badges,
+            &self.observer.observations.badges,
+            now,
+        );
         redraw |= self.poll_alerts();
         redraw |= self.sign_in.poll();
         if second && self.overlay {
@@ -901,6 +952,7 @@ impl Desktop {
             redraw = true;
         }
         if self.home.tick() {
+            self.changed |= self.cfg.enabled("resumeTimer");
             self.notify("Timer", "Time is up");
             redraw = true
         }
@@ -913,12 +965,6 @@ impl Desktop {
         }
         redraw |= self.sync_plugins() || self.speaking_animation();
         redraw |= self.insights.poll(&self.cfg, &self.panel);
-        redraw |= self.chatgpt.sync(
-            &self.cfg,
-            &self.panel,
-            !self.game_active && !self.suspended,
-            self.codex_running,
-        );
         redraw |= self.media.take_mixer_update();
         if self.media.take_failure() {
             self.banner("The audio target changed or refused the command");
@@ -959,7 +1005,7 @@ impl Desktop {
                 if let Some(id) = self.tooltip.filter(|id| *id > 0)
                     && let Some(old) = self.windows.iter().find(|w| w.id == id)
                 {
-                    self.tooltip = bar::preview_group(self, &windows, &old.app)
+                    self.tooltip = bar::preview_group(self, &windows, old)
                         .min_by_key(|w| !w.foreground)
                         .map(|w| w.id);
                 }
@@ -1011,7 +1057,7 @@ impl Desktop {
             self.banner("Playback failed");
         }
         let player_needed = self.local.active()
-            || self.cfg.enabled("media") && self.cfg.pill_active("pill")
+            || self.cfg.enabled("media") && self.needs_pill("pill")
             || matches!(self.panel.as_str(), "player" | "home")
             || self.tooltip.is_some_and(|id| id > 0)
             || self.volume
@@ -1091,7 +1137,7 @@ impl Application for Desktop {
     }
 
     fn event(&mut self, event: Event) -> bool {
-        let observe = !matches!(event, Event::Move(..) | Event::Text(_));
+        let observe = !matches!(event, Event::Move(..) | Event::FileDrag(_) | Event::Text(_));
         let changed = (observe || self.pressed.is_some()) && self.refresh_game_visibility();
         if changed
             && matches!(
@@ -1115,8 +1161,7 @@ impl Application for Desktop {
         };
         if observe {
             let monitoring = self.observer.watch.hardware;
-            let hidden = (self.cfg.enabled("game") && (self.game_active || self.game))
-                .then_some(&self.gaming);
+            let hidden = self.gaming.during(&self.cfg, self.game_active || self.game);
             self.observer
                 .update(&self.cfg, &self.panel, Instant::now(), hidden);
             self.feeds
@@ -1142,15 +1187,23 @@ impl Application for Desktop {
         if self.speaking_animation() || (self.pulse_visible && self.media_pulse.active()) {
             return 34;
         }
-        if self.pressed.is_some()
+        let waiting_for_preview = self.tooltip.is_none()
+            && self.hover.starts_with("activate:")
+            && self.panel.is_empty()
+            && self.cfg.text("previewMode") != "Off"
+            && self.hover_at.elapsed().as_millis() < self.cfg.number("previewDelay") as u128;
+        if waiting_for_preview
+            || self.pressed.is_some()
             || self.replay_at.is_some()
             || ((!self.hover.is_empty() || self.tooltip.is_some())
                 && self.hover_at.elapsed().as_millis() < 600)
-            || (self.cfg.text("hide") != "Never"
+            || (self.cfg.display_hide(self.display) != "Never"
                 && !self.hidden
                 && self.last_seen.elapsed().as_millis() < 750)
         {
             50
+        } else if self.watch_visible() {
+            100
         } else if self.pulse_visible
             || self.wallpapers.busy()
             || self.widgets.news_busy()
@@ -1192,6 +1245,7 @@ impl Application for Desktop {
         self.layout = None;
         self.tip_bounds = None;
         self.size = (v.width, v.height);
+        self.cfg.paint_display(self.display);
         self.prepare_view(v);
         self.tray_motion = (v.motion && !v.calm).then_some(v.speed);
         if self.panel == "start" {
@@ -1199,7 +1253,15 @@ impl Application for Desktop {
             panels::start::prepare_search(self);
         }
         self.draw_surface(v);
+        self.cfg.paint_display(None);
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    Active,
+    Companion,
+    Game,
 }
 
 impl Desktop {
@@ -1215,14 +1277,21 @@ impl Desktop {
         }
         // Check the full list before filtering by display or scrolling the bar.
         // A different window can become the representative of the same app.
+        let separate = self.cfg.enabled("separateWindows");
         for old in &self.windows {
             if !next.iter().any(|w| w.id == old.id)
-                && !next.iter().any(|w| w.app.eq_ignore_ascii_case(&old.app))
-                && !self
-                    .pins
-                    .bar
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&old.app))
+                && !old.icon_name().is_some_and(|name| {
+                    let pinned = self
+                        .pins
+                        .bar
+                        .iter()
+                        .any(|pin| pin.eq_ignore_ascii_case(name));
+                    if separate {
+                        pinned && !next.iter().any(|w| w.matches_app(name))
+                    } else {
+                        pinned || next.iter().any(|w| w.matches_app(name))
+                    }
+                })
             {
                 self.closed_launchers.push(old.id);
             }
@@ -1255,11 +1324,89 @@ impl Desktop {
             .then(|| self.cfg.number("scrollSpeed") as f32);
         v.calm = self.cfg.text("style") == "Calm";
         v.speed = self.motion_speed();
-        self.widgets.set_suppressed(|id| {
-            self.cfg.enabled("game") && (self.game_active || self.game) && self.gaming.hides(id)
-        });
+        let hidden = self.gaming.during(&self.cfg, self.game_active || self.game);
+        self.widgets
+            .set_suppressed(|id| hidden.is_some_and(|g| g.hides(id)));
         self.light_mode = crate::settings::colours::light(&self.cfg, v.system_light);
         crate::settings::colours::apply(&self.cfg, v);
+    }
+
+    fn draw_base(&mut self, v: &mut View, surface: Surface) {
+        let primary = self.display.is_none_or(|screen| screen.primary);
+        let editing = self.widgets.active();
+        let widgets = match surface {
+            Surface::Game => true,
+            Surface::Active => primary,
+            Surface::Companion => primary && !editing,
+        };
+        let enabled = surface == Surface::Game || self.cfg.display_bar(self.display);
+        let hidden = if surface == Surface::Companion {
+            self.should_hide_bar(self.display)
+        } else {
+            self.hidden
+        };
+        let show_bar = surface == Surface::Game
+            || (enabled
+                && (surface == Surface::Companion || !editing)
+                && !v.fullscreen_client
+                && !hidden
+                && self.replay_at.is_none());
+        if surface == Surface::Active && !editing {
+            self.samples.prepare(&self.cfg);
+        }
+        // A temporarily hidden bar retains its last reservation. Recompute on
+        // the first frame or a display resize, even when the editor is open.
+        if !enabled && widgets {
+            self.widgets
+                .set_viewport(Rect::new(0., 0., v.width, v.height));
+        }
+        let measure =
+            show_bar || (enabled && widgets && self.widgets.needs_viewport(v.width, v.height));
+        let frame = if measure {
+            let frame = bar::measure(self, v, &self.pins, &self.windows);
+            self.cfg.record_overflow(self.display, frame.overflow);
+            if widgets {
+                self.widgets.set_viewport(frame.widget_viewport(v));
+            }
+            Some(frame)
+        } else {
+            None
+        };
+        if widgets {
+            self.widgets.draw(v, &self.cfg, &self.time, &self.windows);
+        }
+        let mut click = None;
+        if surface == Surface::Active {
+            click = self
+                .pressed
+                .as_mut()
+                .and_then(|p| std::mem::take(&mut p.ripple_pending).then_some(p.start));
+            if editing {
+                return;
+            }
+            self.widget_hits = v.hits.len();
+            v.click = click;
+            self.samples.paint(v, &self.cfg);
+            v.click = None;
+            if !self.panel.is_empty() || self.menu.is_some() {
+                self.widget_hits = 0;
+                // Keep the displaced bar interactive behind a non-modal page.
+                v.hits.clear();
+            }
+        }
+        if show_bar && let Some(mut frame) = frame {
+            self.bar = std::mem::take(&mut frame.rects);
+            // A floating Start menu can wait for this frame's launcher targets.
+            // Attached panels must reserve room before the bar is drawn.
+            self.layout = (!self.panel.is_empty()
+                && self.panel != "overflow"
+                && !panels::start_at_button(self))
+            .then(|| panels::placement(self, v));
+            self.app_scroll = bar::draw(self, v, frame);
+        }
+        if surface == Surface::Active {
+            v.click = click;
+        }
     }
 
     fn draw_surface(&mut self, v: &mut View) {
@@ -1274,8 +1421,7 @@ impl Desktop {
                 0xffffff,
                 true,
             );
-            self.widgets.draw(v, &self.cfg, &self.time, &self.windows);
-            bar::draw(self, v);
+            self.draw_base(v, Surface::Game);
             v.hits.clear();
             v.clip(None);
             v.hit(screen, "stopGame");
@@ -1306,27 +1452,8 @@ impl Desktop {
             return;
         }
         self.prepare_field(v);
-        if self.display.is_none_or(|display| display.primary) {
-            self.widgets.draw(v, &self.cfg, &self.time, &self.windows);
-        }
-        let click = self
-            .pressed
-            .as_mut()
-            .and_then(|p| std::mem::take(&mut p.ripple_pending).then_some(p.start));
+        self.draw_base(v, Surface::Active);
         if !self.widgets.active() {
-            self.widget_hits = v.hits.len();
-            v.click = click;
-            self.samples.draw(v, &self.cfg);
-            v.click = None;
-            if !self.panel.is_empty() || self.menu.is_some() {
-                self.widget_hits = 0;
-                // Keep the displaced bar interactive behind a non-modal page.
-                v.hits.clear();
-            }
-            if !v.fullscreen_client && !self.hidden && self.replay_at.is_none() {
-                bar::draw(self, v)
-            }
-            v.click = click;
             if self.cfg.enabled("showTools")
                 && self.panel.is_empty()
                 && !(self.overlay && self.game_active)
@@ -1367,18 +1494,36 @@ impl Desktop {
     }
 
     fn replace_icons(&self, v: &mut View) {
-        if !self.custom_icons.is_empty() {
-            for item in v.layers.iter_mut().flat_map(|layer| &mut layer.items) {
-                if let glass_ui::view::Paint::AppIcon(_, name, ..) = &item.paint
-                    && let Some(image) = self.custom_icons.get(name).or_else(|| {
-                        self.custom_icons
-                            .iter()
-                            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                            .map(|(_, image)| image)
-                    })
-                {
-                    item.paint = glass_ui::view::Paint::Image(image.clone());
-                }
+        if self.custom_icons.is_empty() {
+            return;
+        }
+        let find = |name: &str| {
+            self.custom_icons.get(name).or_else(|| {
+                self.custom_icons
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, image)| image)
+            })
+        };
+        for item in v.layers.iter_mut().flat_map(|layer| &mut layer.items) {
+            let glass_ui::view::Paint::AppIcon(source, name, ..) = &mut item.paint else {
+                continue;
+            };
+            let id = source.primary();
+            if name.is_empty()
+                || id > 0
+                    && self
+                        .windows
+                        .iter()
+                        .any(|w| w.id == id && w.icon_name().is_none())
+            {
+                continue;
+            }
+            let catalogue = (id < 0)
+                .then(|| self.apps.get(id.unsigned_abs() - 1))
+                .flatten();
+            if let Some(image) = catalogue.and_then(|key| find(key)).or_else(|| find(name)) {
+                item.paint = glass_ui::view::Paint::CustomIcon(std::mem::take(name), image.clone());
             }
         }
     }
@@ -1460,11 +1605,22 @@ impl Desktop {
         }
     }
     pub fn top(&self) -> bool {
-        self.cfg.text("position") == "Top" || bar::themes::split(self.cfg.text("theme"))
+        self.cfg.display_position(self.display) == "Top"
+            || bar::themes::split(self.cfg.display_theme(self.display))
     }
 
     pub fn suppressed(&self, id: &str) -> bool {
-        self.cfg.enabled("game") && (self.game_active || self.game) && self.gaming.hides(id)
+        self.gaming
+            .during(&self.cfg, self.game_active || self.game)
+            .is_some_and(|g| g.hides(id))
+    }
+
+    pub(crate) fn needs_pill(&self, id: &str) -> bool {
+        self.cfg.needs_pill(
+            id,
+            &self.panel,
+            self.gaming.during(&self.cfg, self.game_active || self.game),
+        )
     }
     pub fn tray_count(&self) -> usize {
         if self.devices.preview {
@@ -1500,6 +1656,215 @@ mod observation_tests {
         d.changed = true;
         d.persist().unwrap();
         assert!(d.changed && d.cfg.extra("home").is_none());
+    }
+
+    #[test]
+    #[ignore = "offscreen first frame of Start and locked launcher click"]
+    fn trial_start_first_frame_uses_current_targets_and_lock_only_blocks_movement() {
+        let mut d = Desktop::new();
+        d.cfg = Settings::default();
+        d.overlay = true;
+        d.cfg.set_text("startPlace", "Start button");
+        let mut window = Window::fixture();
+        window.id = 42;
+        window.app = "Firefox".into();
+        d.windows = vec![window];
+        d.pins.bar = vec!["Firefox".into()];
+        if !d.cfg.enabled("lockLayout") {
+            d.cfg.toggle("lockLayout");
+        }
+        let mut last_center = None;
+        for width in [2560., 1600.] {
+            d.open("start");
+            let mut v = View::new(width, 1080., (-1., -1.), true);
+            d.draw(&mut v);
+            let start = d.actions.iter().find(|h| h.action == "start").unwrap().rect;
+            let center = start.x + start.width * 0.5;
+            let panel = d.panel_bounds.unwrap();
+            assert!((panel.x + panel.width * 0.5 - center).abs() <= 1.);
+            assert_ne!(last_center, Some(center));
+            last_center = Some(center);
+            d.open("");
+            d.draw(&mut View::new(width, 1080., (-1., -1.), true));
+            // The desktop dock can expose a second target for the same window.
+            let rail = d.panel_rect("apps").unwrap();
+            let hit = d
+                .actions
+                .iter()
+                .find(|h| {
+                    h.action == "activate:42"
+                        && rail.contains(
+                            h.rect.x + h.rect.width * 0.5,
+                            h.rect.y + h.rect.height * 0.5,
+                        )
+                })
+                .unwrap()
+                .clone();
+            let r = hit.rect;
+            d.input(Event::Down(
+                Some(hit),
+                r.x + r.width * 0.5,
+                r.y + r.height * 0.5,
+                Some(42),
+            ));
+            let press = d.pressed.as_ref().unwrap();
+            assert!(press.minimize, "active launcher click should minimise");
+            assert!(press.drag.is_none(), "locked launcher cannot move");
+            d.input(Event::Cancel);
+        }
+    }
+
+    #[test]
+    #[ignore = "offscreen clock routing and calendar layout"]
+    fn trial_calendar_only_and_stopwatch_use_the_same_home_state() {
+        let mut d = Desktop::new();
+        d.cfg = Settings::default();
+        d.overlay = true;
+        d.time.year = 2026;
+        d.time.month = 12;
+        d.time.day = 29;
+        d.cfg.set_text("clockClick", "Calendar");
+        for (width, height) in [(1920., 1080.), (720., 1200.)] {
+            d.open("");
+            d.command("clockHome");
+            assert_eq!(d.panel, "calendar");
+            let mut view = View::new(width, height, (-1., -1.), true);
+            view.collect_access = true;
+            d.draw(&mut view);
+            assert!(
+                d.actions
+                    .iter()
+                    .any(|hit| hit.action.starts_with("home:day:"))
+            );
+            assert!(
+                !d.actions
+                    .iter()
+                    .any(|hit| matches!(hit.action.as_str(), "home:clockMode" | "home:stash"))
+            );
+            assert!(d.max_scroll <= 1., "unexpected scroll {}", d.max_scroll);
+            d.command("clockHome");
+            assert!(d.panel.is_empty());
+        }
+        d.cfg.set_text("clockClick", "Home");
+        d.command("clockHome");
+        d.command("home:clockMode");
+        d.command("home:watch");
+        assert!(d.watch_visible());
+        d.open("");
+        assert!(!d.watch_visible());
+        d.cfg.set_text("clockClick", "Quick settings");
+        d.command("clockHome");
+        assert_eq!(d.panel, "quick");
+    }
+
+    #[test]
+    #[ignore = "offscreen native layout on two synthetic displays"]
+    fn trial_each_display_uses_its_own_theme_edge_and_reveal_region() {
+        use glass_platform::{Display, Host, Monitor};
+        let mut d = Desktop::new();
+        d.overlay = true;
+        d.open("");
+        let monitor = |id| Monitor {
+            display: Display {
+                id,
+                primary: id == 1,
+            },
+            key: format!("{id:032x}"),
+            name: String::new(),
+            width: 1920,
+            height: 1080,
+        };
+        let primary = monitor(1);
+        let secondary = monitor(2);
+        let main = Some(primary.display);
+        let other = Some(secondary.display);
+        let secondary_key = |key| format!("screen.{}.{key}", secondary.key);
+        d.set_monitors(vec![primary.clone(), secondary.clone()]);
+        d.cfg.set_text("position", "Bottom");
+        d.cfg.set_text(&secondary_key("bar"), "Show");
+        d.cfg.set_text(&secondary_key("theme"), "Mac");
+        d.cfg.set_text(&secondary_key("position"), "Right");
+        let view = || View::new(1920., 1080., (-1., -1.), false);
+        d.bind_display(main);
+        let mut first = view();
+        d.draw(&mut first);
+        assert!(d.panel_rect("apps").unwrap().y > 900.);
+        let mut second = view();
+        d.draw_companion(&mut second, secondary.display);
+        assert_ne!(first.base, second.base);
+        assert!(
+            second
+                .hits
+                .iter()
+                .any(|hit| hit.action == "start" && hit.rect.x > 1700.)
+        );
+        assert_eq!(d.cfg.text("theme"), "Dark");
+        d.cfg.set_text(&secondary_key("hide"), "Always");
+        assert!(d.reveal_edge(main).is_none());
+        let edge = d.reveal_edge(other).unwrap();
+        assert!(edge.contains((1920., 1080.), (1919., 500.), 5.));
+        assert!(!edge.contains((1920., 1080.), (900., 1079.), 5.));
+        let mut hidden = view();
+        d.draw_companion(&mut hidden, secondary.display);
+        assert!(hidden.hits.is_empty());
+        d.cfg
+            .set_text(&format!("screen.{}.bar", primary.key), "Off");
+        assert!(!d.cfg.display_bar(main));
+        d.cfg.set_text(&secondary_key("bar"), "Off");
+        assert!(d.cfg.display_bar(main));
+        assert!(d.reveal_edge(other).is_none());
+        d.cfg.set_text(&secondary_key("bar"), "Show");
+        d.set_monitors(vec![primary]);
+        assert!(d.cfg.display_bar(main));
+    }
+
+    #[test]
+    #[ignore = "offscreen desktop with Windows text metrics and synthetic displays"]
+    fn trial_widget_reservation_survives_edit_hide_and_primary_companion_draws() {
+        use glass_platform::{Display, Host};
+        let mut d = Desktop::new();
+        d.overlay = true;
+        d.cfg.set_text("theme", "Linux");
+        d.cfg.set_text("position", "Left");
+        d.open("");
+        let portrait = || View::new(1080., 1920., (-1., -1.), false);
+        let clock = |hits: &[Hit]| {
+            hits.iter()
+                .find(|h| h.action == "wd:move:clock")
+                .unwrap()
+                .rect
+        };
+        d.draw(&mut portrait());
+        let original = clock(&d.actions);
+        let rail = d.panel_rect("apps").unwrap();
+        assert!(original.x >= rail.x + rail.width);
+        d.widgets.command("wd:edit");
+        d.draw(&mut portrait());
+        assert_eq!(clock(&d.actions), original);
+        assert!(d.bar.is_empty());
+        d.widgets.command("wd:done");
+        d.hidden = true;
+        d.draw(&mut portrait());
+        assert_eq!(clock(&d.actions), original);
+        assert!(d.bar.is_empty());
+        d.hidden = false;
+        d.display = Some(Display {
+            id: 2,
+            primary: false,
+        });
+        d.draw(&mut View::new(1920., 1080., (-1., -1.), false));
+        assert_eq!(d.widget_hits, 0);
+        let secondary = d.bar.clone();
+        let mut companion = portrait();
+        d.draw_companion(
+            &mut companion,
+            Display {
+                id: 1,
+                primary: true,
+            },
+        );
+        assert_eq!(clock(&companion.hits), original);
+        assert_eq!(d.bar, secondary);
     }
 
     #[test]
@@ -1567,6 +1932,22 @@ mod observation_tests {
                     d.tooltip = None;
                     d.open("");
                     let view = draw(&mut d);
+                    let bodies = &d.actions[..d.widget_hits];
+                    let mut count = 0;
+                    for widget in bodies.iter().filter(|h| h.action.starts_with("wd:move:")) {
+                        count += 1;
+                        in_screen(widget.rect);
+                        for (name, r) in &d.bar {
+                            let overlap = r.intersection(widget.rect);
+                            assert!(
+                                overlap.width <= 0. || overlap.height <= 0.,
+                                "{scenario} {name} {r:?} overlaps {} {:?}",
+                                widget.action,
+                                widget.rect
+                            );
+                        }
+                    }
+                    assert_eq!(count, 4, "{scenario}");
                     for (i, (name, r)) in d.bar.iter().enumerate() {
                         in_screen(*r);
                         for (other, s) in &d.bar[..i] {
@@ -1613,13 +1994,128 @@ mod observation_tests {
                         );
                     }
                     d.tooltip = None;
-                    for panel in ["start", "player", "quick", "discord"] {
+                    for panel in [
+                        "start",
+                        "player",
+                        "quick",
+                        "quick:Edit",
+                        "calendar",
+                        "discord",
+                    ] {
                         d.panel = panel.to_string();
                         let (bounds, _, _) = crate::panels::placement(&d, &view);
                         in_screen(bounds);
                     }
+                    d.open("quick:Edit");
+                    draw(&mut d);
+                    let tiles: Vec<_> = d
+                        .actions
+                        .iter()
+                        .filter(|hit| {
+                            hit.action.starts_with("tilePick:")
+                                || hit.action.starts_with("tileSlot:")
+                        })
+                        .collect();
+                    assert_eq!(tiles.len(), 20, "{scenario}");
+                    for (index, tile) in tiles.iter().enumerate() {
+                        in_screen(tile.rect);
+                        for other in &tiles[..index] {
+                            let overlap = tile.rect.intersection(other.rect);
+                            assert!(overlap.width <= 0. || overlap.height <= 0., "{scenario}");
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "offscreen desktop with Windows text metrics"]
+    fn trial_framework_menu_projects_pointer_targets_and_account_panels_follow_gap() {
+        use glass_ui::view::Effect;
+        let mut d = Desktop::new();
+        d.overlay = true;
+        d.cfg.toggle("plugin.gmail");
+        if !d.cfg.pill_active("gmail") {
+            d.cfg.toggle("island:gmail");
+        }
+        for scale in [75, 100, 130] {
+            let zoom = scale as f32 / 100.;
+            d.cfg.set_number("scale", scale);
+            d.menu = Some(("text".into(), 2530., 1400.));
+            let mut v = View::new(2560., 1440., (-1., -1.), true);
+            d.draw(&mut v);
+            let menu = v.layers.iter().find(|l| l.key == "menu").unwrap().bounds;
+            let copy = d
+                .actions
+                .iter()
+                .find(|h| h.action == "text:copy")
+                .unwrap()
+                .rect;
+            assert!((menu.width - 224. * zoom).abs() < 0.01);
+            assert!((copy.height - 34. * zoom).abs() < 0.01);
+            assert!((copy.x - menu.x - 6. * zoom).abs() < 0.01);
+            assert!((copy.y - menu.y - 40. * zoom).abs() < 0.01);
+            assert!(menu.x + menu.width <= 2560. && menu.y + menu.height <= 1440.);
+            d.menu = None;
+            for id in ["discord", "gmail"] {
+                for gap in [false, true] {
+                    if d.cfg.enabled("floating") != gap {
+                        d.cfg.toggle("floating");
+                    }
+                    d.open(id);
+                    let mut view = View::new(2560., 1440., (-1., -1.), true);
+                    d.draw(&mut view);
+                    let anchor = d.panel_rect(id).unwrap();
+                    let panel = view
+                        .layers
+                        .iter()
+                        .find(|l| l.key == format!("panel:{id}"))
+                        .unwrap();
+                    if gap {
+                        assert!(matches!(panel.effect, Effect::Popup { .. }));
+                        assert!(panel.bounds.y + panel.bounds.height < anchor.y);
+                    } else {
+                        assert!(
+                            matches!(panel.effect, Effect::Attached { anchor: actual } if actual == anchor)
+                        );
+                    }
+                    d.open("");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "offscreen desktop with Windows text metrics"]
+    fn trial_framework_marquee_uses_one_clock_for_both_axes() {
+        let mut d = Desktop::new();
+        d.overlay = true;
+        let (id, _) = d.cfg.import_pill(br#"{"version":1,"name":"Clock","text":"A long heading with {time}","detail":"A long subheading with {date}"}"#).unwrap();
+        d.cfg.set_text("taskbarDate", "YYYY-MM-DD");
+        d.cfg.set_text("taskbarTime", "24 h seconds");
+        d.cfg.set_number("scrollSpeed", 37);
+        d.time = sources::LocalTime {
+            year: 2028,
+            month: 2,
+            day: 29,
+            hour: 13,
+            minute: 4,
+            second: 1,
+        };
+        for edge in ["Top", "Bottom", "Left", "Right"] {
+            d.cfg.set_text("position", edge);
+            let mut v = View::new(2560., 1440., (-1., -1.), true);
+            d.draw(&mut v);
+            let layer = v
+                .layers
+                .iter()
+                .find(|l| l.key == format!("bar:{id}"))
+                .unwrap();
+            assert_eq!(layer.titles.len(), 2, "{edge}");
+            assert!(layer.titles.iter().all(|t| t.speed == 37.));
+            assert!(layer.titles[0].text.ends_with("13:04:01"));
+            assert!(layer.titles[1].text.ends_with("2028-02-29"));
         }
     }
 
@@ -1715,12 +2211,90 @@ mod observation_tests {
         next[1].display = Some(99);
         d.find_closed_launchers(&next);
         assert_eq!(d.closed_launchers, [4]);
+        d.cfg.toggle("separateWindows");
+        d.find_closed_launchers(&next);
+        assert_eq!(d.closed_launchers, [2, 4]);
+        d.cfg.toggle("separateWindows");
         d.windows = next;
         d.find_closed_launchers(&[]);
         assert_eq!(d.closed_launchers, [3, 5]);
         d.windows.clear();
         d.find_closed_launchers(&[]);
         assert!(d.closed_launchers.is_empty());
+    }
+
+    #[test]
+    #[ignore = "offscreen taskbar with synthetic window identities"]
+    fn trial_framework_caption_only_launchers_keep_titles_and_individual_targets() {
+        let mut d = Desktop::new();
+        d.cfg = Settings::default();
+        d.overlay = true;
+        d.apps = vec!["Firefox".to_owned()].into();
+        d.pins.bar = vec!["Firefox".into()];
+        d.pins.hidden.clear();
+        d.windows = (71..=72)
+            .map(|id| {
+                let mut window = Window::caption_fixture("Firefox");
+                window.id = id;
+                window
+            })
+            .collect();
+        let draw = |d: &mut Desktop| {
+            let mut view = View::new(1920., 1080., d.pointer, true);
+            view.collect_access = true;
+            d.draw(&mut view);
+            view
+        };
+        let launchers = draw(&mut d);
+        for id in [71, 72] {
+            let hit = launchers
+                .accessible
+                .iter()
+                .find(|a| a.hit.action == format!("activate:{id}"))
+                .unwrap();
+            assert_eq!(hit.name, "Switch to Firefox");
+            let rect = hit.hit.rect;
+            d.input(Event::Move(
+                rect.x + rect.width * 0.5,
+                rect.y + rect.height * 0.5,
+            ));
+            d.hover_at = Instant::now() - Duration::from_millis(600);
+            d.check_deadlines();
+            let hover = draw(&mut d);
+            assert_eq!(hover.previews.len(), 1);
+            assert_eq!(hover.previews[0].window, id);
+            let layer = hover
+                .layers
+                .iter()
+                .find(|l| l.key == format!("tip:{id}"))
+                .unwrap();
+            assert!(layer.items.iter().any(|item| matches!(
+                &item.paint, glass_ui::view::Paint::Text { value, .. } if value == "Firefox"
+            )));
+            for (command, label) in [
+                ("preview", "Switch to Firefox"),
+                ("closeApp", "Close Firefox"),
+            ] {
+                assert!(
+                    hover
+                        .accessible
+                        .iter()
+                        .any(|a| a.hit.action == format!("{command}:{id}") && a.name == label)
+                );
+            }
+            d.input(Event::Move(-1., -1.));
+            d.tooltip = None;
+        }
+        d.open("switch");
+        let switcher = draw(&mut d);
+        assert_eq!(
+            switcher
+                .previews
+                .iter()
+                .map(|p| p.window)
+                .collect::<Vec<_>>(),
+            [71, 72]
+        );
     }
 
     #[test]
@@ -1758,8 +2332,23 @@ mod observation_tests {
                 .unwrap()
                 .rect;
             d.input(Event::Move(icon.x + 8., icon.y + 8.));
+            d.cfg.set_text("previewMode", "Off");
+            d.hover_at = Instant::now() - Duration::from_millis(1000);
+            d.check_deadlines();
+            assert!(d.tooltip.is_none());
+            d.cfg.set_text("previewMode", "Multiple windows");
+            d.cfg.set_number("previewDelay", 900);
             d.hover_at = Instant::now() - Duration::from_millis(600);
             d.check_deadlines();
+            assert!(d.tooltip.is_none());
+            assert!(
+                d.interval_ms() <= 50,
+                "a long preview delay must not fall back to the idle timer"
+            );
+            d.cfg.set_number("previewDelay", 0);
+            d.input(Event::Move(-1., -1.));
+            d.input(Event::Move(icon.x + 8., icon.y + 8.));
+            assert_eq!(d.tooltip, Some(2));
             let view = draw(&mut d);
             assert_eq!(view.previews.len(), 2);
             let pair = &view.previews;
@@ -1859,7 +2448,7 @@ mod observation_tests {
                 assert!(d.tip_bounds.is_some());
                 if live {
                     let anchor = d.windows.iter().find(|w| Some(w.id) == d.tooltip).unwrap();
-                    let group = bar::preview_group(&d, &d.windows, &anchor.app);
+                    let group = bar::preview_group(&d, &d.windows, anchor);
                     let limit = if primary || group.clone().count() <= 10 {
                         10
                     } else {
@@ -1924,6 +2513,27 @@ mod observation_tests {
         assert!(watch.update(&cfg, "widget:ai", None));
         assert!(watch.codex && !watch.codex_running(previous));
         assert!(watch.codex_running(Some(watch.codex_session)));
+    }
+
+    #[test]
+    fn gaming_releases_builtin_pill_sources_and_restores_open_panels() {
+        let mut cfg = Settings::default();
+        cfg.toggle("island:hardware");
+        let gaming = Gaming::new(&cfg);
+        let mut watch = Watch::default();
+        watch.update(&cfg, "", None);
+        assert!(watch.hardware && watch.codex && watch.meters.network);
+        assert!(watch.update(&cfg, "", Some(&gaming)));
+        assert_eq!(watch.meters, sources::MeterDemand::default());
+        assert!(!watch.hardware && !watch.codex);
+        assert!(watch.update(&cfg, "widget:network", Some(&gaming)));
+        assert!(watch.meters.network && !watch.meters.cpu);
+        assert!(watch.update(&cfg, "hardware", Some(&gaming)));
+        assert!(watch.hardware && watch.meters.cpu && !watch.meters.network);
+        assert!(watch.update(&cfg, "chatgpt", Some(&gaming)));
+        assert!(watch.codex && !watch.hardware);
+        assert!(watch.update(&cfg, "", None));
+        assert!(watch.hardware && watch.codex && watch.meters.network);
     }
 
     #[test]

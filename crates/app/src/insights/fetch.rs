@@ -1,5 +1,6 @@
 //! Opt-in public data. The caller owns scheduling and cancellation. Each
 //! request uses the public HTTPS client's destination, size and time limits.
+use super::forecast::Outlook;
 use crate::widgets::calendar::Date;
 use glass_platform::public_web::{self, Kind, PublicUrl};
 use serde::Deserialize;
@@ -24,6 +25,7 @@ pub(crate) struct Weather {
     pub temperature: f32,
     pub wind: f32,
     pub condition: &'static str,
+    pub(super) outlook: Outlook,
 }
 
 #[derive(Clone, Debug)]
@@ -104,22 +106,41 @@ fn conditions(place: Place, bytes: &[u8]) -> Result<Weather> {
     #[derive(Deserialize)]
     struct Forecast {
         current: Current,
+        #[serde(default)]
+        daily: serde_json::Value,
+        #[serde(default)]
+        hourly: serde_json::Value,
     }
     #[derive(Deserialize)]
     struct Current {
+        #[serde(default)]
+        time: Option<String>,
         temperature_2m: f32,
         wind_speed_10m: f32,
         weather_code: u8,
     }
-    let current = serde_json::from_slice::<Forecast>(bytes)
-        .map_err(|_| WEATHER)?
-        .current;
+    let Forecast {
+        current,
+        daily,
+        hourly,
+    } = serde_json::from_slice(bytes).map_err(|_| WEATHER)?;
     if !(-110.0..=70.0).contains(&current.temperature_2m)
         || !(0.0..=600.0).contains(&current.wind_speed_10m)
     {
         return Err(WEATHER);
     }
-    let condition = match current.weather_code {
+    Ok(Weather {
+        name: place.name,
+        country: place.country,
+        temperature: current.temperature_2m,
+        wind: current.wind_speed_10m,
+        condition: condition(current.weather_code).ok_or(WEATHER)?,
+        outlook: Outlook::read(&daily, &hourly, current.time.as_deref()),
+    })
+}
+
+pub(super) fn condition(code: u8) -> Option<&'static str> {
+    Some(match code {
         0 => "Clear",
         1 => "Mainly clear",
         2 => "Partly cloudy",
@@ -137,23 +158,24 @@ fn conditions(place: Place, bytes: &[u8]) -> Result<Weather> {
         85 | 86 => "Snow showers",
         95 => "Thunderstorm",
         96 | 99 => "Thunderstorm with hail",
-        _ => return Err(WEATHER),
-    };
-    Ok(Weather {
-        name: place.name,
-        country: place.country,
-        temperature: current.temperature_2m,
-        wind: current.wind_speed_10m,
-        condition,
+        _ => return None,
     })
+}
+
+fn forecast_url(place: &Place) -> Result<PublicUrl> {
+    PublicUrl::parse(&format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={:.5}&longitude={:.5}\
+        &current=temperature_2m,wind_speed_10m,weather_code\
+        &daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max,sunrise,sunset\
+        &hourly=temperature_2m,weather_code,precipitation_probability\
+        &temperature_unit=celsius&wind_speed_unit=kmh&timezone=auto&forecast_days=7",
+        place.latitude, place.longitude
+    )).ok_or(WEATHER)
 }
 
 pub(super) fn weather(town: &str, cancel: &AtomicBool) -> Result<Weather> {
     let place = location(&request(&geocoder(town)?, cancel, WEATHER)?)?;
-    let url = PublicUrl::parse(&format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={:.5}&longitude={:.5}&current=temperature_2m,wind_speed_10m,weather_code&temperature_unit=celsius&wind_speed_unit=kmh",
-        place.latitude, place.longitude
-    )).ok_or(WEATHER)?;
+    let url = forecast_url(&place)?;
     conditions(place, &request(&url, cancel, WEATHER)?)
 }
 
@@ -290,11 +312,23 @@ mod tests {
         let place = || {
             location(br#"{"results":[{"name":"Town","country":"Country","latitude":51.3,"longitude":-0.7}]}"#).unwrap()
         };
+        let url = forecast_url(&place()).unwrap();
+        assert_eq!(url.host(), "api.open-meteo.com");
+        for field in [
+            "current=",
+            "hourly=",
+            "daily=",
+            "timezone=auto",
+            "forecast_days=7",
+        ] {
+            assert!(url.as_str().contains(field));
+        }
         let weather = conditions(
             place(),
             br#"{"current":{"temperature_2m":-5.1,"wind_speed_10m":7,"weather_code":71}}"#,
         )
         .unwrap();
+        assert_eq!(weather.outlook.height(300.), 0.);
         assert_eq!(
             (weather.name.as_str(), weather.country.as_str()),
             ("Town", "Country")

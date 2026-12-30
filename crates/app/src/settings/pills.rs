@@ -14,6 +14,15 @@ fn row(key: impl Into<String>, label: impl Into<String>, kind: Kind) -> Row {
 }
 
 impl Settings {
+    pub(crate) fn meter_detail_key(id: &str) -> &'static str {
+        match id {
+            "memory" => "memoryDetail",
+            "cpu" => "cpuDetail",
+            "disk" => "diskDetail",
+            "network" => "networkDetail",
+            _ => "",
+        }
+    }
     pub(crate) fn custom_pills(&self) -> impl Iterator<Item = (&'static str, &Pill)> {
         SLOTS
             .into_iter()
@@ -150,9 +159,9 @@ impl Settings {
                 _ if !self.provider_enabled(id) => "Plugin off",
                 _ if self.custom_placement(id) => "By display",
                 "None" => "Hidden",
-                "Primary" if self.enabled("both") => "Primary display",
-                "Secondary" if self.enabled("both") => "Secondary displays",
-                _ if self.enabled("both") => "All displays",
+                "Primary" if self.multiple_bars() => "Primary display",
+                "Secondary" if self.multiple_bars() => "Secondary displays",
+                _ if self.multiple_bars() => "All displays",
                 _ => "Main display",
             };
             rows.push(row(
@@ -197,7 +206,7 @@ impl Settings {
             if !self.monitors.is_empty() {
                 rows.push(row("settings:Displays", "Displays", Kind::Action));
             }
-            let choices = if self.enabled("both") {
+            let choices = if self.multiple_bars() {
                 PILL_DISPLAYS
             } else {
                 &["All", "None"]
@@ -219,6 +228,21 @@ impl Settings {
             ));
             if self.enabled("unifiedOpacity") {
                 rows.push(row("","The global background setting overrides this opacity. Turn it off in Backgrounds to use this slider.",Kind::Note));
+            }
+            let detail = Self::meter_detail_key(id);
+            if !detail.is_empty() {
+                rows.push(row(
+                    detail,
+                    "Meter detail",
+                    Kind::Choice(super::schema::METER_DETAILS),
+                ));
+            }
+            if id == "network" {
+                rows.push(row(
+                    "networkUnit",
+                    "Transfer rate",
+                    Kind::Choice(super::schema::NETWORK_UNITS),
+                ));
             }
             if id == "disk" {
                 rows.push(row(

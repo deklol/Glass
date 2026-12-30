@@ -1,7 +1,7 @@
 //! On-demand only. The panel owns its snapshot and the worker's only receiver.
 use crate::settings::Settings;
 use glass_platform::{
-    clipboard::{self, Entry},
+    clipboard::{self, ColourFormat, Entry},
     sharex::{self, Capture},
 };
 use glass_ui::view::{Rect, View, wrap};
@@ -25,8 +25,9 @@ enum Reply {
     Cleared,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 enum Review {
+    Colour(usize, String),
     Delete(usize),
     Clear(u32),
 }
@@ -174,6 +175,27 @@ impl History {
                 let id = entry.id.clone();
                 self.run(move || clipboard::select(&id).map(|()| Reply::Copied));
             }
+            ("colour", Some(Item::Windows(entry))) if self.windows && entry.has_text => {
+                self.confirm = Some(Review::Colour(index, entry.id.clone()));
+            }
+            ("rgb" | "hsl", Some(Item::Windows(entry))) if self.windows && entry.has_text => {
+                if let Some(Review::Colour(selected, id)) = review
+                    && selected == index
+                    && id == entry.id
+                {
+                    let format = if verb == "rgb" {
+                        ColourFormat::Rgb
+                    } else {
+                        ColourFormat::Hsl
+                    };
+                    let sequence = clipboard::sequence();
+                    self.run(move || {
+                        clipboard::copy_colour(&id, format, sequence).map(|()| Reply::Copied)
+                    });
+                } else {
+                    self.notice = "Choose the colour again.".into();
+                }
+            }
             ("hide", Some(Item::File(file))) => {
                 self.hidden.insert(0, file.id);
                 self.hidden.truncate(256);
@@ -251,6 +273,8 @@ impl History {
             "Working…"
         } else if clearing {
             "Clear the current clipboard? Past Windows history items will remain."
+        } else if matches!(self.confirm, Some(Review::Colour(..))) {
+            "Copy #RGB or #RRGGBB as a CSS colour. Only this item is read."
         } else if self.confirm.is_some() {
             "Permanently delete this item from Windows clipboard history?"
         } else if !self.notice.is_empty() {
@@ -295,7 +319,9 @@ impl History {
                 false,
             );
         }
-        let limit = (self.items.len() as f32 * HEIGHT - area.height).max(0.);
+        let stacked = self.windows && w < 450.;
+        let height = if stacked { 86. } else { HEIGHT };
+        let limit = (self.items.len() as f32 * height - area.height).max(0.);
         let offset = scroll.clamp(0., limit);
         let outer = v.current_clip();
         v.clip(Some(area));
@@ -303,13 +329,13 @@ impl History {
             .items
             .iter()
             .enumerate()
-            .skip((offset / HEIGHT) as usize)
+            .skip((offset / height) as usize)
         {
-            let top = i as f32 * HEIGHT - offset;
+            let top = i as f32 * height - offset;
             if top >= area.height {
                 break;
             }
-            let row = area.at(0., top, w - 8., HEIGHT - 5.);
+            let row = area.at(0., top, w - 8., height - 5.);
             v.rect(row, 13., v.ink, 0.055);
             let (icon, label) = match item {
                 Item::File(file) => (
@@ -318,9 +344,33 @@ impl History {
                 ),
                 Item::Windows(entry) => ('\u{e77f}', &entry.label),
             };
-            v.icon(row.at(10., 0., 24., row.height), icon, 16., v.dim);
+            let actions: &[(&str, &str)] = if self.confirm == Some(Review::Delete(i)) {
+                &[("Delete", "delete"), ("Cancel", "cancel")]
+            } else if matches!(&self.confirm, Some(Review::Colour(index, _)) if *index == i) {
+                &[
+                    ("Copy RGB", "rgb"),
+                    ("Copy HSL", "hsl"),
+                    ("Cancel", "cancel"),
+                ]
+            } else if matches!(item, Item::Windows(entry) if entry.has_text) {
+                &[
+                    ("Copy", "copy"),
+                    ("Colour…", "colour"),
+                    ("Delete", "review"),
+                ]
+            } else if self.windows {
+                &[("Copy", "copy"), ("Delete", "review")]
+            } else {
+                &[("Copy file", "copy"), ("Hide", "hide")]
+            };
+            let count = actions.len() as f32;
+            let step = ((row.width - 12.) / count).min(80.);
+            let start = row.width - 6. - step * count;
+            let label_width = if stacked { row.width } else { start };
+            let label_height = if stacked { 39. } else { row.height };
+            v.icon(row.at(10., 0., 24., label_height), icon, 16., v.dim);
             v.text(
-                row.at(41., 0., (row.width - 202.).max(1.), row.height),
+                row.at(41., 0., (label_width - 48.).max(1.), label_height),
                 label,
                 13.,
                 v.ink,
@@ -329,17 +379,10 @@ impl History {
             if self.busy() {
                 continue;
             }
-            let actions = if self.confirm == Some(Review::Delete(i)) {
-                [("Delete", "delete"), ("Cancel", "cancel")]
-            } else if self.windows {
-                [("Copy", "copy"), ("Delete", "review")]
-            } else {
-                [("Copy file", "copy"), ("Hide", "hide")]
-            };
-            for (n, (label, verb)) in actions.into_iter().enumerate() {
+            for (n, &(label, verb)) in actions.iter().enumerate() {
                 let cmd = format!("history:{verb}:{i}");
                 v.button(
-                    row.at(row.width - 155. + 74. * n as f32, 9., 72., 32.),
+                    row.at(start + step * n as f32, row.height - 42., step - 4., 32.),
                     label,
                     &cmd,
                     false,
@@ -401,6 +444,7 @@ mod tests {
                     Item::Windows(Entry {
                         id: format!("private-{i}"),
                         label: "Text".into(),
+                        has_text: true,
                     })
                 })
                 .collect(),
@@ -420,6 +464,73 @@ mod tests {
         assert!(!h.busy());
         assert!(cfg.extra(HIDDEN).is_none());
         assert_eq!(h.items.len(), 2);
+    }
+
+    #[test]
+    fn colour_options_stay_on_the_chosen_text_item_and_reject_replaced_rows() {
+        let mut h = History {
+            windows: true,
+            items: vec![
+                Item::Windows(Entry {
+                    id: "private-a".into(),
+                    label: "Text".into(),
+                    has_text: true,
+                }),
+                Item::Windows(Entry {
+                    id: "private-b".into(),
+                    label: "Image".into(),
+                    has_text: false,
+                }),
+            ],
+            ..Default::default()
+        };
+        let mut cfg = Settings::default();
+        let mut scroll = 0.;
+        let actions = render(&h);
+        assert!(actions.iter().any(|a| a == "history:colour:0"));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| a == "history:colour:1" || a.starts_with("history:rgb:"))
+        );
+        assert!(!h.command("colour:0", &mut cfg, &mut scroll));
+        assert!(!h.busy());
+        for width in [320., 528.] {
+            let r = Rect::new(0., 0., width, 500.);
+            let mut view = View::new(r.width, r.height, (-1., -1.), false);
+            view.layer("panel:history", r);
+            view.collect_access = true;
+            h.draw(&mut view, r, 0.);
+            let mut end = 0.;
+            for action in ["history:rgb:0", "history:hsl:0", "history:cancel:0"] {
+                let rect = view
+                    .hits
+                    .iter()
+                    .find(|hit| hit.action == action)
+                    .unwrap()
+                    .rect;
+                assert!(rect.x >= end && rect.width >= 68.);
+                end = rect.x + rect.width;
+                assert!(end <= width - 18.);
+            }
+            assert!(
+                !view
+                    .labels
+                    .iter()
+                    .any(|(id, text)| id.contains("private") || text.contains("private"))
+            );
+        }
+        assert!(!h.command("cancel:0", &mut cfg, &mut scroll));
+        assert!(h.confirm.is_none());
+        assert!(!h.command("colour:0", &mut cfg, &mut scroll));
+        let Item::Windows(entry) = &mut h.items[0] else {
+            unreachable!()
+        };
+        entry.id = "replacement".into();
+        assert!(!h.command("rgb:0", &mut cfg, &mut scroll));
+        assert!(!h.busy() && h.confirm.is_none());
+        assert_eq!(h.notice, "Choose the colour again.");
+        assert!(cfg.extra(HIDDEN).is_none());
     }
 
     #[test]

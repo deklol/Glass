@@ -1,5 +1,18 @@
 # Desktop widget checklist
 
+## Current desktop controls
+
+- **News → Sources → Lead** moves a section's newest story to the front of the paper. The sections keep their tab order. Choose **Unpin** to go back to the usual order. Hiding the lead section clears its pin. If the section has no stories yet, another available headline appears first. A pin on a local file lasts only for the current session.
+- In edit mode the toolbar looks for a free position away from the moveable widgets' corner controls. In a grid, a text-only headline next to a photo uses the extra height for a larger, vertically centred title.
+
+- **News → Sources** shows every original, RSS, Atom and local section. Choose **Hide** to remove its tab and stories from the paper and exclude the publisher from combined refreshes. **Show** restores the saved section. Open an individual section to replace its feed, rename it or restore the original. Imported local files still last only for the session.
+- For a paper consisting entirely of your own feeds, hide the four originals, add your RSS or Atom sources, and switch off **Football results**, **Crypto prices** and **Refresh GOV.UK holidays** in News settings. The calendar can continue marking offline holidays. A hidden calendar or disabled holiday markers also omit the GOV.UK request.
+- **Premier League** accepts an ESPN football club page or numeric ID. Glass stores only the validated number. **Currency** chooses GBP, USD, EUR, CAD or AUD for the five public market quotes. Refresh to fetch a changed club or currency. A failed request keeps the previous edition without displaying old values under a new selection.
+- **Refresh public data** shows the selected publishers, optional services and photo or relay permissions before a request. If no online sources remain, use **Manage sources** to choose one. Changing service selection during a combined refresh can cancel it to avoid publishing stale results.
+- In month view use the wheel for previous or next month, then select the heading to return to today. On a narrow stacked layout, use the calendar heading to change months and the grid to scroll the desktop. Agenda view scrolls marked days first.
+
+The comparison cases below preserve the original preview criteria. The controls above describe the local native revision and still need live desktop checks.
+
 This checklist expands W05, [F13–F18](acceptance.md) and motion case M08. Each box is an open native acceptance check derived from the archived HTML preview. Record evidence and discrepancies alongside the applicable ID before ticking it. Browser file handling, saved examples and optional requests describe the reference only. Use synthetic fixtures for offline tests.
 
 ## F13 · Desktop and editor

@@ -44,6 +44,10 @@ const ASSETS: [(&str, &str); 5] = [
     ("dogecoin", "DOGE"),
 ];
 
+pub(super) const CURRENCIES: &[&str] = &["GBP", "USD", "EUR", "CAD", "AUD"];
+const SYMBOLS: [&str; CURRENCIES.len()] = ["£", "$", "€", "C$", "A$"];
+const CHELSEA: u32 = 363;
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Options {
@@ -51,6 +55,9 @@ pub(super) struct Options {
     pub images: bool,
     pub scores: bool,
     pub markets: bool,
+    pub currency: u8,
+    pub club: u32,
+    pub public_holidays: bool,
 }
 
 impl Default for Options {
@@ -60,6 +67,9 @@ impl Default for Options {
             images: true,
             scores: true,
             markets: true,
+            currency: 0,
+            club: CHELSEA,
+            public_holidays: true,
         }
     }
 }
@@ -67,6 +77,20 @@ impl Default for Options {
 impl Options {
     pub fn validate(&mut self) {
         self.header = plain(&self.header, 42);
+        if self.currency as usize >= CURRENCIES.len() {
+            self.currency = 0;
+        }
+        if !(1..=999_999).contains(&self.club) {
+            self.club = CHELSEA;
+        }
+    }
+
+    pub(super) fn club_label(&self) -> String {
+        if self.club == CHELSEA {
+            "Chelsea".into()
+        } else {
+            format!("ESPN club #{}", self.club)
+        }
     }
 }
 
@@ -75,6 +99,9 @@ pub(super) struct Edition {
     stories: [Vec<Story>; SLOTS],
     saved: [String; SLOTS],
     sources: [Option<Source>; SLOTS],
+    hidden: [bool; SLOTS],
+    lead: Option<usize>,
+    score_club: Option<u32>,
     scores: Vec<Fixture>,
     score_date: String,
     quotes: Vec<Quote>,
@@ -262,11 +289,11 @@ fn score(row: &Value) -> Option<Fixture> {
     })
 }
 
-fn pound_value(value: f64) -> String {
+fn market_value(value: f64, currency: u8) -> String {
     let precision = if value > 100. { 2 } else { 4 };
     let amount = format!("{value:.precision$}");
     let (whole, fraction) = amount.split_once('.').unwrap_or((&amount, ""));
-    let mut result = String::from("£");
+    let mut result = String::from(SYMBOLS[currency as usize]);
     for (i, c) in whole.chars().enumerate() {
         if i > 0 && (whole.len() - i).is_multiple_of(3) {
             result.push(',');
@@ -281,21 +308,23 @@ fn pound_value(value: f64) -> String {
     result
 }
 
-fn quotes(input: &Value) -> Option<Vec<Quote>> {
+fn quotes(input: &Value, currency: u8) -> Option<Vec<Quote>> {
+    let key = CURRENCIES.get(currency as usize)?.to_ascii_lowercase();
+    let key_change = format!("{key}_24h_change");
     ASSETS
         .into_iter()
         .map(|(name, symbol)| {
             let row = input.get(name)?;
-            let gbp = row["gbp"].as_f64()?;
-            let change = row["gbp_24h_change"].as_f64()?;
+            let price = row[&key].as_f64()?;
+            let change = row[&key_change].as_f64()?;
             let updated = row["last_updated_at"].as_f64()?;
-            (gbp.is_finite()
-                && gbp >= 0.
+            (price.is_finite()
+                && price >= 0.
                 && change.is_finite()
                 && (0.0..=253_402_300_799.).contains(&updated))
             .then(|| Quote {
                 symbol: symbol.to_owned(),
-                value: pound_value(gbp.abs()),
+                value: market_value(price.abs(), currency),
                 change: if change == 0. { 0. } else { change },
                 updated: local_time_label(updated as u64),
             })
@@ -346,8 +375,12 @@ impl Edition {
             .map_or(SECTIONS[index].1, |source| &source.publisher)
     }
 
-    fn sections(&self) -> impl Iterator<Item = usize> + '_ {
+    fn configured(&self) -> impl Iterator<Item = usize> + '_ {
         (0..SLOTS).filter(|&i| i < LOCAL || self.sources[i].is_some())
+    }
+
+    fn sections(&self) -> impl Iterator<Item = usize> + '_ {
+        self.configured().filter(|&i| !self.hidden[i])
     }
 
     fn free_slot(&self) -> Option<usize> {
@@ -361,16 +394,18 @@ impl Edition {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    fn front_order(&self) -> impl Iterator<Item = usize> + '_ {
+        self.lead
+            .into_iter()
+            .chain((0..SLOTS).filter(|&i| self.lead != Some(i)))
+            .filter(|&i| !self.hidden[i] && !self.stories[i].is_empty())
+    }
+
     fn visible(&self) -> Vec<(usize, usize)> {
-        if let Some(index) = self.section {
+        if let Some(index) = self.section.filter(|&i| !self.hidden[i]) {
             (0..self.stories[index].len()).map(|i| (index, i)).collect()
         } else {
-            self.stories
-                .iter()
-                .enumerate()
-                .filter(|(_, list)| !list.is_empty())
-                .map(|(index, _)| (index, 0))
-                .collect()
+            self.front_order().map(|i| (i, 0)).collect()
         }
     }
 
@@ -446,7 +481,7 @@ impl Update {
                 .collect::<Option<_>>()
                 .unwrap_or_default();
         }
-        update.quotes = quotes(&data["prices"]).unwrap_or_default();
+        update.quotes = quotes(&data["prices"], 0).unwrap_or_default();
         for (index, region) in ["england-and-wales", "scotland", "northern-ireland"]
             .iter()
             .enumerate()
@@ -726,6 +761,7 @@ impl Widgets {
                 label
             };
             self.web.remove(index);
+            news.hidden[index] = false;
             let source = news.override_source(index);
             source.label = label;
             source.publisher.clone_from(&publisher);
@@ -757,6 +793,7 @@ impl Widgets {
             news.saved[index].clone_from(&update.saved);
         }
         if !update.scores.is_empty() {
+            news.score_club = None;
             news.scores = update.scores;
             news.score_date.clone_from(&update.saved);
             news.score = 0;
@@ -831,6 +868,37 @@ impl Widgets {
         }
         match command {
             "sources" => self.open(Panel::Sources),
+            arg if self.panel == Panel::Sources && arg.starts_with("lead:") => {
+                let Ok(i) = arg[5..].parse::<usize>() else {
+                    return;
+                };
+                if self.news.sections().any(|index| index == i) {
+                    self.news.lead = (self.news.lead != Some(i)).then_some(i);
+                    self.news.select(None);
+                    self.web.layout_changed();
+                }
+            }
+            "club" if self.panel == Panel::Settings(super::Kind::Paper) => self.open(Panel::Club),
+            arg if self.panel == Panel::Sources && arg.starts_with("visible:") => {
+                let Ok(i) = arg[8..].parse::<usize>() else {
+                    return;
+                };
+                if !self.news.configured().any(|index| index == i) {
+                    return;
+                }
+                self.news.hidden[i] ^= true;
+                if self.news.hidden[i] && self.news.lead == Some(i) {
+                    self.news.lead = None;
+                }
+                self.web.visibility_changed(i, self.news.hidden[i]);
+                self.news
+                    .select(self.news.section.filter(|&selected| selected != i));
+                self.news.status.clear();
+                self.news.invalidate_links();
+                if !self.news.hidden[i] {
+                    self.load_news_photos();
+                }
+            }
             arg if arg.starts_with("source:") => {
                 let Ok(index) = arg[7..].parse::<usize>() else {
                     return;
@@ -851,6 +919,12 @@ impl Widgets {
                 }
                 self.cancel_edition();
                 self.web.remove(i);
+                if self.news.lead == Some(i) {
+                    self.news.lead = None;
+                }
+                if i >= LOCAL {
+                    self.news.hidden[i] = false;
+                }
                 if let Some(source) = self.news.sources[i].take() {
                     self.news.stories[i] = source.original;
                     self.news.saved[i] = source.saved;
@@ -879,10 +953,12 @@ impl Widgets {
                 if let Some((name, index)) = command.split_once(':')
                     && let Some(section) = SECTIONS.iter().position(|&(key, _)| name == key)
                     && let Ok(i) = index.parse::<usize>()
+                    && !self.news.hidden[section]
                     && i < self.news.stories[section].len()
                 {
                     self.open(Panel::Article(section, i));
                 } else if let Some(i) = SECTIONS.iter().position(|&(key, _)| command == key)
+                    && !self.news.hidden[i]
                     && (i < LOCAL || self.news.sources[i].is_some())
                 {
                     self.news.select(Some(i));
@@ -900,20 +976,17 @@ fn local_time_label(seconds: u64) -> String {
 }
 
 fn quote_time(seconds: u64) -> String {
-    let mut days = seconds / 86400;
-    let mut date = Date {
+    let epoch = Date {
         year: 1970,
         month: 1,
         day: 1,
     };
-    // The Gregorian pattern repeats every 400 years.
-    date.year += (days / 146097) as i32 * 400;
-    days %= 146097;
-    while days >= u64::from(date.length()) {
-        days -= u64::from(date.length());
-        date = date.shift(1);
-    }
-    date.day += days as u32;
+    let Some(date) = i32::try_from(seconds / 86400)
+        .ok()
+        .and_then(|days| epoch.add_days(days))
+    else {
+        return String::new();
+    };
     format!(
         "{} {} · {:02}:{:02} UTC",
         date.short(),
@@ -1074,6 +1147,10 @@ mod tests {
         let adjacent = card("wd:news:UK:1");
         let next = card("wd:news:UK:2");
         assert_eq!(photo.height, adjacent.height);
+        let title = view.layers.iter().flat_map(|layer| &layer.items).find(|draw| {
+            matches!(&draw.paint, glass_ui::view::Paint::Text {value, ..} if value == "Text only")
+        }).unwrap().rect;
+        assert!((title.y - adjacent.y - adjacent.height * 0.5).abs() < 14.);
         assert_eq!(adjacent.x - (photo.x + photo.width), 8.);
         assert_eq!(next.y - (photo.y + photo.height), 8.);
         assert_eq!(photo.x - r.x, photo.y - r.y);
@@ -1355,9 +1432,9 @@ mod tests {
 
     #[test]
     fn pound_prices_reject_partial_sets_and_format_small_values() {
-        assert!(quotes(&json!({"bitcoin":{"gbp":200}})).is_none());
-        assert_eq!(pound_value(10050.478), "£10,050.48");
-        assert_eq!(pound_value(0.12345), "£0.1235");
+        assert!(quotes(&json!({"bitcoin":{"gbp":200}}), 0).is_none());
+        assert_eq!(market_value(10050.478, 0), "£10,050.48");
+        assert_eq!(market_value(0.12345, 0), "£0.1235");
         assert!(bright(0xffffff));
         assert!(!bright(0x18181b));
     }

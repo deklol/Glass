@@ -13,6 +13,33 @@ pub(super) struct Editor {
 }
 
 impl Widgets {
+    // Keep only an integer. The worker always builds its own allowlisted URL.
+    pub(in crate::widgets) fn club_id(&self) -> Option<u32> {
+        let input = self.input.trim();
+        let id = if input.starts_with("https://") {
+            let url = read::sport(input)?;
+            let path = url.as_str().split(['?', '#']).next()?;
+            let (prefix, suffix) = path.split_once("/team/_/id/")?;
+            if !prefix.ends_with("/football") && !prefix.ends_with("/soccer") {
+                return None;
+            }
+            suffix.split('/').next()?.parse().ok()?
+        } else {
+            input.parse().ok()?
+        };
+        (1..=999_999).contains(&id).then_some(id)
+    }
+
+    pub(in crate::widgets) fn save_club(&mut self) {
+        if let Some(id) = self.club_id() {
+            if self.prefs.news.club != id {
+                self.cancel_refresh();
+                self.prefs.news.club = id;
+            }
+            self.open(Panel::Settings(crate::widgets::Kind::Paper));
+        }
+    }
+
     pub(in crate::widgets) fn source_heading(&self, index: usize) -> String {
         if index < LOCAL || self.news.sources[index].is_some() {
             format!("Edit source · {}", self.news.section_name(index))
@@ -383,44 +410,75 @@ impl Widgets {
     pub(in crate::widgets::paper) fn refresh_editor(&mut self, view: &mut View, area: Rect) {
         let mut lines = Vec::new();
         let mut add = |text: &str| lines.extend(wrap(text, area.width, 14.));
-        let originals = (0..LOCAL)
-            .filter(|&i| self.news.sources[i].is_none())
-            .map(|i| SECTIONS[i].1)
-            .collect::<Vec<_>>();
-        if !originals.is_empty() {
-            add(&format!("News publishers · {}", originals.join(", ")));
+        let mut enabled = false;
+        let mut photos = false;
+        for source in self.refresh_sources() {
+            enabled = true;
+            match source {
+                RequestSource::Club(_) => add(&format!(
+                    "ESPN · Premier League · {}",
+                    self.prefs.news.club_label()
+                )),
+                RequestSource::Currency(i) => {
+                    add(&format!("CoinGecko · {} prices", CURRENCIES[i as usize]))
+                }
+                RequestSource::BankHolidays => add("GOV.UK · Bank holidays"),
+                RequestSource::Feed(i, config) => {
+                    photos |= self.prefs.news.images;
+                    if let Some(c) = config {
+                        if let Some(url) = read::checked(&c.url) {
+                            let relay = if c.relay {
+                                " · RSS2JSON may receive the feed URL on failure"
+                            } else {
+                                ""
+                            };
+                            let pages = if c.metadata && self.prefs.news.images {
+                                " · Read article pages for photos"
+                            } else {
+                                ""
+                            };
+                            add(&format!(
+                                "{} · {}{relay}{pages}",
+                                self.news.section_name(i),
+                                url.host()
+                            ));
+                        }
+                    } else {
+                        add(&format!(
+                            "{} · {}",
+                            self.news.section_name(i),
+                            SECTIONS[i].1
+                        ));
+                    }
+                }
+            }
+        }
+        if !enabled {
+            view.center(
+                area.at(0., 0., area.width, 42.),
+                "No public sources selected",
+                15.,
+                view.ink,
+                true,
+            );
+            view.button(
+                area.at(0., 52., area.width, 38.),
+                "Manage sources",
+                "wd:news:sources",
+                true,
+            );
+            return;
         }
         add(
-            "This one-time refresh contacts ESPN for Chelsea results, CoinGecko for GBP prices and GOV.UK for bank holidays.",
-        );
-        add(
-            "It also checks your public feeds. Local files stay on this device. Failed sections keep their previous data.",
+            "Only the sources above refresh once. Local files stay on this device. Failed sections keep their previous data.",
         );
         add(if self.web.read_only {
             "Session only · Saving is unavailable."
         } else {
             "Feed URLs, text and up to 8 MB of public photos reopen offline."
         });
-        if self.prefs.news.images {
+        if photos {
             add("Photos are on. This can contact image hosts and approved article pages.");
-        }
-        let images = self.prefs.news.images;
-        for section in self.web.archive.feeds.values() {
-            if let Some(c) = &section.config
-                && let Some(url) = read::checked(&c.url)
-            {
-                let relay = if c.relay {
-                    "Share URL with RSS2JSON on failure"
-                } else {
-                    "No relay"
-                };
-                let pages = if c.metadata && images {
-                    "Read article pages for photos"
-                } else {
-                    "No article lookup"
-                };
-                add(&format!("{} · {relay} · {pages}", url.host()));
-            }
         }
         let top = lines.len() as f32 * 24. + 16.;
         let y = self.panel_offset(top + 42., area.height);

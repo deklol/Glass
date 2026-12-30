@@ -1619,10 +1619,11 @@ impl Canvas<'_> {
                         .text(value, *size, DWRITE_FONT_WEIGHT_NORMAL, font)?;
                     self.label(&label, r.x + (r.width - label.width) / 2., cy, *rgb)?;
                 }
-                Paint::AppIcon(id, _, invert, ink) => {
+                Paint::AppIcon(source, _, invert, ink) => {
                     let r = icon_rect(r, self.scale);
                     let edge = (r.width.max(r.height) * self.scale).round().clamp(1., 256.) as u32;
-                    if let Some(bitmap) = self.icon(*id, edge) {
+                    // Keep the catalogue and each live class icon under separate cache keys.
+                    if let Some(bitmap) = source.resolve(|id| self.icon(id, edge)) {
                         if monochrome {
                             self.filtered_bitmap(r, &bitmap, monochrome_matrix(*invert))?;
                         } else if *invert {
@@ -1657,7 +1658,7 @@ impl Canvas<'_> {
                         }
                     }
                 }
-                Paint::Image(bytes) => {
+                Paint::CustomIcon(_, bytes) | Paint::Image(bytes) => {
                     if let Ok(bitmap) = self.decode(bytes, r, 0.5) {
                         if monochrome {
                             self.filtered_bitmap(r, &bitmap, monochrome_matrix(false))?;
@@ -1898,13 +1899,44 @@ mod tests {
             RoInitialize(RO_INIT_SINGLETHREADED).unwrap();
             let scaler = IconScaler::new().unwrap();
             for edge in [17, 26, 52, 104] {
+                // Compare to the exact AppsFolder item, independently of the
+                // catalogue's fallback chain. A generic opaque tile must fail.
+                let registered =
+                    crate::catalog::package_image(index, edge).expect("Calculator artwork");
+                let bitmap = scaler
+                    .factory
+                    .CreateBitmapFromHBITMAP(
+                        *registered,
+                        Default::default(),
+                        WICBitmapUsePremultipliedAlpha,
+                    )
+                    .unwrap();
+                let (expected, dims) = scale_icon(&scaler.factory, &bitmap, edge).unwrap();
                 let (source, size) = catalog_source(&scaler.factory, index, edge).unwrap();
+                assert_eq!((size.width, size.height), (dims.width, dims.height));
                 assert!(size.width <= edge && size.height <= edge);
                 let mut bytes = vec![0; (size.width * size.height * 4) as usize];
                 source
                     .CopyPixels(std::ptr::null(), size.width * 4, &mut bytes)
                     .unwrap();
                 assert!(bytes.chunks_exact(4).any(|p| p[3] > 128));
+                let mut reference = vec![0; bytes.len()];
+                expected
+                    .CopyPixels(std::ptr::null(), dims.width * 4, &mut reference)
+                    .unwrap();
+                assert!(
+                    bytes == reference,
+                    "registered Calculator pixels differ at {edge}px"
+                );
+                if edge == 52 && std::env::var_os("GLASS_TEST_SHOW_CALCULATOR").is_some() {
+                    use base64::{Engine, engine::general_purpose::STANDARD};
+                    println!(
+                        "CALCULATOR_BGRA {} {} {}",
+                        size.width,
+                        size.height,
+                        STANDARD.encode(bytes)
+                    );
+                }
             }
             drop(scaler);
             RoUninitialize();

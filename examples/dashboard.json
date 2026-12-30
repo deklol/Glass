@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "name": "At a glance",
+  "text": "{time}",
+  "detail": "Open windows · {windows}",
+  "icon": "apps",
+  "width": 156,
+  "rows": [
+    { "label": "Hardware", "value": "CPU {cpu} · RAM {memory}", "open": "hardware" },
+    { "label": "Network", "value": "Down {down} · Up {up}", "open": "network" },
+    { "label": "Audio", "value": "Application volumes", "open": "mixer" },
+    { "label": "Local status", "value": "{value} · {detail}" }
+  ]
+}

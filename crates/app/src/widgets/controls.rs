@@ -218,18 +218,13 @@ impl Widgets {
         view: &mut View,
         kind: Kind,
         bounds: Rect,
+        radius: f32,
         shell_accent: u32,
     ) {
         let id = kind.id();
         let active = self.grabbed == Some(kind);
         let outline = if active { shell_accent } else { 0xffffff };
-        view.outline(
-            bounds,
-            self.prefs.item(kind).radius(kind, view),
-            outline,
-            0.72,
-            2.,
-        );
+        view.outline(bounds, radius, outline, 0.72, 2.);
         // The desktop clips at the physical display edge even with an expanded
         // window region. Move only the handles that could swing past that edge.
         // Keep the same inset while grabbed so the resize handle stays put.
@@ -311,8 +306,26 @@ impl Widgets {
         actions.push(("Snap to grid".into(), "wd:snap".into()));
         actions.push(("Done".into(), "wd:done".into()));
         let content = 120. * actions.len() as f32;
-        let width = (content + 10.).min(view.width * 0.98);
-        let r = Rect::new(view.width - width - 5., 12., width, 46.);
+        let width = (content + 10.).min((view.width - 10.).max(1.));
+        let right = view.width - width - 5.;
+        // Widget handles are drawn first. Place the toolbar in the first free
+        // slot so a widget at the upper right still has a reachable gear.
+        let r = [12., 72., view.height - 58., view.height - 118.]
+            .into_iter()
+            .flat_map(|y| [right, 5.].map(move |x| Rect::new(x, y, width, 46.)))
+            .find(|r| {
+                r.y >= 0.
+                    && r.y + r.height <= view.height
+                    && !view.hits.iter().any(|h| {
+                        let overlap = r.intersection(expand(h.rect, 6.));
+                        overlap.width > 0.
+                            && overlap.height > 0.
+                            && ["wd:remove:", "wd:settings:", "wd:resize:"]
+                                .into_iter()
+                                .any(|s| h.action.starts_with(s))
+                    })
+            })
+            .unwrap_or(Rect::new(right, 12., width, 46.));
         let limit = (content + 10. - width).max(0.);
         if self.toolbar_view.is_none() && self.toolbar_scroll == 0. {
             self.toolbar_scroll = limit;
@@ -351,8 +364,16 @@ impl Widgets {
             Panel::Source(index) => (self.source_heading(index), 620., 575.),
             Panel::Refresh => ("Refresh public data".into(), 560., 440.),
             Panel::Article(section, _) => (self.news.section_name(section).into(), 580., 520.),
-            Panel::Markets => ("Markets · GBP".into(), 540., 390.),
-            Panel::Scores => ("Chelsea · Premier League".into(), 540., 390.),
+            Panel::Markets => (
+                format!(
+                    "Markets · {}",
+                    super::paper::CURRENCIES[self.prefs.news.currency as usize]
+                ),
+                540.,
+                390.,
+            ),
+            Panel::Scores => ("Football results".into(), 540., 390.),
+            Panel::Club => ("Premier League club".into(), 496., 242.),
         };
         let page = crate::panels::PageSize::fit(
             (view.width, view.height),
@@ -377,6 +398,7 @@ impl Widgets {
             Panel::Refresh => "widget:refresh".into(),
             Panel::Markets => "widget:markets".into(),
             Panel::Scores => "widget:scores".into(),
+            Panel::Club => "widget:club".into(),
             Panel::Header => "widget:header".into(),
             Panel::Colour(..) => "widget:colour".into(),
             Panel::Events(_) => "widget:events".into(),
@@ -471,6 +493,50 @@ impl Widgets {
                                 format!("wd:delete:{i}"),
                             );
                         }
+                    }
+                }
+                Panel::Club => {
+                    let body = body.at(0., -self.panel_offset(144., body.height), body.width, 144.);
+                    view.text(
+                        body.at(0., 0., body.width, 25.),
+                        "Paste an ESPN team link or enter the numeric club ID.",
+                        13.,
+                        view.ink,
+                        false,
+                    );
+                    self.input_field(
+                        view,
+                        body.at(0., 32., body.width, 38.),
+                        "ESPN club link or ID",
+                    );
+                    let parsed = self.club_id();
+                    let message = match parsed {
+                        Some(id) => format!("Refresh public feeds to load results for club #{id}."),
+                        None if self.input.is_empty() => {
+                            format!("Current club · {}", self.prefs.news.club_label())
+                        }
+                        None => "Use the link to the club's football page on ESPN.".into(),
+                    };
+                    view.text(
+                        body.at(0., 72., body.width, 25.),
+                        message,
+                        13.,
+                        view.dim,
+                        false,
+                    );
+                    view.button(
+                        body.at(0., 105., 92., 36.),
+                        "Back",
+                        "wd:settings:paper",
+                        false,
+                    );
+                    if parsed.is_some() {
+                        view.button(
+                            body.at(body.width - 95., 105., 95., 36.),
+                            "Save",
+                            "wd:submit",
+                            true,
+                        );
                     }
                 }
                 Panel::Header => {
@@ -609,7 +675,19 @@ impl Widgets {
                 Row::segments("Layout", "style", &["Feature", "Grid", "List"], item.style),
                 Row::on("Story photos", prefs.news.images, "images"),
                 Row::on("Crypto prices", prefs.news.markets, "markets"),
-                Row::on("Chelsea results", prefs.news.scores, "scores"),
+                Row::segments(
+                    "Currency",
+                    "currency",
+                    super::paper::CURRENCIES,
+                    prefs.news.currency,
+                ),
+                Row::on("Football results", prefs.news.scores, "scores"),
+                Row::action("Premier League", prefs.news.club_label(), "wd:news:club"),
+                Row::on(
+                    "Refresh GOV.UK holidays",
+                    prefs.news.public_holidays,
+                    "publicHolidays",
+                ),
                 Row::action("Refresh data", "Refresh", "wd:news:refresh"),
                 Row::action("Local edition", "Open local file", "loadEdition"),
             ],
@@ -749,6 +827,14 @@ impl Widgets {
                 "theme" if i < 3 => item.theme = i,
                 "format" if kind == Kind::Clock && i < 2 => prefs.twelve_hour = i == 0,
                 "date" if kind == Kind::Clock && i < 5 => prefs.date_format = i,
+                "currency"
+                    if kind == Kind::Paper
+                        && (i as usize) < super::paper::CURRENCIES.len()
+                        && i != prefs.news.currency =>
+                {
+                    prefs.news.currency = i;
+                    self.cancel_refresh();
+                }
                 _ => {}
             }
             return;
@@ -774,7 +860,12 @@ impl Widgets {
             "format" => prefs.twelve_hour ^= true,
             "date" => prefs.date_format = (prefs.date_format + 1) % 5,
             "seconds" => prefs.seconds ^= true,
-            "holidays" => prefs.holidays ^= true,
+            "holidays" if kind == Kind::Calendar => {
+                prefs.holidays ^= true;
+                if !prefs.holidays {
+                    self.cancel_refresh();
+                }
+            }
             "region" => prefs.region = (prefs.region + 1) % 3,
             "size" => prefs.dock.size = adjust(prefs.dock.size, 18, 66),
             "gap" => prefs.dock.space = adjust(prefs.dock.space, 2, 38),
@@ -784,13 +875,22 @@ impl Widgets {
             "images" => {
                 prefs.news.images ^= true;
                 if !prefs.news.images {
-                    self.cancel_refresh();
+                    self.cancel_news_photos();
                 } else {
                     self.load_news_photos();
                 }
             }
-            "markets" => prefs.news.markets ^= true,
-            "scores" => prefs.news.scores ^= true,
+            "markets" | "scores" | "publicHolidays" if kind == Kind::Paper => {
+                let enabled = match key {
+                    "markets" => &mut prefs.news.markets,
+                    "scores" => &mut prefs.news.scores,
+                    _ => &mut prefs.news.public_holidays,
+                };
+                *enabled ^= true;
+                if !*enabled {
+                    self.cancel_refresh();
+                }
+            }
             _ => {}
         }
     }

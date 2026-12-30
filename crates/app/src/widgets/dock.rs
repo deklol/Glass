@@ -404,14 +404,8 @@ impl Widgets {
                     pressed: view.pressed == Some(target.intersection(r)),
                 });
             }
-            if let Some(window) = windows
-                .iter()
-                .find(|w| w.has_app_name() && w.app.eq_ignore_ascii_case(pin))
-            {
-                let image = self
-                    .apps
-                    .position(pin)
-                    .map_or(window.icon_id(), |i| -(i as isize) - 1);
+            if let Some(window) = windows.iter().find(|w| w.matches_app(pin)) {
+                let image = self.apps.window_icon(window);
                 view.app_icon(icon, image, pin);
                 view.hit(target, format!("activate:{}", window.id));
             } else if let Some(i) = self.apps.unique(pin) {
@@ -619,12 +613,10 @@ impl Widgets {
                 .pins
                 .iter()
                 .position(|pin| pin.eq_ignore_ascii_case(name));
-            let window = windows
-                .iter()
-                .find(|w| w.has_app_name() && w.app.eq_ignore_ascii_case(name));
+            let window = windows.iter().find(|w| w.matches_app(name));
             let id = window
-                .map(|w| w.icon_id())
-                .or_else(|| self.apps.unique(name).map(|i| -(i as isize) - 1));
+                .map(|w| self.apps.window_icon(w))
+                .or_else(|| self.apps.unique(name).map(|i| (-(i as isize) - 1).into()));
             if view.over(row) || position.is_some() {
                 view.rect(row, 10., view.ink, 0.08);
             }
@@ -779,8 +771,7 @@ mod tests {
         widgets.command("wd:pin:ÉDITOR");
         let mut running = Window::fixture();
         running.app = "Éditor".into();
-        let mut fallback = Window::fixture();
-        fallback.app.clone_from(&fallback.title);
+        let fallback = Window::caption_fixture("Track 1");
         let draw = |w: &mut Widgets, windows: &[Window]| {
             let mut view = View::new(400., 300., (-1., -1.), false);
             let area = Rect::new(0., 0., 400., 300.);
@@ -790,19 +781,16 @@ mod tests {
                 .items
                 .iter()
                 .find_map(|item| match &item.paint {
-                    Paint::AppIcon(id, name, ..) if name == "ÉDITOR" => Some(*id),
+                    Paint::AppIcon(source, name, ..) if name == "ÉDITOR" => Some(source.primary()),
                     _ => None,
                 })
         };
-        assert_eq!(
-            draw(&mut widgets, std::slice::from_ref(&running)),
-            Some(running.id)
-        );
+        assert_eq!(draw(&mut widgets, std::slice::from_ref(&running)), Some(-1));
         let cache = widgets.choices.as_ref().unwrap();
         assert_eq!(cache.rows.len(), 2);
         let rows = cache.rows.as_ptr();
         running.id = 86;
-        assert_eq!(draw(&mut widgets, &[fallback, running]), Some(86));
+        assert_eq!(draw(&mut widgets, &[fallback, running]), Some(-1));
         assert_eq!(widgets.choices.as_ref().unwrap().rows.as_ptr(), rows);
         let extra = Window::fixture();
         assert_eq!(draw(&mut widgets, &[extra]), Some(-1));
@@ -813,6 +801,18 @@ mod tests {
         widgets.command("wd:pin:ÉDITOR");
         assert_eq!(draw(&mut widgets, &[]), None);
         assert_eq!(widgets.first_choice.as_deref(), Some("éditeur"));
+
+        // A portable tool without a catalogue entry still follows the live
+        // window when the cached list of names does not change.
+        widgets.set_apps(Vec::<String>::new());
+        let mut portable = Window::fixture();
+        portable.app = "ÉDITOR".into();
+        assert_eq!(
+            draw(&mut widgets, std::slice::from_ref(&portable)),
+            Some(portable.id)
+        );
+        portable.id = 91;
+        assert_eq!(draw(&mut widgets, &[portable]), Some(91));
     }
 
     #[test]

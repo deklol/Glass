@@ -10,6 +10,9 @@ pub(super) struct Archive {
     originals: BTreeMap<usize, Section>,
     pub(super) feeds: BTreeMap<usize, Section>,
     pub(super) front: u64,
+    hidden: [bool; SLOTS],
+    lead: Option<usize>,
+    club: Option<u32>,
     scores: Vec<Fixture>,
     score_stamp: u64,
     markets: Vec<Quote>,
@@ -78,7 +81,14 @@ impl Widgets {
                 }
             }
         }
-        if saved.score_stamp <= LAST_TIME
+        for i in 0..SLOTS {
+            self.news.hidden[i] = saved.hidden[i] && (i < LOCAL || self.news.sources[i].is_some());
+        }
+        self.news.lead = saved
+            .lead
+            .filter(|&i| self.news.sections().any(|slot| slot == i));
+        if saved.club.unwrap_or(CHELSEA) == self.prefs.news.club
+            && saved.score_stamp <= LAST_TIME
             && (1..=5).contains(&saved.scores.len())
             && saved.scores.iter().all(|s| {
                 !s.home.is_empty()
@@ -99,7 +109,8 @@ impl Widgets {
                 q.symbol == symbol
                     && q.change.is_finite()
                     && q.updated.len() <= 80
-                    && q.value.starts_with('£')
+                    && q.value
+                        .starts_with(SYMBOLS[self.prefs.news.currency as usize])
                     && q.value.len() < 64
             })
         {
@@ -123,6 +134,11 @@ impl Widgets {
         if !std::mem::take(&mut self.web.changed) || self.web.read_only {
             return None;
         }
+        self.web.archive.hidden = self.news.hidden;
+        self.web.archive.lead = self
+            .news
+            .lead
+            .filter(|&i| self.news.sources[i].is_none() || self.web.custom(i));
         let value = serde_json::to_value(&self.web.archive).ok();
         if let Some(value) = value
             && serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() <= LIMIT)
@@ -139,7 +155,6 @@ impl Widgets {
 
     pub(super) fn publish(&mut self, mut data: Data, fresh: bool) {
         if fresh
-            && self.prefs.news.images
             && let Data::News(i, section) = &mut data
             && self.same_source(*i, section.config.as_ref())
         {
@@ -180,6 +195,8 @@ impl Widgets {
                 self.web.fresh[i] = fresh;
             }
             Data::Scores(scores) => {
+                archive.club = Some(self.prefs.news.club);
+                news.score_club = archive.club;
                 if fresh {
                     archive.score_stamp = now();
                 }

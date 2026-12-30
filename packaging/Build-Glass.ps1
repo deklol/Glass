@@ -7,12 +7,49 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$CloseHelperHash,
     [string]$TimestampServer,
     [switch]$StageSelfSigned,
+    [switch]$AllowManualClients,
     [ValidateNotNullOrEmpty()][string]$PreviousRelease,
     [ValidatePattern('\A[a-fA-F0-9]{64}\z')][string]$PreviousHash,
     [switch]$Standalone
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+function Get-GlassProviderProfile([IO.TextReader]$Binary, [string]$Spotify, [string]$Discord, [string]$Gmail,
+                                  [bool]$Manual, [bool]$Staging) {
+    if ($Manual -and !$Staging) { throw 'Only private staging may allow manual Spotify or Discord registration.' }
+    if (!$Manual -and (!$Spotify -or !$Discord)) {
+        throw 'Spotify and Discord publisher IDs are required. Set them before compiling and packaging. See docs/provider-setup.md.'
+    }
+    if ($Spotify -and $Spotify -cnotmatch '\A[0-9a-fA-F]{32}\z') { throw 'Invalid Spotify public client ID.' }
+    [uint64]$number = 0
+    if ($Discord -and ($Discord -cnotmatch '\A[1-9][0-9]{16,19}\z' -or ![uint64]::TryParse($Discord, [ref]$number))) {
+        throw 'Invalid Discord public application ID.'
+    }
+    if ($Gmail -and ($Gmail.Length -gt 192 -or $Gmail -cnotmatch '\A[0-9]+(?:-[a-zA-Z0-9_-]+)?\.apps\.googleusercontent\.com\z')) {
+        throw 'Invalid Google desktop client ID.'
+    }
+    # Search the reviewed binary, never its launch environment. Keep enough
+    # overlap for the longest supported ID, including across buffer boundaries.
+    $ids = @($Spotify, $Discord, $Gmail)
+    $profile = [char[]]'---'
+    $buffer = [char[]]::new(65536)
+    $tail = ''
+    while (($count = $Binary.ReadBlock($buffer, 0, $buffer.Length)) -gt 0) {
+        $block = $tail + [string]::new($buffer,0,$count)
+        foreach ($i in 0..2) {
+            if ($ids[$i] -and $block.Contains($ids[$i])) { $profile[$i] = 'SDG'[$i] }
+        }
+        $tail = $block.Substring([Math]::Max(0, $block.Length - 191))
+    }
+    foreach ($i in 0..2) {
+        if ($ids[$i] -and $profile[$i] -eq '-') {
+            $service = @('Spotify','Discord','Gmail')[$i]
+            throw "The reviewed executable lacks the configured $service ID. Recompile before packaging."
+        }
+    }
+    -join $profile
+}
 
 function Assert-GlassTimestampServer([string]$Server, [bool]$Staging) {
     if ($Staging) {
@@ -168,6 +205,7 @@ function Copy-GlassRecovery([string]$Folder, [string]$Hash, [string]$Destination
         foreach ($field in $previous.Data.PSObject.Properties) {
             if ($field.Value -isnot [string]) { throw 'Unexpected recovery record value.' }
             if ($field.Name -cin 'Name','Version','Publisher','Signer','Architecture','StartupTask') { continue }
+            if ($field.Name -ceq 'ProviderProfile' -and $field.Value -cmatch '\A[S-][D-][G-]\z') { continue }
             if ($field.Name -ceq 'RecoveryVersion' -and $field.Value -match '\A[0-9]+\.[0-9]+\.[0-9]+\.0\z') { continue }
             if ($field.Name -cnotin $digests -or $field.Value -notmatch '\A[a-f0-9]{64}\z') {
                 throw 'Unexpected recovery record field or digest.'
@@ -309,6 +347,13 @@ function Copy-GlassBinary($Source, $Target, $Hash) {
     } finally { $reader.Dispose() }
 }
 Copy-GlassBinary $binary $exe $ExecutableHash
+$reader = [IO.StreamReader]::new($exe, [Text.Encoding]::ASCII, $false)
+try {
+    $providers = Get-GlassProviderProfile $reader $env:GLASS_SPOTIFY_CLIENT_ID $env:GLASS_DISCORD_APPLICATION_ID `
+        $env:GLASS_GOOGLE_CLIENT_ID $AllowManualClients.IsPresent $StageSelfSigned.IsPresent
+} finally { $reader.Dispose() }
+if ($providers -cnotlike 'SD*') { Write-Warning 'Manual registration enabled for a private development build.' }
+if ($providers[2] -eq '-') { Write-Warning 'Gmail needs a user-supplied Google Desktop client ID.' }
 Copy-GlassBinary (Join-Path $root 'target\release\glass-close.exe') $helper $CloseHelperHash
 $guide = Join-Path $root 'docs\accounts.html'
 $helpFile = Get-Item -LiteralPath $guide
@@ -381,6 +426,7 @@ $metadata = [ordered]@{
     Signer = $cert.Thumbprint
     Architecture = $identity.ProcessorArchitecture
     StartupTask = 'GlassDesktop'
+    ProviderProfile = $providers
     SourceExecutable = $ExecutableHash
     SourceCloseHelper = $CloseHelperHash
     CloseHelper = (Get-FileHash -LiteralPath $helper).Hash

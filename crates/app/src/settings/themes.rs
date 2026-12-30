@@ -95,7 +95,7 @@ pub(super) fn default_number(theme: &str, key: &str) -> i32 {
     }
 }
 
-fn appearance_key(key: &str) -> bool {
+pub(super) fn appearance_key(key: &str) -> bool {
     DIMENSIONS.contains(&key)
         || colours::OVERRIDES.contains(&key)
         || key.starts_with("pillColor.")
@@ -126,8 +126,8 @@ fn appearance_key(key: &str) -> bool {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Appearance {
-    values: BTreeMap<String, Value>,
-    opacity: BTreeMap<String, u8>,
+    pub(super) values: BTreeMap<String, Value>,
+    pub(super) opacity: BTreeMap<String, u8>,
 }
 
 impl Settings {

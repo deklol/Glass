@@ -6,7 +6,7 @@
 
 Get the signed Windows x64 installer from a trusted publisher. Check its SHA-256 against the value supplied independently and verify the executable’s publisher under **Properties → Digital Signatures**. Stop if either check fails. Use a local folder without links, cloud redirection or square brackets.
 
-Double-click **Glass-Setup-0.1.37.exe** from your ordinary Windows account. If you received a ZIP, verify it and extract the entire archive to a new folder. Keep the eight setup files and any bundled `Recovery` folder together. Verify and open **GlassSetup.exe**.
+Double-click **Glass-Setup-0.1.38.exe** from your ordinary Windows account. If you received a ZIP, verify it and extract the entire archive to a new folder. Keep the eight setup files and any bundled `Recovery` folder together. Verify and open **GlassSetup.exe**.
 
 1. **Welcome** — Choose **Get started**. Both fresh installs and manual upgrades follow these five steps.
 2. **Preferences** — Choose whether Glass starts at sign-in. This defaults to on for new installations. Upgrades preserve the current choice. Review the optional [administrator close permission](#closing-administrator-windows). Keep **Windows restore point** selected for an automatic request, use a point you created in the last hour or clear the option to skip it.
@@ -89,7 +89,7 @@ For a private rehearsal, [New-GlassSigner.ps1](New-GlassSigner.ps1) creates a de
 
 For distribution, obtain a publicly trusted code signing identity and the approved RFC 3161 timestamp URL from your provider. The publisher build uses [SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool) with SHA-256 signatures and timestamps for the executables, PowerShell scripts and MSIX. It requires Windows machine trust, online revocation checks and third-party roots in `LocalMachine\AuthRoot` for both the signing and timestamp chains. Any SignTool warning or missing timestamp stops the build. These checks cannot issue a certificate or establish trust on another computer. Verify the kit in a clean Windows guest with no Glass test certificate before distribution.
 
-After reviewing the frozen release builds of `glass.exe` and `glass-close.exe`, supply both independently recorded SHA-256 hashes and the selected certificate's thumbprint to [Build-Glass.ps1](Build-Glass.ps1). The SDK tools sign only copies. The build sets the [manifest](AppxManifest.xml) publisher from the certificate. The manifest version must match the workspace version plus a fourth zero.
+Keep the [publisher registration variables](../docs/provider-setup.md) set across compilation and packaging. After reviewing the frozen release builds of `glass.exe` and `glass-close.exe`, supply both independently recorded SHA-256 hashes and the selected certificate's thumbprint to [Build-Glass.ps1](Build-Glass.ps1). The SDK tools sign only copies. The build sets the [manifest](AppxManifest.xml) publisher from the certificate. The manifest version must match the workspace version plus a fourth zero.
 
 ```powershell
 $build = @{
@@ -120,7 +120,7 @@ Add `-Standalone` to the standard staging or publisher build. It requires Window
 For a separate read-only check, set `$kit` to the full build output folder. Supply the independently recorded SHA-256 hashes for `GlassSetup.exe`, `Release.json` and the standalone EXE respectively. The verifier checks the signatures and all eight embedded files without launching Setup.
 
 ```powershell
-$single = Join-Path $kit 'Glass-Setup-0.1.37.exe'
+$single = Join-Path $kit 'Glass-Setup-0.1.38.exe'
 .\packaging\Test-GlassStandalone.ps1 -Kit $kit -Standalone $single `
     -SetupHash $setupHash -ReleaseHash $releaseHash -StandaloneHash $standaloneHash `
     -Thumbprint $certificateThumbprint
@@ -172,8 +172,9 @@ Packaged sessions have no ongoing performance sampler or event journal. Errors a
 
 1. Disconnect any accounts you want Glass to forget.
 2. Search Settings for **Uninstall Glass**. Choose **Review → Open setup**. Glass verifies the saved installer and stays open during review. If the installer cannot be opened, run the matching original **GlassSetup.exe**.
-3. Choose **Review uninstall** and confirm. If you enabled administrator window closing, approve removal of its separate task. Cancelling that approval stops removal before the package changes.
-4. Check that the Windows taskbar and Alt+Tab are back. Setup leaves external Codex hooks, separately installed certificates and provider permissions in place. Direct removal through Windows Installed apps can discard packaged data and leave the separate close task behind.
+3. To remove the optional status integration, select **Also remove the Glass helper for Codex**. Setup offers this only when it finds the helper and keeps it unchecked by default. Use the original `CODEX_HOME`. Setup knows the original helper fingerprint. For a different build, expand **Other helper build** and paste the SHA-256 you recorded during registration. Never use a hash derived from the current file as proof of its identity.
+4. Choose **Review uninstall** and confirm. Changed hooks, foreign ownership, linked paths or a mismatched helper block the selected cleanup. Cancel or clear that choice if you prefer to keep the integration. If you enabled administrator window closing, approve removal of its separate task. Cancelling that approval stops removal before the package changes.
+5. Check that the Windows taskbar and Alt+Tab are back. Setup retains backups, saved installers, separately installed certificates and provider permissions. It leaves Codex and chats alone. Direct removal through Windows Installed apps can discard packaged data and leave the separate close task and Codex hooks behind.
 
 After you confirm installation or an update, Setup keeps the eight verified kit files in `%LOCALAPPDATA%\Glass.Updates\Glass-<version>`. In-app downloads also keep the release ZIP. A failed setup can leave a staged kit. Removing Glass preserves these kits and the private backups under `%LOCALAPPDATA%\Glass.Recovery` for rollback. Keep them private. Removing these folders manually removes their recovery options.
 

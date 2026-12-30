@@ -6,7 +6,7 @@ use std::{
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{Receiver, SyncSender, sync_channel},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
     },
     thread,
     time::{Duration, Instant},
@@ -187,6 +187,40 @@ struct Snapshot {
 // Slightly below the 34 ms UI cadence to tolerate timer jitter.
 const PEAK_PERIOD: Duration = Duration::from_millis(32);
 
+// A publisher can briefly withdraw its session while replacing the track.
+// Keep only the face during that gap. Never defer a new player or a mode change.
+const TRACK_GAP: Duration = Duration::from_millis(200);
+
+#[derive(Default)]
+struct TrackGap(Option<Instant>);
+
+impl TrackGap {
+    fn hold(&mut self, old: &Snapshot, new: &Snapshot, observing: bool, now: Instant) -> bool {
+        if observing
+            && old.spotify_only == new.spotify_only
+            && new.track.is_none()
+            && old.track.as_ref().is_some_and(|t| t.playing)
+            && now < *self.0.get_or_insert(now + TRACK_GAP)
+        {
+            return true;
+        }
+        self.0 = None;
+        false
+    }
+
+    fn receive(&self, requests: &Receiver<Request>) -> Option<Request> {
+        let Some(end) = self.0 else {
+            return requests.recv().ok();
+        };
+        // Only arm a timeout during the gap. The worker otherwise sleeps.
+        match requests.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(request) => Some(request),
+            Err(RecvTimeoutError::Timeout) => Some(Request::Refresh),
+            Err(RecvTimeoutError::Disconnected) => None,
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct Peak {
     requested: Option<Instant>,
@@ -360,6 +394,10 @@ impl Queue {
                         || previous.route != next.route
                         || old.source != new.source
                         || old.playing != new.playing
+                        || old.can_toggle != new.can_toggle
+                        || old.can_seek != new.can_seek
+                        || old.can_previous != new.can_previous
+                        || old.can_next != new.can_next
                         || previous.capture.as_ref().map(|p| p.pid)
                             != next.capture.as_ref().map(|p| p.pid)
                 }
@@ -1020,7 +1058,8 @@ fn run(receive: Receiver<Request>, queue: Weak<Queue>, updates: &Mutex<Snapshot>
     let mut meter: Option<(Instant, Option<PeakMeter>)> = None;
     let mut mixer = Mixer::default();
     let mut mixer_session = 0;
-    while let Ok(request) = receive.recv() {
+    let mut gap = TrackGap::default();
+    while let Some(request) = gap.receive(&receive) {
         let Some(active) = queue.upgrade() else { break };
         if let Request::Peak(sent) = request {
             let mut level = None;
@@ -1217,6 +1256,11 @@ fn run(receive: Receiver<Request>, queue: Weak<Queue>, updates: &Mutex<Snapshot>
             break;
         };
         if !stable {
+            // Metadata invalidation has its own wake-up. Never retry a failed
+            // Windows read in a loop on an already expired gap deadline.
+            gap.0 = None;
+            state.keep_display(&mut snapshot);
+        } else if gap.hold(&snapshot, &state, observe_player, Instant::now()) {
             state.keep_display(&mut snapshot);
         }
         state.peak = snapshot.peak;
@@ -1320,6 +1364,50 @@ mod tests {
         );
         assert_eq!(winner(&stable, 2, &[spotify]), Some(1));
         assert_eq!(winner(&stable, 2, &[]), None);
+    }
+
+    #[test]
+    fn track_gap_never_extends_or_holds_back_a_new_source() {
+        let now = Instant::now();
+        let mut gap = TrackGap::default();
+        let mut song = Track::discord_audio();
+        song.source = "Spotify.exe".into();
+        song.playing = true;
+        song.can_toggle = true;
+        let mut old = Snapshot {
+            track: Some(song),
+            ..Default::default()
+        };
+        let mut absent = Snapshot::default();
+        assert!(gap.hold(&old, &absent, true, now));
+        absent.keep_display(&mut old);
+        assert!(!absent.track.as_ref().unwrap().can_toggle);
+        let empty = Snapshot::default();
+        assert!(gap.hold(&absent, &empty, true, now + TRACK_GAP / 2));
+        assert!(!gap.hold(&absent, &empty, true, now + TRACK_GAP));
+        assert!(gap.0.is_none());
+        let other = Snapshot {
+            track: Some(Track::discord_audio()),
+            ..Default::default()
+        };
+        assert!(gap.hold(&absent, &empty, true, now));
+        assert!(!gap.hold(&absent, &other, true, now));
+        assert!(gap.0.is_none());
+        assert!(!gap.hold(&absent, &empty, false, now));
+        assert!(!gap.hold(
+            &absent,
+            &Snapshot {
+                spotify_only: true,
+                ..Default::default()
+            },
+            true,
+            now
+        ));
+        let (tx, rx) = sync_channel(1);
+        gap.0 = Some(now);
+        assert!(matches!(gap.receive(&rx), Some(Request::Refresh)));
+        drop(tx);
+        assert!(gap.receive(&rx).is_none());
     }
 
     #[test]

@@ -32,6 +32,9 @@ pub trait Host: Application {
     fn voice_changed(&mut self) -> bool {
         false
     }
+    fn alert_changed(&mut self) -> bool {
+        false
+    }
     fn observed_windows(&mut self) -> &mut [crate::sources::Window];
     fn request_windows(&mut self);
     fn glow_source(&self) -> GlowSource;
@@ -39,7 +42,7 @@ pub trait Host: Application {
     fn overlay(&self) -> Option<Overlay>;
     fn windowed(&mut self, reason: &str);
     fn warn(&mut self, reason: &str);
-    fn reveal_edge(&self) -> Option<RevealEdges>;
+    fn reveal_edge(&self, display: Option<Display>) -> Option<RevealEdges>;
     fn set_monitors(&mut self, _monitors: Vec<Monitor>) {}
     fn bind_display(&mut self, display: Option<Display>);
     fn reset_backdrop(&mut self);

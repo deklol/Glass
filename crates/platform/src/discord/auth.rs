@@ -9,7 +9,6 @@ use std::{
 
 type Outcome<T> = Result<T, &'static str>;
 const INVALID: &str = "Unexpected Discord sign-in response. Connect again.";
-const CALLBACK: &str = "http%3A%2F%2F127.0.0.1%2Fcallback";
 const SCOPES: [&str; 2] = ["rpc", "identify"];
 
 pub(super) struct Grant<'a>(Proof, &'a str);
@@ -42,8 +41,10 @@ impl<'a> Grant<'a> {
             return Err(INVALID);
         }
         let mut form = format!(
-            "client_id={}&grant_type=authorization_code&redirect_uri={CALLBACK}&code_verifier={}&code=",
-            self.1, self.0.verifier
+            "client_id={}&grant_type=authorization_code&redirect_uri={}&code_verifier={}&code=",
+            self.1,
+            super::REDIRECT_URI.replace(':', "%3A").replace('/', "%2F"),
+            self.0.verifier
         );
         for byte in code.bytes() {
             if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {

@@ -47,8 +47,15 @@ impl Widgets {
         } else {
             (footer_font * 2.8).max(32.).round()
         };
-        let scores = prefs.scores && !self.news.scores.is_empty();
-        let markets = prefs.markets && !self.news.quotes.is_empty();
+        let scores = prefs.scores
+            && self.news.score_club.is_none_or(|id| id == prefs.club)
+            && !self.news.scores.is_empty();
+        let markets = prefs.markets
+            && self
+                .news
+                .quotes
+                .first()
+                .is_some_and(|q| q.value.starts_with(SYMBOLS[prefs.currency as usize]));
         let margin = (cap.width.min(cap.height) * 0.03).round().clamp(8., 18.);
         let header = if prefs.header.is_empty() {
             0.
@@ -195,7 +202,11 @@ impl Widgets {
                 * 0.5;
             view.center(
                 stories.at(0., top, stories.width, step),
-                "No saved stories",
+                if self.news.sections().next().is_none() {
+                    "All sections hidden"
+                } else {
+                    "No saved stories"
+                },
                 (step * 0.7).min(19.),
                 view.ink,
                 true,
@@ -277,9 +288,33 @@ impl Widgets {
                         );
                     }
                 }
-                let byline = format!("{}    {}", self.news.section_name(section), article.date);
+                let text_only = picture > 0. && photo.is_none() && !article.remote_photo;
+                let title_size = size
+                    * if lead {
+                        1.53
+                    } else if text_only {
+                        1.25
+                    } else {
+                        1.
+                    };
+                let lines = wrap(&article.title, text.width, title_size);
+                let byline_height = size * 1.35;
+                // A text-only card paired with a photo shares the row height. Centre
+                // the complete text block within it instead of leaving a blank lower half.
+                if text_only {
+                    let block = byline_height + lines.len() as f32 * title_size * 1.25;
+                    let dy = ((text.height - block) * 0.5).max(0.);
+                    text.y += dy;
+                    text.height -= dy;
+                }
+                let name = self.news.section_name(section);
+                let byline = if article.date.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{name} · {}", article.date)
+                };
                 view.text(
-                    text.at(0., 0., text.width, size * 1.35),
+                    text.at(0., 0., text.width, byline_height),
                     byline,
                     size * 0.88,
                     if afterglow {
@@ -289,13 +324,8 @@ impl Widgets {
                     },
                     true,
                 );
-                let title = text.at(0., size * 1.35, text.width, text.height - size * 1.35);
-                headline(
-                    view,
-                    title,
-                    &article.title,
-                    if lead { size * 1.53 } else { size },
-                );
+                let title = text.at(0., byline_height, text.width, text.height - byline_height);
+                headline(view, title, lines, title_size);
                 view.button_hit(box_rect, action, card_radius);
             }
         }
@@ -384,12 +414,12 @@ impl Widgets {
             Panel::Sources => {
                 let loading = self.loading_edition();
                 let list = area.at(0., 0., area.width, (area.height - 82.).max(1.));
-                let sections = self.news.sections().collect::<Vec<_>>();
+                let sections = self.news.configured().collect::<Vec<_>>();
                 let rows = sections.len() + usize::from(self.news.free_slot().is_some());
                 let offset = self.panel_offset(rows as f32 * 52., list.height);
                 view.clip(Some(list));
                 for (row, &index) in sections.iter().enumerate() {
-                    let rect = list.at(0., row as f32 * 52. - offset, list.width, 50.);
+                    let rect = list.at(0., row as f32 * 52. - offset, list.width - 164., 50.);
                     let action = format!("wd:news:source:{index}");
                     let level = view.fade(&action, view.over(rect.intersection(list)));
                     view.rect(rect, 10., view.ink, 0.045 + level * 0.06);
@@ -438,6 +468,43 @@ impl Widgets {
                         view.dim,
                     );
                     view.button_hit(rect, action, 10.);
+                    if !self.news.hidden[index] {
+                        let action = format!("wd:news:lead:{index}");
+                        let chosen = self.news.lead == Some(index);
+                        view.button(
+                            rect.at(rect.width + 6., 6., 76., 38.),
+                            if chosen { "Unpin" } else { "Lead" },
+                            &action,
+                            chosen,
+                        );
+                        if view.collect_access {
+                            let verb = if chosen { "Unpin" } else { "Lead with" };
+                            view.labels.insert(
+                                action.clone(),
+                                format!(
+                                    "{verb} {} on the front page",
+                                    self.news.section_name(index)
+                                ),
+                            );
+                            view.checked.insert(action, chosen);
+                        }
+                    }
+                    let action = format!("wd:news:visible:{index}");
+                    let label = if self.news.hidden[index] {
+                        "Show"
+                    } else {
+                        "Hide"
+                    };
+                    view.button(
+                        rect.at(rect.width + 88., 6., 76., 38.),
+                        label,
+                        &action,
+                        false,
+                    );
+                    if view.collect_access {
+                        view.labels
+                            .insert(action, format!("{label} {}", self.news.section_name(index)));
+                    }
                 }
                 if let Some(index) = self.news.free_slot() {
                     view.button(
@@ -451,7 +518,7 @@ impl Widgets {
                 let message = if loading {
                     "Opening local file…"
                 } else {
-                    "Select a section to edit its feed · Local files last for this session"
+                    "Lead puts a section first. Hidden sections stay saved and skip refresh."
                 };
                 view.text(
                     area.at(0., area.height - 76., area.width, 33.),
@@ -795,10 +862,9 @@ impl Fixture {
     }
 }
 
-fn headline(view: &mut View, area: Rect, text: &str, size: f32) {
+fn headline(view: &mut View, area: Rect, lines: Vec<String>, size: f32) {
     let line_h = size * 1.25;
     let capacity = (area.height / line_h).floor().max(1.) as usize;
-    let lines = wrap(text, area.width, size);
     let overflow = lines.len() > capacity;
     for (i, mut line) in lines.into_iter().take(capacity).enumerate() {
         if i + 1 == capacity && overflow {

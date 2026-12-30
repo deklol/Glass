@@ -1,4 +1,6 @@
 //! Keep catalogue indices stable across refreshes, badges and user-added apps.
+use glass_platform::sources::Window;
+use glass_ui::view::IconSource;
 use std::{cmp::Ordering, ops::Deref, sync::Arc};
 
 #[derive(Clone, Default)]
@@ -57,11 +59,79 @@ impl AppNames {
         let first = hits.next()?;
         hits.next().is_none().then_some(first)
     }
+
+    /// Artwork only. Commands, preview ownership and window grouping keep the HWND.
+    pub fn window_icon(&self, window: &Window) -> IconSource {
+        let icon = window.icon_id();
+        let preferred = if icon < 0 {
+            icon
+        } else {
+            window
+                .icon_name()
+                .and_then(|name| self.unique(name))
+                .map_or(icon, |i| -(i as isize) - 1)
+        };
+        IconSource::for_window(preferred, window.id)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artwork_requires_an_unambiguous_app_name_and_never_uses_a_document_title() {
+        let apps = AppNames::from(vec!["Calculator".into(), "Editor".into(), "editor".into()]);
+        let mut window = Window::fixture();
+        window.app = "CALCULATOR".into();
+        assert_eq!(
+            apps.window_icon(&window),
+            IconSource::for_window(-1, window.id)
+        );
+        window.title.clone_from(&window.app);
+        assert_eq!(
+            apps.window_icon(&window),
+            IconSource::for_window(-1, window.id)
+        );
+        let caption = Window::caption_fixture("Calculator");
+        assert_eq!(apps.window_icon(&caption), caption.id.into());
+        window.app = "Editor".into();
+        assert_eq!(apps.window_icon(&window), window.id.into());
+        window.app = "Portable".into();
+        window.id = 86;
+        assert_eq!(apps.window_icon(&window), 86.into());
+    }
+
+    #[test]
+    fn one_saved_icon_applies_to_the_launcher_and_media_aliases() {
+        use glass_ui::view::{Paint, Rect, View};
+        let mut desktop = super::super::Desktop::new();
+        desktop.apps = vec!["Mozilla Firefox".to_owned()].into();
+        let image: Arc<[u8]> = Arc::from([1, 2, 3]);
+        desktop
+            .custom_icons
+            .insert("Mozilla Firefox".into(), image.clone());
+        let mut v = View::new(120., 40., (-1., -1.), false);
+        for (i, name) in [
+            "Mozilla Firefox",
+            "Firefox.exe",
+            "Mozilla.Firefox_n80bbvh6b1yt2!App",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = glass_platform::catalog::display_name(name).unwrap();
+            let art = IconSource::for_window(-1, 70 + i as isize);
+            v.app_icon(Rect::new(i as f32 * 40., 0., 32., 32.), art, key);
+        }
+        desktop.replace_icons(&mut v);
+        assert_eq!(v.layers[0].items.len(), 3);
+        assert!(
+            v.layers[0].items.iter().all(
+                |item| matches!(&item.paint, Paint::CustomIcon(name, bytes) if !name.is_empty() && Arc::ptr_eq(bytes, &image))
+            )
+        );
+    }
 
     #[test]
     fn lookup_agrees_with_catalogue_order_through_unsorted_additions() {

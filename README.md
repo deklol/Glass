@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.37 · Windows 11 x64 · Rust · MIT licence" />
+  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.38 · Windows 11 x64 · Rust · MIT licence" />
 </p>
 
 <p align="center">
@@ -124,7 +124,7 @@ Spotify, Discord and Codex start enabled. Gmail and Local pill data start off. I
 
 The built-in plugins are compiled into Glass. The extension framework also accepts up to **eight custom JSON pills**. They use the same layout, theme, animation and per-display controls as the rest of the bar. A definition can show live values and open a supported Glass panel. It cannot run commands, load arbitrary code or sign in to a service.
 
-This [working example](examples/pill.json) displays download and upload speeds. Clicking it opens network activity.
+This [working example](examples/pill.json) displays download and upload speeds. Clicking it opens network activity. The [local dashboard example](examples/dashboard.json) also shows how to give a pill its own popout with live readings and shortcuts to controls.
 
 ```json
 {
@@ -167,20 +167,20 @@ Explorer keeps running while Glass is active. Choose **Exit Glass** or use <kbd>
 
 Choose **Settings → General → Uninstall Glass → Review → Open setup**. Glass stays open while you review. Choose **Review uninstall** and confirm to let Setup close Glass, check the Windows taskbars and save a backup before removal. If the saved installer is unavailable, open **GlassSetup.exe** for the installed version. [Installation, rollback and removal guide](packaging/README.md)
 
-Removal retains recovery copies and saved setup files. Unlink accounts before removal if desired. Any optional Codex hooks and separately trusted signing certificate have their own removal steps in the setup guide.
+Removal retains recovery copies and saved setup files. Unlink accounts before removal if desired. The local Setup revision can also remove a verified Glass helper for Codex when you select that option. The signing certificate has its own removal steps in the setup guide.
 
 ## File size and RAM
 
-The **0.1.37 Windows x64 installer** contains the compressed package, which includes the application. These sizes overlap.
+The **0.1.38 Windows x64 installer** contains the compressed package, which includes the application. These sizes overlap.
 
 | File | Size |
 | --- | ---: |
-| Download from Glass | **2.52 MiB** |
-| Standalone installer | 2.71 MiB |
-| Signed Windows package | 2.45 MiB |
-| Main executable, uncompressed | 5.28 MiB |
+| Download from Glass | **2.72 MiB** |
+| Standalone installer | 2.91 MiB |
+| Signed Windows package | 2.64 MiB |
+| Main executable, uncompressed | 5.73 MiB |
 
-**How much RAM does the full desktop use?** We haven’t measured the complete 0.1.37 desktop yet. An earlier isolated offscreen test of the media pill reached **18.4 MiB** of sampled private working set and **62.6 MiB** of peak total working set. The total includes shareable pages. Neither figure predicts your desktop’s memory use.
+**How much RAM does the full desktop use?** We haven’t measured the complete 0.1.38 desktop yet. An isolated offscreen test of this build’s media pill reached **22.7 MiB** of sampled private working set and **66.7 MiB** of peak total working set. The total includes shareable pages. Neither figure predicts your desktop’s memory use.
 
 That test submitted 480 frames in four seconds at 125% scaling. Frame preparation took **0.493 ms at the 95th percentile**. Displayed frame rate, GPU usage and latency still need a live desktop test. [Test conditions and release checklist](docs/release-checklist.md)
 

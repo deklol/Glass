@@ -159,6 +159,14 @@ marks! {
     ],
 }
 
+pub(crate) fn selected(v: &mut View, r: Rect, cfg: &crate::settings::Settings) {
+    if let Some(image) = &cfg.start_picture {
+        v.photo(r, image.clone(), 0., 1., 0.5);
+    } else {
+        draw(v, r, cfg.text("startIcon"));
+    }
+}
+
 pub(crate) fn draw(v: &mut View, r: Rect, name: &str) {
     let shapes = match name {
         "Glass" => return v.glass_mark(r),

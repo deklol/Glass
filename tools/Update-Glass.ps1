@@ -7,7 +7,9 @@ param(
     [Parameter(Mandatory,ParameterSetName='AppCheck')][switch]$AppCheck,
     [Parameter(Mandatory,ParameterSetName='AppManage')][switch]$AppManage,
     [Parameter(Mandatory,ParameterSetName='AppStage')][switch]$AppStage,
+    [Parameter(Mandatory,ParameterSetName='AppReview')][switch]$AppReview,
     [Parameter(Mandatory,ParameterSetName='AppApply')][switch]$AppApply,
+    [Parameter(Mandatory,ParameterSetName='AppReview')]
     [Parameter(Mandatory,ParameterSetName='AppApply')][string]$ExpectedVersion,
     [Parameter(ParameterSetName='AppApply')][switch]$WhenIdle,
     [Parameter(Mandatory,ParameterSetName='Download')][switch]$Download,
@@ -29,7 +31,7 @@ if ($appMode) {
     try {
         $package = @(Get-AppxPackage -Name Glass.Desktop)
         if ($package.Count -ne 1 -or $package[0].IsDevelopmentMode -or $package[0].InstallLocation -ne $root -or
-            ![Environment]::Is64BitProcess -or !($AppCheck -or $AppStage -or $AppApply -or $AppManage)) { throw 'VERIFY' }
+            ![Environment]::Is64BitProcess -or !($AppCheck -or $AppStage -or $AppApply -or $AppReview -or $AppManage)) { throw 'VERIFY' }
         $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
         try {
             if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -130,12 +132,21 @@ function Get-GlassTags([switch]$Stable) {
 }
 
 function Get-GlassLatest {
-    if (!(Get-GlassTags -Stable)) { return }
-    Get-GlassReleaseAsset '/releases/latest'
+    # Avoid paging through every historical tag on every successful check.
+    # The fallback distinguishes an empty release list from a failed request.
+    try { $release = Get-GlassApi '/releases/latest' }
+    catch {
+        if (!(Get-GlassTags -Stable)) { return }
+        throw
+    }
+    Get-GlassPublishedAsset $release
 }
 
 function Get-GlassReleaseAsset([string]$Path) {
-    $release = Get-GlassApi $Path
+    Get-GlassPublishedAsset (Get-GlassApi $Path)
+}
+
+function Get-GlassPublishedAsset($Release) {
     $asset = Get-GlassAsset $release $false
     if ($release.target_commitish -cnotmatch '^[0-9a-f]{40}$' -or
         (Get-GlassApi "/git/ref/tags/$($asset.Tag)").object.sha -cne $release.target_commitish) {
@@ -284,16 +295,14 @@ function Assert-GlassDetached {
     }
     [uint32]$length = 0
     if ([Glass.Update.Identity]::GetCurrentPackageFullName([ref]$length, [IntPtr]::Zero) -ne 15700) {
-        throw 'RECOVERY' # Require APPMODEL_ERROR_NO_PACKAGE.
+        throw 'ATTACHED' # Require APPMODEL_ERROR_NO_PACKAGE.
     }
 }
 
-function Assert-GlassNoHelper($Installed) {
+function Test-GlassCloseInstalled($Installed) {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try {
-        if (Get-GlassCloseTask $identity.User.Value (Join-Path $Installed.Package.InstallLocation 'glass-close.exe')) {
-            throw 'HELPER'
-        }
+        [bool](Get-GlassCloseTask $identity.User.Value (Join-Path $Installed.Package.InstallLocation 'glass-close.exe'))
     } finally { $identity.Dispose() }
 }
 
@@ -343,24 +352,31 @@ function Start-GlassSetup([string]$Launcher) {
     $process.Dispose()
 }
 
+function Start-VerifiedGlassSetup([string]$Folder, [string]$Version) {
+    # Both entry points hold the kit locks through process creation. Block extra
+    # libraries and launcher configuration in this user-writable cache.
+    $allowed = 'GlassSetup.exe','accounts.html','Release.json','Glass.msix','Setup-Glass.ps1',
+        'Manage-Glass.ps1','New-GlassRestorePoint.ps1','Test-GlassDeployment.ps1',"Glass-$Version-Windows-x64.zip"
+    foreach ($item in Get-ChildItem -LiteralPath $Folder -Force) {
+        if ($item.PSIsContainer -or $item.Name -cnotin $allowed -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'VERIFY'
+        }
+    }
+    Start-GlassSetup (Join-Path $Folder 'GlassSetup.exe')
+}
+
 function Open-GlassManagement([string]$Cache) {
     $installed = Get-GlassInstall
     $version = $installed.Version.ToString(3)
     $folder = Join-Path $Cache "Glass-$version"
     Assert-GlassPath $folder
     if (!(Test-Path -LiteralPath $folder -PathType Container)) { throw 'RECOVERY' }
-    try { Assert-GlassDetached } catch { throw 'RECOVERY' }
+    try { Assert-GlassDetached } catch { throw 'ATTACHED' }
     $streams = [Collections.Generic.List[IDisposable]]::new()
     try {
         $kit = Open-GlassKit $folder $installed.Signer $streams
         Assert-GlassRegistration $installed.Package $kit
-        # Reject extra DLLs and launcher configuration in this user-writable cache.
-        $allowed = 'GlassSetup.exe','accounts.html','Release.json','Glass.msix','Setup-Glass.ps1',
-            'Manage-Glass.ps1','New-GlassRestorePoint.ps1','Test-GlassDeployment.ps1',"Glass-$version-Windows-x64.zip"
-        foreach ($item in Get-ChildItem -LiteralPath $folder -Force) {
-            if ($item.PSIsContainer -or $item.Name -cnotin $allowed) { throw 'VERIFY' }
-        }
-        Start-GlassSetup (Join-Path $folder 'GlassSetup.exe')
+        Start-VerifiedGlassSetup $folder $version
         'MANAGE'
     } finally { foreach ($stream in $streams) { $stream.Dispose() } }
 }
@@ -411,7 +427,7 @@ function Invoke-GlassAppUpdate([string]$Mode, [string]$Expected, [string]$Cache)
     Assert-PrivateGlass
     $installed = Get-GlassInstall
     $asset = Get-GlassLatest
-    if ($Mode -eq 'AppApply') {
+    if ($Mode -in 'AppApply','AppReview') {
         if (!$asset -or $asset.Version -le $installed.Version -or $asset.Version -ne (Get-GlassVersion "v$Expected")) {
             throw 'CHANGED'
         }
@@ -422,19 +438,27 @@ function Invoke-GlassAppUpdate([string]$Mode, [string]$Expected, [string]$Cache)
     $folder = Join-Path $Cache "Glass-$version"
     $streams = [Collections.Generic.List[IDisposable]]::new()
     try {
-        if ($Mode -eq 'AppStage' -and !(Test-Path -LiteralPath $folder)) {
-            [void][IO.Directory]::CreateDirectory($Cache)
-            $null = Save-GlassUpdate $asset $installed $Cache -KeepArchive
+        if ($Mode -eq 'AppStage') {
+            if (Test-Path -LiteralPath $folder) {
+                $null = Open-GlassStagedKit $asset $installed $folder $streams -Stage
+            } else {
+                [void][IO.Directory]::CreateDirectory($Cache)
+                $null = Save-GlassUpdate $asset $installed $Cache -KeepArchive
+            }
+            if (Test-GlassCloseInstalled $installed) { return "REVIEW $version" }
             return "STAGED $version"
         }
-        $kit = Open-GlassStagedKit $asset $installed $folder $streams -Stage:($Mode -eq 'AppStage')
-        if ($Mode -eq 'AppStage') { return "STAGED $version" }
-        if ($Mode -ne 'AppApply') { throw 'VERIFY' }
-        try { Assert-GlassNoHelper $installed } catch { throw 'HELPER' }
+        $kit = Open-GlassStagedKit $asset $installed $folder $streams
+        if ($Mode -notin 'AppApply','AppReview') { throw 'VERIFY' }
+        if ($Mode -eq 'AppApply' -and (Test-GlassCloseInstalled $installed)) { throw 'HELPER' }
+        try { Assert-GlassDetached } catch { throw 'ATTACHED' }
         try {
-            Assert-GlassDetached
             $previous = Open-GlassRecovery $installed $Cache $streams
         } catch { throw 'RECOVERY' }
+        if ($Mode -eq 'AppReview') {
+            Start-VerifiedGlassSetup $folder $version
+            return "OPENED $version"
+        }
         Invoke-GlassController $folder $kit.Hash $previous $WhenIdle.IsPresent
         $after = Get-GlassInstall
         Assert-GlassRegistration $after.Package $kit
@@ -471,6 +495,15 @@ function Assert-GlassUpload($Release, $Id, $Tag, $Sha, $Hash, $Size, [bool]$Draf
     }
 }
 
+function Assert-GlassPublishProfile($Record) {
+    # Previous signed kits predate this field. Never promote a manual-only
+    # development kit through the release publisher.
+    if ($Record.PSObject.Properties['ProviderProfile'] -and
+        ($Record.ProviderProfile -isnot [string] -or $Record.ProviderProfile -cnotmatch '\ASD[G-]\z')) {
+        throw 'Publishing requires the Spotify and Discord registrations in the signed kit.'
+    }
+}
+
 function Publish-GlassKit([string]$File, [string]$Hash, [string]$Signer, $Controller) {
     Assert-GlassPath $File
     if ($File.Contains('#')) { throw 'Use a path without GitHub asset label characters.' }
@@ -481,6 +514,7 @@ function Publish-GlassKit([string]$File, [string]$Hash, [string]$Signer, $Contro
     try {
         $stream = [IO.File]::OpenRead($File)
         $record = Read-GlassKit $stream $Hash $Signer $scratch $files
+        Assert-GlassPublishProfile $record
         $version = [version]$record.Version
         $tag = "v$($version.ToString(3))"
         $expected = "Glass-$($version.ToString(3))-Windows-x64.zip"
@@ -543,7 +577,7 @@ if ($appMode) {
         Write-Output "GLASS $result"
     } catch {
         $code = $_.Exception.Message
-        if ($code -cnotin 'CLI','ACCESS','RECOVERY','CHANGED','HELPER','FAILED','BUSY') { $code = 'VERIFY' }
+        if ($code -cnotin 'CLI','ACCESS','ATTACHED','RECOVERY','CHANGED','HELPER','FAILED','BUSY') { $code = 'VERIFY' }
         Write-Output "GLASS $code"
         exit 1
     }

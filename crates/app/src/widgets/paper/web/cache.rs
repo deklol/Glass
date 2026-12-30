@@ -246,40 +246,41 @@ impl Widgets {
             self.web.cache.retry = true;
         } else if self
             .news
-            .stories
-            .iter()
-            .flatten()
-            .any(|item| item.remote_photo && item.photo.is_none())
+            .sections()
+            .flat_map(|i| &self.news.stories[i])
+            .any(|item| !item.photo_url.is_empty() && item.photo.is_none())
         {
             self.load_news_photos();
         }
     }
 
     pub(in crate::widgets) fn load_news_photos(&mut self) {
-        let front = (!self.web.cache.browsing).then(|| {
-            self.news
-                .stories
-                .iter()
-                .enumerate()
-                .filter_map(|(i, stories)| {
-                    stories.first().map(|s| key(i, self.web.photo_source(i), s))
-                })
-                .collect::<Vec<_>>()
-        });
-        if self.prefs.news.images
-            && !self.web.cache.busy()
-            && let Some(path) = self.web.cache.path.clone()
-            && self
-                .news
-                .stories
-                .iter()
-                .flatten()
-                .any(|s| s.photo.is_none() && !s.photo_url.is_empty())
+        let Some(path) = self.web.cache.path.clone() else {
+            return;
+        };
+        if !self.prefs.news.images {
+            return;
+        }
+        if self.web.cache.busy() {
+            self.web.cache.retry = true;
+            return;
+        }
+        // Keep hidden feeds on disk for later without decoding them into this edition.
+        let count = if self.web.cache.browsing { 6 } else { 1 };
+        let mut wanted = Vec::new();
+        for i in self.news.sections() {
+            for story in self.news.stories[i].iter().take(count) {
+                if story.photo.is_none() && !story.photo_url.is_empty() {
+                    wanted.push(key(i, self.web.photo_source(i), story));
+                }
+            }
+        }
+        if !wanted.is_empty()
             && path.exists()
             && self
                 .web
                 .cache
-                .start(move || read(&path, front.as_deref()).map(Completed::Loaded))
+                .start(move || read(&path, Some(&wanted)).map(Completed::Loaded))
                 .is_err()
         {
             self.web.notice = Some(("Could not open saved news pictures.".into(), 4));
@@ -291,15 +292,26 @@ impl Widgets {
             return;
         };
         let mut photos = vec![];
-        // Budget the front page before secondary stories.
+        // Reserve the cache budget for visible front-page photos before
+        // secondary stories. Hidden sources can use any remaining space.
+        let mut include = |i: usize, item: &Story| {
+            // A deferred picture can still exist in the cache before an initial
+            // read (for example, when every lead is text only). Preserve only
+            // the exact previously verified key. Never save local image bytes.
+            if item.remote_photo || (item.photo.is_none() && !item.photo_url.is_empty()) {
+                photos.push((key(i, self.web.photo_source(i), item), item.photo.clone()));
+            }
+        };
         for position in 0..6 {
-            for (i, stories) in self.news.stories.iter().enumerate() {
-                if let Some(item) = stories.get(position)
-                    && item.remote_photo
-                {
-                    let source = self.web.photo_source(i);
-                    photos.push((key(i, source, item), item.photo.clone()));
+            for i in self.news.front_order() {
+                if let Some(item) = self.news.stories[i].get(position) {
+                    include(i, item);
                 }
+            }
+        }
+        for i in self.news.configured().filter(|&i| self.news.hidden[i]) {
+            for item in self.news.stories[i].iter().take(6) {
+                include(i, item);
             }
         }
         if self.web.cache.busy() {
@@ -330,7 +342,7 @@ impl Widgets {
         };
         let mut candidates = vec![];
         for (i, stories) in self.news.stories.iter().enumerate() {
-            for item in stories.iter().skip(1) {
+            for item in stories.iter().skip(usize::from(!self.news.hidden[i])) {
                 if item.remote_photo
                     && !item.photo_url.is_empty()
                     && let Some(bytes) = &item.photo
@@ -360,7 +372,7 @@ impl Widgets {
         }
         let mut released = 0;
         for (i, stories) in self.news.stories.iter_mut().enumerate() {
-            for item in stories.iter_mut().skip(1) {
+            for item in stories.iter_mut().skip(usize::from(!self.news.hidden[i])) {
                 if item.remote_photo
                     && let Some(bytes) = &item.photo
                     && verified.iter().any(|(id, original)| {
@@ -458,6 +470,36 @@ mod tests {
     fn expire(app: &mut Widgets) {
         app.web.cache.release_at = Some(Instant::now());
         app.poll_news_photos();
+    }
+
+    #[test]
+    fn secondary_only_picture_survives_an_offline_save_before_browsing() {
+        let root =
+            std::env::temp_dir().join(format!("glass-secondary-{}-{}", std::process::id(), now()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join(FILE);
+        let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z/D/PwAG/gL+DHWJ3gAAAABJRU5ErkJggg==").unwrap();
+        let second = Story {
+            url: "https://example.org/second".into(),
+            photo_url: "https://example.org/second.png".into(),
+            ..Story::default()
+        };
+        save(&path, vec![(key(0, "", &second), Some(png.clone().into()))]).unwrap();
+        let mut app = Widgets::default();
+        app.news.stories[0] = vec![Story::default(), second];
+        app.open_news_photos(root.clone());
+        drain(&mut app);
+        assert!(app.news.stories[0][1].photo.is_none());
+        app.save_news_photos();
+        drain(&mut app);
+        app.prepare_articles();
+        drain(&mut app);
+        assert_eq!(
+            app.news.stories[0][1].photo.as_deref(),
+            Some(png.as_slice())
+        );
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

@@ -70,7 +70,7 @@ impl<'a> VoiceView<'a> {
     }
 }
 
-fn logo(app: Option<usize>, v: &mut View, r: Rect) {
+pub(super) fn logo(app: Option<usize>, v: &mut View, r: Rect) {
     if let Some(index) = app {
         v.app_icon(r, -(index as isize) - 1, "Discord");
     } else {
@@ -466,6 +466,7 @@ fn disconnected(voice: &VoiceView<'_>, v: &mut View, r: Rect) {
 
 fn mixer(v: &mut View, r: Rect, member: &Member) {
     let silent = member.local_mute;
+    let level = super::mixer::Level::new(f32::from(member.volume) / 200., silent);
     let mute = format!("discord:mute:{}", member.id);
     let volume = format!("discord:volume:{}", member.id);
     if v.collect_access {
@@ -477,22 +478,17 @@ fn mixer(v: &mut View, r: Rect, member: &Member) {
     }
     let button = r.at(0., 0., 30., 32.);
     let face = v.button_face(button, &mute, false);
-    v.icon(
-        face,
-        if silent { '\u{e74f}' } else { '\u{e767}' },
-        16.,
-        if silent { red(v) } else { v.dim },
-    );
+    v.icon(face, level.glyph, 16., if silent { red(v) } else { v.dim });
     v.button_hit(button, mute, 10.);
     let slider = r.at(36., 0., r.width - 82., 32.);
-    let fill = slider.width * (f32::from(member.volume) / 200.).clamp(0., 1.);
+    let fill = slider.width * level.fraction;
     let ink = if v.over(slider) { accent(v) } else { v.ink };
     v.rect(slider.at(0., 14.5, slider.width, 3.), 1.5, v.ink, 0.16);
     v.rect(
         slider.at(0., 14.5, fill, 3.),
         1.5,
         ink,
-        if silent { 0.28 } else { 0.68 },
+        0.68 * level.opacity,
     );
     v.rect(
         slider.at(fill - 5., 11., 10., 10.),

@@ -11,7 +11,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($source,[ref]$null,[re
 if ($errors.Count) { throw $errors[0] }
 foreach ($item in $ast.EndBlock.Statements) {
     if ($item -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $item.Name -in 'Assert-GlassTimestampServer','Assert-GlassPublicChain','Assert-GlassSignature','Set-GlassSignature') {
+        $item.Name -in 'Get-GlassProviderProfile','Assert-GlassTimestampServer','Assert-GlassPublicChain','Assert-GlassSignature','Set-GlassSignature') {
         . ([scriptblock]::Create($item.Extent.Text))
     }
 }
@@ -23,6 +23,26 @@ function Assert-Refused([scriptblock]$Check, [string]$Reason) {
     }
     throw "Expected refusal for $Check"
 }
+
+$spotify = 'B'*32
+$discord = '1'*18
+$gmail = '32-test_15.apps.googleusercontent.com'
+$sample = ('x'*65530) + $spotify + ':' + $discord + ':' + $gmail
+function Test-Profile($Music,$Voice,$Mail,[bool]$Manual=$false,[bool]$Private=$false) {
+    $reader = [IO.StringReader]::new($sample)
+    try { Get-GlassProviderProfile $reader $Music $Voice $Mail $Manual $Private }
+    finally { $reader.Dispose() }
+}
+if ((Test-Profile $spotify $discord $gmail) -cne 'SDG' -or (Test-Profile $spotify $discord '') -cne 'SD-' -or
+    (Test-Profile '' '' '' $true $true) -cne '---') { throw 'Incorrect publisher profile.' }
+Assert-Refused { Test-Profile '' $discord '' } 'required'
+Assert-Refused { Test-Profile $spotify '' '' $false $true } 'required'
+Assert-Refused { Test-Profile '' '' '' $true } 'private staging'
+Assert-Refused { Test-Profile ('A'*32) $discord '' } 'lacks'
+Assert-Refused { Test-Profile $spotify ('9'*20) '' } 'Invalid Discord'
+Assert-Refused { Test-Profile $spotify $discord 'secret' } 'Invalid Google'
+Assert-Refused { Test-Profile ($spotify + [char]10) $discord '' } 'Invalid Spotify'
+Write-Output 'Passed synthetic publisher identity, missing configuration, stale binary and private override checks.'
 
 $TimestampServer = 'https://timestamp.example.org/rfc3161'
 Assert-GlassTimestampServer $TimestampServer $false

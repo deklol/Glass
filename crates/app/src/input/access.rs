@@ -58,6 +58,7 @@ fn hint(cmd: &str, fullscreen: bool) -> Option<&'static str> {
         "editShot" => "Edit picture",
         "home:pause" => "Pause or resume timer",
         "hardware" => "Hardware monitor",
+        "taskManager" => "Open Task Manager",
         "openChatGPT" => "ChatGPT and Codex activity",
         "openDiscord" => "Discord voice",
         _ => return None,
@@ -87,6 +88,7 @@ impl Desktop {
         } else if action.starts_with("wd:resize:") {
             Cursor::Resize
         } else if action.starts_with("sample:drag:")
+            || action.starts_with("startPin:") && self.pressed.as_ref().is_some_and(|p| p.dragged)
             || self.widgets.editing() && action.starts_with("wd:move:")
         {
             Cursor::Move
@@ -250,24 +252,10 @@ impl Desktop {
             };
             v.accessible.push(surface(layer.bounds, name, role));
         }
-        let page;
-        let fields = if self.panel != "settings" {
-            &[][..]
-        } else if self.query.trim().is_empty() {
-            page = if let Some(id) = self.selected_pill {
-                self.cfg.pill_rows(id)
-            } else {
-                self.cfg.rows_with_tray(self.page, self.tray_count() > 0)
-            };
-            &page[..]
-        } else {
-            &self.settings_search.rows[..]
-        };
         let label = |key: &str| {
-            fields
-                .iter()
-                .find(|r| r.key == key)
-                .map(|r| r.label.clone())
+            v.labels
+                .get(key)
+                .cloned()
                 .unwrap_or_else(|| key.replace(':', " "))
         };
         for (i, hit) in v
@@ -291,8 +279,9 @@ impl Desktop {
             };
             let range_info = self.slider(cmd);
             let name = match key {
+                "clockHome" => format!("Open {}", self.cfg.text("clockClick")),
                 "query" => match self.panel.as_str() {
-                    "start" => "Search apps and actions",
+                    "start" => self.start_page.hint().unwrap_or("Search apps and actions"),
                     "switch" => "Filter windows",
                     "settings" => "Search settings",
                     _ => "Player input",
@@ -339,6 +328,7 @@ impl Desktop {
                 "set" if let Some((field, choice)) = arg.split_once(':') => {
                     role = Role::ListItem;
                     checked = Some(self.cfg.choice_selected(field, choice));
+                    let choice = crate::panels::preferences::choice_label(&self.cfg, field, choice);
                     format!("{} · {choice}", label(field))
                 }
                 "edit" => {
@@ -358,19 +348,30 @@ impl Desktop {
                     }
                 }
                 "activate" | "preview" | "closeApp" => {
-                    let title = arg
+                    let window = arg
                         .parse()
                         .ok()
-                        .and_then(|id: isize| self.windows.iter().find(|w| w.id == id))
-                        .map_or("window", |w| w.title.as_str());
-                    format!(
+                        .and_then(|id: isize| self.windows.iter().find(|w| w.id == id));
+                    let title = window.map_or("window", |w| w.title.as_str());
+                    let mut label = format!(
                         "{} {title}",
                         if key != "closeApp" {
                             "Switch to"
                         } else {
                             "Close"
                         }
-                    )
+                    );
+                    if key == "activate"
+                        && let Some(status) = window.and_then(|w| self.badges.get(w))
+                    {
+                        if let Some(n) = status.badge {
+                            label.push_str(&format!(", badge {n}"));
+                        }
+                        if let Some(p) = status.progress {
+                            label.push_str(&format!(", {p}% complete"));
+                        }
+                    }
+                    label
                 }
                 "launch" => arg
                     .parse()

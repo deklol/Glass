@@ -33,6 +33,7 @@ use windows::Win32::{
         Ndis::{IfOperStatusUp, MediaConnectStateDisconnected},
     },
     System::{
+        Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
         SystemInformation::GetLocalTime,
         Threading::GetSystemTimes,
         WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
@@ -102,6 +103,51 @@ pub struct Stats {
     /// Received and sent bytes per second.
     pub network: Option<(u64, u64)>,
     pub connection: Connection,
+    pub battery: Option<Battery>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Battery {
+    pub percent: u8,
+    pub charging: bool,
+    pub saver: bool,
+}
+
+impl Battery {
+    fn decode(status: SYSTEM_POWER_STATUS) -> Option<Self> {
+        // Windows uses 255 for unknown values and flag 128 for no battery.
+        if status.BatteryFlag & 128 != 0 || status.BatteryLifePercent > 100 {
+            return None;
+        }
+        Some(Self {
+            percent: status.BatteryLifePercent,
+            charging: status.BatteryFlag & 8 != 0,
+            saver: status.SystemStatusFlag == 1,
+        })
+    }
+
+    fn read() -> Option<Self> {
+        let mut status = SYSTEM_POWER_STATUS::default();
+        // SAFETY: Windows fills the stack value synchronously and retains no pointer.
+        unsafe { GetSystemPowerStatus(&mut status) }.ok()?;
+        Self::decode(status)
+    }
+}
+
+#[test]
+fn battery_rejects_unknown_or_absent_hardware_and_keeps_empty_readings() {
+    let read = |flag, percent| {
+        Battery::decode(SYSTEM_POWER_STATUS {
+            BatteryFlag: flag,
+            BatteryLifePercent: percent,
+            ..Default::default()
+        })
+    };
+    for (flag, percent) in [(255, 100), (128, 0), (1, 255), (0, 101)] {
+        assert_eq!(read(flag, percent), None);
+    }
+    assert!(read(8, 100).unwrap().charging);
+    assert_eq!(read(4, 0).unwrap().percent, 0);
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -157,6 +203,7 @@ impl Connection {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MeterDemand {
+    pub battery: bool,
     pub cpu: bool,
     pub memory: bool,
     pub disk: bool,
@@ -165,6 +212,7 @@ pub struct MeterDemand {
 
 #[derive(Default)]
 pub struct Sources {
+    battery: Option<(Instant, Option<Battery>)>,
     cpu: Option<Cpu>,
     cpu_name: OnceCell<Option<Arc<str>>>,
     drives: meters::Drives,
@@ -180,6 +228,17 @@ impl Sources {
             connection: connection.unwrap_or_default(),
             ..Stats::default()
         };
+        if demand.battery {
+            if self
+                .battery
+                .is_none_or(|(at, _)| at.elapsed().as_secs() >= 15)
+            {
+                self.battery = Some((Instant::now(), Battery::read()));
+            }
+            stats.battery = self.battery.and_then(|(_, value)| value);
+        } else {
+            self.battery = None;
+        }
         if demand.cpu {
             stats.cpu = cpu.zip(self.cpu).and_then(|(new, old)| new.usage(old));
             stats.cpu_name = self.cpu_name.get_or_init(meters::processor).clone();

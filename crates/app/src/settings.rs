@@ -1,8 +1,11 @@
 //! Edited preferences override the same schema that supplies the controls.
 pub(crate) mod colours;
 mod displays;
+pub(crate) use displays::Overflow;
 mod draft;
 mod pills;
+mod portable;
+pub(crate) use portable::PortableLayout;
 mod schema;
 mod themes;
 pub(crate) use draft::Draft;
@@ -54,6 +57,13 @@ pub struct Settings {
     appearances: BTreeMap<String, themes::Appearance>,
     #[serde(skip)]
     monitors: Arc<[glass_platform::Monitor]>,
+    // Bound only while painting a surface. Edits and snapshots use global settings.
+    #[serde(skip)]
+    painting: displays::Presentation,
+    #[serde(skip)]
+    pub(crate) start_picture: Option<Arc<[u8]>>,
+    #[serde(skip)]
+    overflow: BTreeMap<Option<isize>, Overflow>,
     order: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     custom: BTreeMap<String, crate::extensions::Pill>,
@@ -72,6 +82,9 @@ impl Default for Settings {
             profiles: BTreeMap::new(),
             appearances: BTreeMap::new(),
             monitors: Arc::default(),
+            painting: Default::default(),
+            start_picture: None,
+            overflow: BTreeMap::new(),
             custom: BTreeMap::new(),
             order: ISLANDS[..6]
                 .iter()
@@ -200,6 +213,9 @@ impl Settings {
             profiles: self.profiles.clone(),
             appearances: self.appearances.clone(),
             monitors: self.monitors.clone(),
+            painting: Default::default(),
+            start_picture: self.start_picture.clone(),
+            overflow: BTreeMap::new(),
             custom: self.custom.clone(),
             order: self.order.clone(),
             values: self.values.clone(),
@@ -236,7 +252,7 @@ impl Settings {
 
     pub fn choice_selected(&self, key: &str, item: &str) -> bool {
         // Keep the preferred display saved while the second bar is disabled.
-        if key.starts_with("display.") && !self.enabled("both") {
+        if key.starts_with("display.") && !self.multiple_bars() {
             return item
                 == if self.text(key) != "None" {
                     "All"
@@ -248,12 +264,12 @@ impl Settings {
     }
 
     pub fn shows_pill(&self, id: &str, primary: Option<bool>) -> bool {
-        self.provider_enabled(id) && self.role_visible(id, primary)
+        self.provider_enabled(id) && self.role_visible(id, primary, self.text("theme"))
     }
 
-    fn role_visible(&self, id: &str, primary: Option<bool>) -> bool {
+    fn role_visible(&self, id: &str, primary: Option<bool>, theme: &str) -> bool {
         use std::ops::Bound::{Excluded, Included};
-        if self.values.is_empty() {
+        if self.values.is_empty() && theme != "Afterglow" {
             return true;
         }
         match self
@@ -262,10 +278,10 @@ impl Settings {
             .find_map(|(key, value)| (key.strip_prefix("display.") == Some(id)).then_some(value))
             .and_then(Value::as_str)
         {
-            None if self.compact_hidden(id) => false,
+            None if self.compact_hidden(id, theme) => false,
             Some("None") => false,
-            Some("Primary") if self.enabled("both") => primary.unwrap_or(true),
-            Some("Secondary") if self.enabled("both") => !primary.unwrap_or(false),
+            Some("Primary") if self.multiple_bars() => primary.unwrap_or(true),
+            Some("Secondary") if self.multiple_bars() => !primary.unwrap_or(false),
             _ => true,
         }
     }
@@ -282,17 +298,40 @@ impl Settings {
         self.afterglow() && self.enabled("afterglowLayout")
     }
 
-    pub(super) fn compact_hidden(&self, id: &str) -> bool {
-        matches!(id, "memory" | "disk" | "network" | "chatgpt") && self.compact_layout()
+    fn compact_hidden(&self, id: &str, theme: &str) -> bool {
+        matches!(id, "memory" | "disk" | "network" | "chatgpt")
+            && theme == "Afterglow"
+            && self.enabled("afterglowLayout")
     }
 
     pub(crate) fn afterglow(&self) -> bool {
-        self.values.get("theme").and_then(Value::as_str) == Some("Afterglow")
+        self.text("theme") == "Afterglow"
+    }
+
+    fn global_theme(&self) -> &str {
+        self.values
+            .get("theme")
+            .and_then(Value::as_str)
+            .unwrap_or(themes::NAMES[0])
+    }
+
+    fn theme_value(&self, theme: &str, key: &str) -> Option<&Value> {
+        if theme != self.global_theme() && themes::appearance_key(key) {
+            return self.appearances.get(theme)?.values.get(key);
+        }
+        self.values.get(key)
+    }
+
+    fn value(&self, key: &str) -> Option<&Value> {
+        match self.painting.theme {
+            Some(theme) => self.theme_value(theme, key),
+            None => self.values.get(key),
+        }
     }
 
     pub fn enabled(&self, key: &str) -> bool {
         if matches!(key, "mono" | "floating" | "reserve" | "stripEnabled")
-            && !self.values.contains_key(key)
+            && self.value(key).is_none()
             && let Some(theme) = themes::design(self.text("theme"))
         {
             return match key {
@@ -316,8 +355,7 @@ impl Settings {
         if let Some(id) = key.strip_prefix("island:") {
             return self.order.iter().any(|item| item == id);
         }
-        self.values
-            .get(key)
+        self.value(key)
             .and_then(Value::as_bool)
             .unwrap_or_else(|| matches!(control(key), Some(Control::Toggle(true))))
     }
@@ -374,15 +412,24 @@ impl Settings {
     }
 
     pub fn text(&self, key: &str) -> &str {
+        match key {
+            "theme" => return self.painting.theme.unwrap_or(self.global_theme()),
+            "position" => {
+                if let Some(edge) = self.painting.position {
+                    return edge;
+                }
+                return self.theme_position(self.text("theme"));
+            }
+            "hide" if let Some(mode) = self.painting.hide => return mode,
+            _ => {}
+        }
         if key.starts_with("screen.") {
             return self.screen_value(key).unwrap_or("");
         }
-        if let Some(value) = self.values.get(key).and_then(Value::as_str) {
+        if let Some(value) = self.value(key).and_then(Value::as_str) {
             return value;
         }
         match key {
-            "theme" => return themes::NAMES[0],
-            "position" if self.text("theme") == "Linux" => return "Left",
             "clock" if self.compact_layout() || themes::design(self.text("theme")).is_some() => {
                 return "24 h";
             }
@@ -395,7 +442,7 @@ impl Settings {
             _ => {}
         }
         if let Some(id) = key.strip_prefix("display.")
-            && self.compact_hidden(id)
+            && self.compact_hidden(id, self.text("theme"))
         {
             return "None";
         }
@@ -414,6 +461,9 @@ impl Settings {
     }
 
     pub fn set_text(&mut self, key: &str, value: &str) {
+        if matches!(key, "theme" | "position") {
+            self.overflow.clear();
+        }
         if key.starts_with("screen.") {
             self.set_screen_value(key, value);
             return;
@@ -426,6 +476,9 @@ impl Settings {
             return;
         }
         if valid_text(key, value) {
+            if key == "startIcon" {
+                self.clear_start_picture();
+            }
             if let Some(id) = key.strip_prefix("display.") {
                 self.clear_placement(id);
             }
@@ -436,8 +489,34 @@ impl Settings {
         }
     }
 
+    pub(crate) fn clear_start_picture(&mut self) {
+        self.start_picture = None;
+        self.extra.remove("startPicture");
+    }
+
+    pub(crate) fn set_start_picture(&mut self, image: Arc<[u8]>) -> Result<(), &'static str> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        if image.len() > glass_platform::files::START_PICTURE_LIMIT {
+            return Err("Choose a Start picture up to 48 KiB.");
+        }
+        if self.extra.len() >= 64 && !self.extra.contains_key("startPicture") {
+            return Err("No room for another saved preference.");
+        }
+        let encoded = STANDARD.encode(&image);
+        let old = self.extra.insert("startPicture".into(), encoded.into());
+        if !self.fits_next_save() {
+            self.extra.remove("startPicture");
+            if let Some(previous) = old {
+                self.extra.insert("startPicture".into(), previous);
+            }
+            return Err("The picture would exceed the settings limit.");
+        }
+        self.start_picture = Some(image);
+        Ok(())
+    }
+
     pub(crate) fn colour_override(&self, key: &str) -> Option<&str> {
-        self.values.get(key)?.as_str()
+        self.value(key)?.as_str()
     }
 
     pub(crate) fn reset_colour(&mut self, key: &str) {
@@ -462,7 +541,7 @@ impl Settings {
                 .position(|name| *name == current)
                 .unwrap_or(0) as i32;
         }
-        if let Some(value) = self.values.get(key).and_then(Value::as_i64) {
+        if let Some(value) = self.value(key).and_then(Value::as_i64) {
             return value as i32;
         }
         themes::default_number(self.text("theme"), key)
@@ -484,6 +563,12 @@ impl Settings {
         let Some(Control::Range(min, max, _)) = control(key) else {
             return;
         };
+        if matches!(
+            key,
+            "size" | "pillHeight" | "pillWidth" | "units" | "padding" | "iconSize"
+        ) {
+            self.overflow.clear();
+        }
         let mut value = value.clamp(min, max);
         match key {
             "pillWidth" => value = (value + 2) / 5 * 5,
@@ -500,7 +585,7 @@ impl Settings {
 
     /// The override changes rendering only. Sliders still show their own values.
     pub fn pane_shadow(&self) -> i32 {
-        if self.afterglow() && !self.values.contains_key("shadow") {
+        if self.afterglow() && self.value("shadow").is_none() {
             62
         } else {
             self.number("shadow")
@@ -545,7 +630,13 @@ impl Settings {
                 self.pane_opacity(id, value)
             };
         }
-        if let Some(&value) = self.pill_opacity.get(id) {
+        let saved = match self.painting.theme {
+            Some(theme) if theme != self.global_theme() => {
+                self.appearances.get(theme).and_then(|a| a.opacity.get(id))
+            }
+            _ => self.pill_opacity.get(id),
+        };
+        if let Some(&value) = saved {
             return i32::from(value);
         }
         match self.text("background") {
@@ -581,6 +672,7 @@ impl Settings {
     }
 
     pub fn preset(&mut self, name: &str) {
+        self.overflow.clear();
         let name = name.strip_prefix("preset:").unwrap_or(name);
         if !matches!(name, "equal" | "original" | "reset") {
             return;
@@ -611,6 +703,7 @@ impl Settings {
             self.set_number("shadow", 100);
             self.set_text("startIcon", "Four dots");
         } else if name == "reset" {
+            self.clear_start_picture();
             self.order = Self::default().order;
             if self.enabled(crate::plugins::GMAIL.key) {
                 self.include_before_status("gmail");

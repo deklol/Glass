@@ -4,6 +4,7 @@ mod library;
 use super::home::{Home, tab_strip};
 use crate::desktop::Desktop;
 use glass_platform::{
+    catalog::display_name,
     player::{open_playlist, paste_text},
     sources::{Track, is_spotify},
     spotify::{Playlist, REDIRECT_URI, Spotify, valid_playlist_id},
@@ -15,6 +16,8 @@ const PIN_LIMIT: usize = 64;
 const INSET: f32 = 18.;
 const CARD_TOP: f32 = 42.;
 const TAB_HEIGHT: f32 = 33.;
+pub(super) const PROGRESS_FILL: u32 = 0xffffff;
+pub(super) const PROGRESS_INK: u32 = 0x111317;
 
 pub(crate) fn greeting(hour: u32, name: &str) -> String {
     let period = match hour {
@@ -29,12 +32,12 @@ pub(crate) fn greeting(hour: u32, name: &str) -> String {
     }
 }
 
+fn source_name(track: &Track) -> &str {
+    display_name(&track.source).unwrap_or("Media")
+}
+
 pub(crate) fn metadata(track: &Track) -> (&str, &str) {
-    let source = if is_spotify(&track.source) {
-        "Spotify"
-    } else {
-        track.source.strip_suffix(".exe").unwrap_or(&track.source)
-    };
+    let source = source_name(track);
     let title = track.title.trim();
     let artist = track.artist.trim();
     if title.is_empty() {
@@ -51,7 +54,7 @@ fn prefer_cover(mode: &str, spotify: bool, compact: bool) -> bool {
 }
 
 // Draw the fallback at the allocated size, even if Spotify is on another device.
-fn spotify_mark(v: &mut View, r: Rect) {
+pub(super) fn spotify_mark(v: &mut View, r: Rect) {
     let w = r.width;
     v.rect(r, w * 0.5, 0xffffff, 1.);
     if v.light_surface() {
@@ -104,12 +107,12 @@ pub(crate) fn media_image(
             let side = (rect.width * 0.47).clamp(14., 24.);
             let badge = rect.at(rect.width - side + 2., rect.height - side + 2., side, side);
             v.rect(badge, side * 0.5, v.base, 0.96);
-            v.app_icon(badge.inset(1.5), id, &track.source);
+            v.app_icon(badge.inset(1.5), id, source_name(track));
         }
     } else if spotify {
         spotify_mark(v, rect);
     } else if let Some(id) = app {
-        v.app_icon(rect, id, &track.source);
+        v.app_icon(rect, id, source_name(track));
     } else {
         v.icon(
             rect,
@@ -127,6 +130,22 @@ pub(crate) fn media_position(track: &Track, preview: Option<u32>) -> u32 {
         .min(track.duration)
 }
 
+/// Returns the drawn length so an interactive timeline can add its own thumb.
+pub(crate) fn progress_rail(v: &mut View, rail: Rect, position: u32, duration: u32) -> Option<f32> {
+    if duration == 0 || rail.width <= 0. || rail.height <= 0. {
+        return None;
+    }
+    let radius = rail.height * 0.5;
+    let width = rail.width * (position.min(duration) as f32 / duration as f32);
+    if v.light_surface() {
+        v.rect(rail.inset(-1.), radius + 1., PROGRESS_INK, 0.55);
+    } else {
+        v.rect(rail, radius, PROGRESS_FILL, 0.15);
+    }
+    v.rect(Rect { width, ..rail }, radius, PROGRESS_FILL, 1.);
+    Some(width)
+}
+
 /// Clip the same circular face instead of scaling a second shape. Reuse the
 /// media timeline, so paused playback and seeking never need a separate timer.
 pub(crate) fn play_face(
@@ -137,55 +156,81 @@ pub(crate) fn play_face(
     show_progress: bool,
     hover: f32,
 ) -> u32 {
-    use glass_ui::style::{mix, readable};
     let radius = face.height * 0.5;
-    let spotify = is_spotify(&track.source);
-    let foreground = if spotify { 0x111317 } else { v.base };
-    let plain = if spotify {
-        0xffffff
+    if show_progress && track.duration > 0 {
+        let empty = glass_ui::style::mix(0x91969f, 0xbfc5cd, hover);
+        v.rect(face, radius, empty, 1.);
+        let position = media_position(track, preview);
+        if position > 0 {
+            let outer = v.current_clip();
+            let height = face.height * (position as f32 / track.duration as f32);
+            let fill = face.at(0., face.height - height, face.width, height);
+            v.clip(Some(outer.map_or(fill, |r| fill.intersection(r))));
+            v.rect(face, radius, PROGRESS_FILL, 1.);
+            v.clip(outer);
+        }
     } else {
-        mix(v.ink, v.accent, hover * 0.2)
-    };
-    if !show_progress || track.duration == 0 {
-        v.rect(face, radius, plain, 1.);
-        return foreground;
+        v.rect(face, radius, PROGRESS_FILL, 1.);
     }
-    let fraction = media_position(track, preview) as f32 / track.duration as f32;
-    let (empty, full) = if spotify {
-        (mix(0x91969f, 0xbfc5cd, hover), 0xffffff)
-    } else {
-        (
-            readable(mix(v.base, v.ink, 0.52 + 0.07 * hover), v.base),
-            readable(mix(v.accent, v.ink, 0.16 + 0.14 * hover), v.base),
-        )
-    };
-    v.rect(face, radius, empty, 1.);
-    if fraction > 0. {
-        let outer = v.current_clip();
-        let height = face.height * fraction;
-        let fill = face.at(0., face.height - height, face.width, height);
-        v.clip(Some(outer.map_or(fill, |r| fill.intersection(r))));
-        v.rect(face, radius, full, 1.);
-        v.clip(outer);
+    if v.light_surface() {
+        v.outline(face.inset(0.5), radius - 0.5, PROGRESS_INK, 0.38, 1.);
     }
-    foreground
+    PROGRESS_INK
 }
 
-pub(crate) fn transport(track: &Track) -> [(&'static str, char, f32, bool); 3] {
+pub(crate) fn transport(track: Option<&Track>) -> [(&'static str, char, f32, bool); 3] {
     [
-        ("prev", '\u{e892}', 12., track.can_previous),
+        (
+            "prev",
+            '\u{e892}',
+            12.,
+            track.is_some_and(|t| t.can_previous),
+        ),
         (
             "play",
-            if track.playing {
+            if track.is_some_and(|t| t.playing) {
                 '\u{e769}'
             } else {
                 '\u{e768}'
             },
             14.,
-            track.can_toggle,
+            track.is_some_and(|t| t.can_toggle),
         ),
-        ("next", '\u{e893}', 12., track.can_next),
+        ("next", '\u{e893}', 12., track.is_some_and(|t| t.can_next)),
     ]
+}
+
+/// Expanded player and window preview share capability checks, hit targets,
+/// disabled ink and the same seek-aware progress face.
+pub(super) fn transport_row(
+    v: &mut View,
+    first: Rect,
+    step: f32,
+    track: &Track,
+    preview: Option<u32>,
+    show_progress: bool,
+) {
+    for (index, (action, glyph, size, enabled)) in transport(Some(track)).into_iter().enumerate() {
+        let button = first.at(index as f32 * step, 0., first.width, first.height);
+        if !enabled {
+            v.icon(
+                button,
+                glyph,
+                size,
+                glass_ui::style::mix(v.base, v.dim, 0.55),
+            );
+            continue;
+        }
+        let face = v.button_face(button, action, false);
+        let ink = if action == "play" {
+            let hover = v.fade("media-play", v.over(button));
+            play_face(v, face, track, preview, show_progress, hover)
+        } else {
+            v.ink
+        };
+        v.icon(face, glyph, size * face.height / button.height, ink);
+        v.button_hit(button, action, button.height * 0.5);
+    }
 }
 
 mod playback;
@@ -214,6 +259,14 @@ pub struct Player {
 }
 
 impl Player {
+    pub(crate) fn restore_library(&mut self, manual_setup: bool) {
+        self.page = if manual_setup {
+            Page::Setup
+        } else {
+            Page::Library
+        };
+    }
+
     pub(crate) fn start_sign_in(
         &mut self,
         cfg: &mut crate::settings::Settings,
@@ -340,6 +393,12 @@ impl Desktop {
     }
 
     pub(crate) fn poll_spotify(&mut self) -> bool {
+        let visible = matches!(self.panel.as_str(), "player" | "settings")
+            || self.cfg.enabled("media") && self.needs_pill("pill");
+        let configured = self.cfg.enabled("media") && self.cfg.pill_active("pill");
+        if !visible && configured && !self.player.spotify.busy() {
+            return false;
+        }
         let loading_page = self.player.spotify.busy_loading();
         let interacting = self.player.spotify.changing_mode() || self.player.spotify.authorizing();
         let changed = self.player.spotify.poll();
@@ -365,12 +424,10 @@ impl Desktop {
         }
         let spotify = &mut self.player.spotify;
         if !spotify.busy() && self.cfg.enabled("spotifyLink") {
-            let wanted = self.panel == "player"
-                || self.panel == "settings"
-                || self.cfg.enabled("media") && self.cfg.pill_active("pill");
-            if !wanted {
+            if !visible && !configured {
                 spotify.pause();
-            } else if !cfg!(test)
+            } else if visible
+                && !cfg!(test)
                 && !spotify.remembered()
                 && self.writable
                 && glass_platform::session::available()
@@ -635,13 +692,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn spotify_cover_replaces_the_white_fallback_and_keeps_a_white_progress_fill() {
-        use glass_ui::view::Paint;
-        let mut t = Track {
+    fn sample_track(source: &str) -> Track {
+        Track {
             title: "Song".into(),
             artist: "Artist".into(),
-            source: "Spotify.exe".into(),
+            source: source.into(),
             playing: true,
             position: 25,
             duration: 100,
@@ -651,7 +706,53 @@ mod tests {
             can_next: true,
             tint: None,
             artwork: None,
-        };
+        }
+    }
+
+    #[test]
+    fn media_labels_and_overrides_share_the_source_name_without_rewriting_the_id() {
+        for id in ["firefox.EXE", "Mozilla.Firefox_n80bbvh6b1yt2!App"] {
+            let mut t = sample_track(id);
+            t.artist.clear();
+            assert_eq!(metadata(&t), ("Song", "Firefox"));
+            t.title.clear();
+            assert_eq!(metadata(&t), ("Firefox", ""));
+            assert_eq!(t.source, id);
+        }
+    }
+
+    #[test]
+    fn preview_and_expanded_transport_share_capabilities_and_seek_progress() {
+        use glass_ui::view::Paint;
+        let mut track = sample_track("Spotify");
+        track.can_previous = false;
+        let first = Rect::new(4., 0., 32., 32.);
+        for step in [40., 48.] {
+            for (enabled, preview, height) in [
+                (true, None, Some(8.)),
+                (true, Some(50), Some(16.)),
+                (false, None, None),
+            ] {
+                let mut v = View::new(160., 32., (-1., -1.), false);
+                v.accent = 0xffcc00;
+                transport_row(&mut v, first, step, &track, preview, enabled);
+                let hits = v.hits.iter().map(|h| h.action.as_str()).collect::<Vec<_>>();
+                assert_eq!(hits, ["play", "next"]);
+                let fill = v
+                    .layers
+                    .iter()
+                    .flat_map(|l| &l.items)
+                    .find(|i| matches!(i.paint, Paint::Fill(16., PROGRESS_FILL, 1.)))
+                    .unwrap();
+                assert_eq!(fill.clip.map(|r| r.height), height);
+            }
+        }
+    }
+
+    #[test]
+    fn spotify_cover_replaces_the_white_fallback() {
+        use glass_ui::view::Paint;
+        let mut t = sample_track("Spotify.exe");
         let mut v = View::new(200., 80., (-1., -1.), false);
         let cfg = crate::settings::Settings::default();
         let area = Rect::new(0., 0., 32., 32.);
@@ -668,28 +769,78 @@ mod tests {
         media_image(&mut v, area, &t, &cfg);
         assert_eq!(v.layers[1].items.len(), 1);
         assert!(matches!(v.layers[1].items[0].paint, Paint::Photo { .. }));
-        v.layer("progress", area);
-        play_face(&mut v, area, &t, None, true, 0.);
-        let fill = &v.layers[2].items[1];
-        assert!(matches!(fill.paint, Paint::Fill(_, 0xffffff, 1.)));
-        assert_eq!(fill.clip, Some(Rect::new(0., 24., 32., 8.)));
+    }
+
+    #[test]
+    fn playback_fill_is_white_for_every_source_even_with_a_yellow_accent() {
+        use crate::settings::{Kind, Settings, colours};
+        use glass_ui::view::Paint;
+        let mut cfg = Settings::default();
+        let theme = cfg
+            .rows(1)
+            .into_iter()
+            .find(|row| row.key == "theme")
+            .unwrap();
+        let Kind::Choice(themes) = theme.kind else {
+            panic!("Missing theme choices")
+        };
+        let area = Rect::new(0., 0., 32., 32.);
+        for source in [
+            "Firefox.exe",
+            "Spotify.exe",
+            "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+            "vlc.exe",
+            "Local audio",
+            "Other",
+        ] {
+            let track = sample_track(source);
+            for &name in themes {
+                cfg.set_text("theme", name);
+                for hover in [0., 1.] {
+                    let mut v = View::new(32., 32., (-1., -1.), false);
+                    colours::apply(&cfg, &mut v);
+                    v.accent = 0xffcc00;
+                    let ink = play_face(&mut v, area, &track, None, true, hover);
+                    let items = &v.layers[0].items;
+                    let fill = &items[1];
+                    assert!(
+                        matches!(fill.paint, Paint::Fill(_, 0xffffff, 1.)),
+                        "{source}"
+                    );
+                    assert_eq!(fill.clip, Some(Rect::new(0., 24., 32., 8.)));
+                    let Paint::Fill(_, empty, _) = items[0].paint else {
+                        panic!()
+                    };
+                    for colour in [empty, 0xffffff] {
+                        assert!(glass_ui::style::contrast(ink, colour) >= 4.5);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_progress_rail_clamps_to_the_timeline_and_never_intercepts_clicks() {
+        for height in [2., 4.] {
+            let area = Rect::new(12., 8., 80., height);
+            let mut v = View::new(120., 32., (-1., -1.), false);
+            v.layer("timeline", Rect::new(0., 0., 120., 32.));
+            assert_eq!(progress_rail(&mut v, area, 3, 0), None);
+            assert!(v.layers[0].items.is_empty());
+            assert_eq!(progress_rail(&mut v, area, 30, 120), Some(20.));
+            assert_eq!(progress_rail(&mut v, area, 240, 120), Some(80.));
+            assert!(v.hits.is_empty());
+        }
     }
 
     #[test]
     fn a_paused_track_seek_and_unknown_duration_use_the_same_clipped_button() {
         let mut track = Track {
-            title: "".into(),
-            artist: "".into(),
-            source: "".into(),
             position: 30,
-            duration: 120,
-            can_seek: true,
             playing: false,
-            artwork: None,
-            tint: None,
-            can_toggle: true,
             can_next: false,
             can_previous: false,
+            ..sample_track("Firefox.exe")
         };
         let face = Rect::new(10., 10., 28., 28.);
         for (preview, seconds, show, fill) in [

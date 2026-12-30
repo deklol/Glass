@@ -1,6 +1,21 @@
-# Glass 0.1.37 release checklist
+# Glass 0.1.38 release checklist
 
-**Private test build. Hold public distribution.** The Windows x64 update is 2,643,865 bytes. The standalone installer is 2,843,416 bytes. Both use the existing local test identity.
+**Private test build. Hold public distribution.** The Windows x64 update is 2,848,613 bytes. The standalone installer is 3,051,800 bytes. Both use the existing local test identity.
+
+## Checks for 0.1.38
+
+- [x] Verify the signed update and standalone installer, including both publisher registrations. Simulate upload, download, staged reuse, recovery and rejection of altered packages. Gmail still requires a separate Google registration.
+- [x] Pass formatting, strict Clippy, frozen release build and 908 tests including the installed supervisor's simulated slow wake. Startup and portable recovery retain their original limits.
+- [ ] Exercise monitor sleep and wake on both displays. Verify that Explorer remains available during recovery, the overlay reattaches, and Ctrl+Alt+Shift+R still exits safely. Check the installed upgrade and rollback separately.
+
+- [x] Check pinned Start folders, individual launchers, file-hover routing, indicator parsing and expiry, colour conversion, forecasts, playback timeline and meter layouts. The combined offline selection passed 855 standard checks, 39 app trials, 13 platform checks and one isolated renderer test. Seventeen opt-in checks remain outside the selection.
+- [ ] Verify real Explorer drag enter, dwell, preview selection, release inside the receiving app, cancellation and cross-display movement. Check native badges and progress when Explorer is hidden, unavailable, or mirrored. Measure indicator reader idle cost and confirm disabling it releases the worker. Verify the clipboard and forecast actions with permission.
+
+- [x] Verify the local development executable contains the same public Spotify and Discord identifiers as the signed private package. Keep registration separate from consent.
+- [x] Exercise the framework, per-display layouts, Start tools, calendars, feeds, dashboards and track changes offline. The integrated checks passed 823 standard tests, 40 additional controls and platform tests, and one isolated rendering test. The signed update fixture used the prior release.
+- [x] Recheck after the clock, launcher, shortcuts, paper, portable layouts and timer changes. The latest selection passed 834 standard tests, 36 app tests, 13 platform checks and one isolated renderer trial. Two earlier glow checks missed a beat. After separating test capture from the compositor’s dispatcher, three successive release-mode interruption runs passed without changing thresholds.
+- [ ] Check the real folder and layout pickers, new battery targets, focused Ctrl+W, paused and expired timers after restart, unobscured previews, account reconnects and uninterrupted track changes on the installed package. Review accessibility, high DPI, idle cost and visible frame delivery with permission.
+- [ ] Repeat the live checks below with this exact package.
 
 ## Verified offline for 0.1.37
 

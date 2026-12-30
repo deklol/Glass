@@ -195,12 +195,31 @@ impl Window {
     }
 }
 
-fn covers(bars: &[Window], overlays: &[Window]) -> bool {
-    !bars.is_empty()
-        && bars.iter().all(|bar| {
-            let id = bar.display();
-            bar.current() && id != 0 && overlays.iter().any(|o| o.display() == id && o.ready())
-        })
+// Report the first missing surface without recording process names or window titles.
+fn coverage(bars: &[Window], overlays: &[Window]) -> Result<(), &'static str> {
+    if bars.is_empty() {
+        return Err("guardian.no_taskbar");
+    }
+    for bar in bars {
+        if !bar.current() {
+            return Err("guardian.taskbar_replaced");
+        }
+        let display = bar.display();
+        if display == 0 {
+            return Err("guardian.no_monitor");
+        }
+        let mut matching = overlays
+            .iter()
+            .filter(|o| o.display() == display)
+            .peekable();
+        if matching.peek().is_none() {
+            return Err("guardian.no_overlay");
+        }
+        if !matching.any(|o| o.ready()) {
+            return Err("guardian.overlay_unready");
+        }
+    }
+    Ok(())
 }
 
 fn restore(bars: &[Window]) -> bool {
@@ -259,13 +278,61 @@ enum End {
     Emergency,
 }
 
-// An initial sign-in can be slower than a rebuild. Never extend the grace
-// period on each failed poll, and never wait with Explorer hidden.
-fn wait_for_coverage(deadline: &mut Option<Instant>, now: Instant) -> io::Result<()> {
-    if now >= *deadline.get_or_insert_with(|| now + Duration::from_secs(2)) {
-        return Err(io::Error::other("Glass could not cover every taskbar"));
+const STARTUP_LIMIT: Duration = Duration::from_secs(20);
+const REATTACH: Duration = Duration::from_secs(2);
+const WAKE_LIMIT: Duration = Duration::from_secs(120);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Recovery {
+    Wait,
+    Refresh,
+    Expired,
+}
+
+// One fixed budget per interruption, reset only by a successful handoff.
+// Explorer must already be visible when entering this state.
+struct CoverageWait {
+    since: Instant,
+    refreshed: bool,
+}
+
+impl CoverageWait {
+    fn new(since: Instant) -> Self {
+        Self {
+            since,
+            refreshed: false,
+        }
     }
-    Ok(())
+
+    fn poll(&mut self, now: Instant, limit: Duration) -> Recovery {
+        let elapsed = now.saturating_duration_since(self.since);
+        if elapsed >= limit {
+            Recovery::Expired
+        } else if limit == WAKE_LIMIT && elapsed >= REATTACH && !self.refreshed {
+            self.refreshed = true;
+            Recovery::Refresh
+        } else {
+            Recovery::Wait
+        }
+    }
+}
+
+fn refresh_displays(overlays: &[Window]) {
+    // All surfaces share one UI thread. The message carries no pointers and
+    // only requests the same monitor enumeration as a Windows display change.
+    if let Some(window) = overlays.iter().find(|window| window.current()) {
+        // SAFETY: Revalidated child HWND. Never block on a stalled dispatcher.
+        if let Err(error) = unsafe {
+            PostMessageW(
+                Some(window.hwnd),
+                crate::window::REFRESH_DISPLAYS,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        } {
+            crate::diagnostics::failure("guardian.refresh_failed", i64::from(error.code().0));
+        }
+    }
 }
 
 fn supervise(
@@ -278,7 +345,7 @@ fn supervise(
     let mut overlays = Vec::new();
     let mut attempts = 0;
     let mut next_check = started;
-    let mut deadline = Some(started + Duration::from_secs(20));
+    let mut waiting = Some(CoverageWait::new(started));
     let mut handed_off = false;
     while child.try_wait()?.is_none() {
         if emergency.is_some_and(Emergency::requested) {
@@ -295,22 +362,40 @@ fn supervise(
             }
             next_check = Instant::now() + Duration::from_secs(2);
         }
-        if !covers(&bars, &overlays) {
+        if coverage(&bars, &overlays).is_err() {
             overlays = windows(GLASS, child.id());
-            if !covers(&bars, &overlays) {
+            if let Err(reason) = coverage(&bars, &overlays) {
                 if !hidden.0.is_empty() {
                     // A display change can replace both sets of HWNDs. Restore
                     // the old handoff before inspecting the replacement bars.
                     hidden.release()?;
                 }
-                wait_for_coverage(&mut deadline, Instant::now())?;
+                attempts = 0;
+                let limit = if !handed_off {
+                    STARTUP_LIMIT
+                } else if emergency.is_some() {
+                    WAKE_LIMIT
+                } else {
+                    REATTACH
+                };
+                let now = Instant::now();
+                let wait = waiting.get_or_insert_with(|| CoverageWait::new(now));
+                match wait.poll(now, limit) {
+                    Recovery::Expired => {
+                        crate::diagnostics::failure(reason, limit.as_secs() as i64);
+                        return Err(io::Error::other("Glass could not cover every taskbar"));
+                    }
+                    Recovery::Refresh => refresh_displays(&overlays),
+                    Recovery::Wait => {}
+                }
+                sleep(if wait.refreshed { STEP } else { READINESS });
                 bars = taskbars();
-                sleep(READINESS);
                 continue;
             }
         }
         if hidden.0.len() < bars.len() {
             if !bars[hidden.0.len()..].iter().all(|b| b.visible()) {
+                crate::diagnostics::failure("guardian.visibility_changed", bars.len() as i64);
                 return Err(io::Error::other("Original taskbar visibility changed"));
             }
             hidden.0.clone_from(&bars);
@@ -319,6 +404,7 @@ fn supervise(
         // Require a stable handoff and never fight an ongoing refusal.
         if hidden.0.iter().any(|b| b.visible()) {
             if attempts >= 6 {
+                crate::diagnostics::failure("guardian.hide_refused", attempts);
                 return Err(io::Error::other("Windows refused the visibility change"));
             }
             for bar in &hidden.0 {
@@ -328,7 +414,7 @@ fn supervise(
             sleep(STEP);
         } else {
             handed_off = true;
-            deadline = None;
+            waiting = None;
             attempts = 0;
             // Wake immediately on child exit or emergency without a polling thread.
             let process = HANDLE(child.as_raw_handle());
@@ -767,13 +853,35 @@ mod recovery_tests {
     #[test]
     fn a_hotplug_retry_is_short_and_cannot_extend_its_own_deadline() {
         let now = Instant::now();
-        let mut deadline = Some(now + Duration::from_secs(20));
-        assert!(wait_for_coverage(&mut deadline, now + Duration::from_secs(19)).is_ok());
-        assert!(wait_for_coverage(&mut deadline, now + Duration::from_secs(20)).is_err());
-        deadline = None;
-        assert!(wait_for_coverage(&mut deadline, now).is_ok());
-        assert!(wait_for_coverage(&mut deadline, now + Duration::from_millis(1999)).is_ok());
-        assert!(wait_for_coverage(&mut deadline, now + Duration::from_secs(2)).is_err());
+        for limit in [STARTUP_LIMIT, REATTACH] {
+            let mut wait = CoverageWait::new(now);
+            assert_eq!(wait.poll(now, limit), Recovery::Wait);
+            assert_eq!(
+                wait.poll(now + limit - Duration::from_millis(1), limit),
+                Recovery::Wait
+            );
+            assert_eq!(wait.poll(now + limit, limit), Recovery::Expired);
+        }
+        assert_eq!(coverage(&[], &[]), Err("guardian.no_taskbar"));
+    }
+
+    #[test]
+    fn installed_desktop_survives_slow_wake_and_requests_one_refresh() {
+        let now = Instant::now();
+        let mut wait = CoverageWait::new(now);
+        assert_eq!(wait.poll(now, WAKE_LIMIT), Recovery::Wait);
+        assert_eq!(
+            wait.poll(now + Duration::from_secs(2), WAKE_LIMIT),
+            Recovery::Refresh
+        );
+        assert_eq!(
+            wait.poll(now + Duration::from_secs(93), WAKE_LIMIT),
+            Recovery::Wait
+        );
+        assert_eq!(
+            wait.poll(now + Duration::from_secs(120), WAKE_LIMIT),
+            Recovery::Expired
+        );
     }
 
     // Only this test is ever started as a child. An inherited pipe models

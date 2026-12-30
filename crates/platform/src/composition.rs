@@ -1435,7 +1435,7 @@ impl Scene {
                     self.retreat(&item.layer, anchor, item.model.radius)?
                 } else if matches!(item.model.effect, Effect::Companion { .. }) {
                     self.companion(&item.layer.visual, false)?;
-                    Duration::from_millis(150)
+                    transitions::elapsed(self.companion_duration())
                 } else if matches!(item.model.effect, Effect::Shade) {
                     self.fade_visibility(&item.layer.visual, false)?;
                     transitions::elapsed(self.curves.highlight.Duration()?)

@@ -10,9 +10,7 @@ const ORIGINALS: [&str; LOCAL] = [
     "https://feeds.bbci.co.uk/news/technology/rss.xml",
 ];
 const PUBLISHERS: [&str; LOCAL] = ["bbc.co.uk", "chelsea.news", "wrestlezone.com", "bbc.co.uk"];
-const SCORES: &str =
-    "https://site.web.api.espn.com/apis/site/v2/sports/soccer/eng.1/teams/363/schedule";
-const PRICES: &str = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,ripple,dogecoin&vs_currencies=gbp&include_24hr_change=true&include_last_updated_at=true";
+const TEAMS: &str = "https://site.web.api.espn.com/apis/site/v2/sports/soccer/eng.1/teams";
 const HOLIDAYS: &str = "https://www.gov.uk/bank-holidays.json";
 const BAD_DATA: &str = "Publisher returned incomplete data.";
 const EMPTY: &str = "No readable stories with public HTTPS links.";
@@ -265,13 +263,7 @@ fn large_bbc_picture(url: &PublicUrl) -> Option<PublicUrl> {
     ))
 }
 
-fn pictures(
-    items: &mut [Story],
-    enabled: bool,
-    metadata: bool,
-    cancel: &AtomicBool,
-    budget: &AtomicUsize,
-) {
+fn pictures(items: &mut [Story], metadata: bool, cancel: &AtomicBool, budget: &AtomicUsize) {
     let reserve = |bytes: usize| {
         budget
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
@@ -287,7 +279,7 @@ fn pictures(
             }
             continue;
         }
-        if !enabled || cancel.load(Ordering::Acquire) || budget.load(Ordering::Relaxed) == 0 {
+        if cancel.load(Ordering::Acquire) || budget.load(Ordering::Relaxed) == 0 {
             continue;
         }
         if item.photo_url.is_empty()
@@ -389,10 +381,10 @@ fn holidays(input: &Value) -> Option<Holidays> {
 
 pub(super) fn fetch(
     topic: Topic,
-    images: bool,
-    cancel: &AtomicBool,
+    ticket: &Cancellation,
     budget: &AtomicUsize,
 ) -> Result<Data, String> {
+    let cancel = &ticket.feed;
     let data = |raw: &str| json(&checked(raw).ok_or(INVALID_URL)?, Kind::Data, cancel);
     match topic {
         Topic::News(i, config, mut previous) => {
@@ -404,7 +396,7 @@ pub(super) fn fetch(
                         // An unavailable publisher can still have a working image CDN.
                         // Only retry missing, previously approved public image URLs.
                         previous.retain(|s| s.photo.is_none() && !s.photo_url.is_empty());
-                        pictures(&mut previous, images, false, cancel, budget);
+                        pictures(&mut previous, false, &ticket.photos, budget);
                         if previous.iter().any(|s| s.remote_photo) {
                             return Ok(Data::SavedPhotos(i, previous));
                         }
@@ -431,9 +423,8 @@ pub(super) fn fetch(
             }
             pictures(
                 &mut stories,
-                images,
                 config.as_ref().is_some_and(|c| c.metadata),
-                cancel,
+                &ticket.photos,
                 budget,
             );
             Ok(Data::News(
@@ -446,12 +437,19 @@ pub(super) fn fetch(
                 },
             ))
         }
-        Topic::Scores => results(&data(SCORES)?)
+        Topic::Scores(id) => results(&data(&format!("{TEAMS}/{id}/schedule"))?)
             .map(Data::Scores)
             .ok_or_else(|| BAD_DATA.into()),
-        Topic::Markets => quotes(&data(PRICES)?)
-            .map(Data::Markets)
-            .ok_or_else(|| BAD_DATA.into()),
+        Topic::Markets(index) => {
+            let currency = CURRENCIES[index as usize].to_ascii_lowercase();
+            let assets = ASSETS.map(|(id, _)| id).join(",");
+            let url = format!(
+                "https://api.coingecko.com/api/v3/simple/price?ids={assets}&vs_currencies={currency}&include_24hr_change=true&include_last_updated_at=true"
+            );
+            quotes(&data(&url)?, index)
+                .map(Data::Markets)
+                .ok_or_else(|| BAD_DATA.into())
+        }
         Topic::Holidays => holidays(&data(HOLIDAYS)?)
             .map(Data::Holidays)
             .ok_or_else(|| BAD_DATA.into()),

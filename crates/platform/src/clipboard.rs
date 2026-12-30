@@ -1,6 +1,6 @@
 //! Explicit clipboard commands. Never subscribe to clipboard changes or persist data.
 mod history;
-pub use history::{Entry, history, remove, select};
+pub use history::{ColourFormat, Entry, copy_colour, history, remove, select};
 
 use std::{os::windows::ffi::OsStrExt, path::Path};
 use windows::{
@@ -121,6 +121,12 @@ fn file_drop(path: &Path) -> Vec<u16> {
 pub fn copy_file(path: &Path) -> Result<(), String> {
     let expected = sequence();
     let _file = crate::files::open_local_file(path)?;
+    publish_private(expected, u32::from(CF_HDROP.0), &file_drop(path))
+}
+
+// ShareX file copies and converted colours are intended for one explicit paste.
+// Prepare both privacy flags before publishing any content.
+fn publish_private(expected: u32, format: u32, data: &[u16]) -> Result<(), String> {
     // SAFETY: Both system format names are static, NUL-terminated strings.
     let (history, cloud) = unsafe {
         (
@@ -135,7 +141,7 @@ pub fn copy_file(path: &Path) -> Result<(), String> {
     let formats = [
         (history, allocate(&[0, 0])?),
         (cloud, allocate(&[0, 0])?),
-        (u32::from(CF_HDROP.0), allocate(&file_drop(path))?),
+        (format, allocate(data)?),
     ];
     publish_from_worker(expected, formats)
 }

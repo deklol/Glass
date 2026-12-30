@@ -110,10 +110,11 @@ pub(super) fn launcher(
     let mono = cfg.enabled("mono");
     let slot = strip.slot * scale;
     let gap = strip.gap * scale;
-    if cfg.enabled("magnify") {
-        v.launcher_lenses[LauncherLens::BAR] =
-            LauncherLens::for_layout(v, r, scale, cfg.number("zoom"), strip.layout);
-    }
+    let lens = cfg
+        .enabled("magnify")
+        .then(|| LauncherLens::for_layout(v, r, scale, cfg.number("zoom"), strip.layout))
+        .flatten();
+    v.launcher_lenses[LauncherLens::BAR] = lens;
     let first_layer = v.layers.len();
     let skip = d.app_scroll.min(total.saturating_sub(count));
     let overflow = !vertical && v.width < 540. && skip + count < total;
@@ -174,7 +175,13 @@ pub(super) fn launcher(
         let hit = place(layout, r, next, 0., slot, across);
         next += slot + gap;
         let hovered = v.over(hit) && !v.suppress_lens;
-        let zoom = if start && hovered { 1.16 } else { 1. };
+        // Start has its own open/press transform. Use the strip's effective
+        // magnification and keep its hover travel smaller than a launching app.
+        let zoom = if start && hovered {
+            lens.map_or(1., |lens| 1. + (lens.peak - 1.) * 0.4)
+        } else {
+            1.
+        };
         let window = match tile {
             Tile::App(id, _) if id > 0 => d.windows.iter().find(|w| w.id == id),
             _ => None,
@@ -208,7 +215,7 @@ pub(super) fn launcher(
             edge,
             edge,
         );
-        draw_marker(v, hit, &key, (theme, layout), marker, hovered, scale);
+        draw_marker(v, hit, &key, (cfg, layout), marker, hovered, scale);
         v.layer(format!("launcher:{key}"), icon);
         v.effect(Effect::Launcher {
             button_height: across,
@@ -239,17 +246,13 @@ pub(super) fn launcher(
                 };
             }
         } else if let Tile::App(id, name) = tile {
-            // Keep the live HWND for click, drag and activity. Use the same
-            // high-resolution launcher art when a window has no class icon.
-            let image = window.map_or(id, |w| w.icon_id());
-            let image = if image > 0 {
-                d.apps.position(name).map_or(image, |i| -(i as isize) - 1)
-            } else {
-                image
-            };
-            v.app_icon(icon, image, name)
+            let image = window.map_or_else(|| id.into(), |w| d.apps.window_icon(w));
+            v.app_icon(icon, image, name);
+            if let Some(status) = window.and_then(|w| d.badges.get(w)) {
+                draw_status(v, icon, scale, status);
+            }
         } else {
-            start_icon::draw(v, icon, cfg.text("startIcon"));
+            start_icon::selected(v, icon, cfg);
         }
         v.hit(hit.intersection(r), action);
     }
@@ -262,15 +265,61 @@ pub(super) fn launcher(
     skip
 }
 
+fn draw_status(
+    v: &mut View,
+    icon: Rect,
+    scale: f32,
+    status: &glass_platform::guardian::tray::TaskButtonStatus,
+) {
+    let accent = v.effects.indicator.unwrap_or(v.accent);
+    let ink = if glass_ui::style::bright(accent) {
+        0
+    } else {
+        0xffffff
+    };
+    if let Some(value) = status.progress {
+        let rail = icon.at(0., icon.height - 3. * scale, icon.width, 3. * scale);
+        v.rect(rail.inset(-scale), 2.5 * scale, v.base, 0.96);
+        v.rect(rail, 1.5 * scale, v.ink, 0.24);
+        if value > 0 {
+            v.rect(
+                rail.at(
+                    0.,
+                    0.,
+                    (rail.width * (f32::from(value) / 100.)).max(scale),
+                    rail.height,
+                ),
+                1.5 * scale,
+                v.accent_text(),
+                1.,
+            );
+        }
+    }
+    if let Some(count) = status.badge.filter(|n| *n > 0) {
+        let label = if count > 99 {
+            "99+".into()
+        } else {
+            count.to_string()
+        };
+        let height = (icon.height * 0.54).clamp(11. * scale, 16. * scale);
+        let width = (height * (0.58 + 0.44 * label.len() as f32)).min(icon.width + 2. * scale);
+        let badge = icon.at(icon.width - width + 2. * scale, -2. * scale, width, height);
+        v.rect(badge.inset(-scale), height / 2. + scale, v.base, 1.);
+        v.rect(badge, height / 2., accent, 1.);
+        v.center(badge, label, height * 0.69, ink, true);
+    }
+}
+
 fn draw_marker(
     v: &mut View,
     hit: Rect,
     key: &str,
-    (theme, layout): (&str, LauncherLayout),
+    (cfg, layout): (&Settings, LauncherLayout),
     marker: Option<bool>,
     hover: bool,
     scale: f32,
 ) {
+    let theme = cfg.text("theme");
     let active = marker == Some(true);
     let on = active || hover;
     let w = layout.axis(hit.width, hit.height);
@@ -333,6 +382,12 @@ fn draw_marker(
             if active { accent } else { v.dim },
         ),
     };
+    let (width, height) = match cfg.text("appMarker") {
+        "Hidden" => return,
+        "Lines" => (if active { 19. } else { 11. }, 3.),
+        "Dots" => (4., 4.),
+        _ => (width, height),
+    };
     let (width, height) = (width * scale, height * scale);
     let rect = place(
         layout,
@@ -354,6 +409,67 @@ fn draw_marker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_indicators_scale_with_the_icon_without_taking_input() {
+        use glass_platform::guardian::tray::TaskButtonStatus;
+        use glass_ui::view::Paint;
+        for size in [16., 26., 44.] {
+            for scale in [0.8, 1., 1.5] {
+                let mut v = View::new(128., 128., (-1., -1.), false);
+                v.layer("launcher:test", Rect::new(0., 0., 128., 128.));
+                let icon = Rect::new(12., 12., size * scale, size * scale);
+                let mut status = TaskButtonStatus {
+                    window_id: 1,
+                    identity: 1,
+                    badge: None,
+                    progress: None,
+                };
+                draw_status(&mut v, icon, scale, &status);
+                assert!(v.layers[0].items.is_empty());
+                status.badge = Some(102);
+                status.progress = Some(25);
+                draw_status(&mut v, icon, scale, &status);
+                let items = &v.layers[0].items;
+                assert!(v.hits.is_empty());
+                assert_eq!(items[2].rect.width, icon.width * 0.25);
+                assert!(
+                    matches!(&items.last().unwrap().paint,Paint::Text{value,..} if value == "99+")
+                );
+                for item in items {
+                    let r = item.rect;
+                    let slot = icon.inset(-3.01 * scale);
+                    assert!(
+                        slot.contains(r.x, r.y) && slot.contains(r.x + r.width, r.y + r.height)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn start_and_its_neighbour_share_the_effective_magnification_preference() {
+        let mut d = Desktop::new();
+        d.cfg.set_text("theme", "Dark");
+        d.cfg.set_number("zoom", 140);
+        let r = Rect::new(0., 0., 320., 48.);
+        let strip = Strip::new(&d.cfg, 1);
+        let cursor = (strip.inset + strip.slot * 0.5, 24.);
+        for (magnify, motion) in [(false, true), (true, false), (true, true)] {
+            if d.cfg.enabled("magnify") != magnify {
+                d.cfg.toggle("magnify");
+            }
+            let mut v = View::new(320., 48., cursor, motion);
+            launcher(&d, &mut v, r, 1., &[(-1, "Calculator")], 0);
+            let active = magnify && motion;
+            assert_eq!(v.launcher_lenses[LauncherLens::BAR].is_some(), active);
+            let start = v.layers.iter().find(|l| l.key == "launcher:0").unwrap();
+            let Effect::Launcher { zoom, .. } = start.effect else {
+                panic!()
+            };
+            assert_eq!(zoom > 1., active);
+        }
+    }
 
     #[test]
     fn indicator_is_measured_inwards_from_the_selected_edge() {

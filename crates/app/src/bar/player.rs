@@ -60,8 +60,7 @@ fn pill_width(requested: i32, natural: f32, controls: bool) -> f32 {
     if requested > 0 {
         (requested as f32).clamp(if controls { 215. } else { 98. }, 440.)
     } else {
-        // The measured row already includes all visible controls. The minimum
-        // for a fixed width would pad short song titles disproportionately.
+        // Short rows like the idle controls don't need a fixed-width minimum.
         natural.ceil().clamp(98., 440.)
     }
 }
@@ -99,11 +98,15 @@ impl Pill {
                 + text_width("000:00", 13., true)
                 + text_width(timer_label(d.home.focus(), *paused), 13., false)
         } else if let Some(track) = track {
-            let (title, artist) = player::metadata(track);
+            // Reserve the scrolling viewport once per layout, independently
+            // of titles, empty metadata and late cover artwork.
             let lines = if d.cfg.compact_layout() && controls {
                 55.
+            } else if track.volume_only() {
+                let (title, artist) = player::metadata(track);
+                lines_width(title, artist).min(title_limit(false, screen))
             } else {
-                lines_width(title, artist).min(title_limit(controls, screen))
+                title_limit(controls, screen)
             };
             side + 10. + lines + strip_width(track, controls, d.cfg.compact_layout())
         } else if d.cfg.enabled("media") {
@@ -190,7 +193,7 @@ impl Pill {
             let rail = row.at(26., (r.height - 5.) / 2., row.width - 36. - width, 5.);
             v.icon(
                 slot(0., 16.),
-                if volume == 0 { '\u{E74F}' } else { '\u{E767}' },
+                crate::panels::mixer::Level::new(f32::from(volume) / 100., false).glyph,
                 16.,
                 v.ink,
             );
@@ -265,10 +268,16 @@ impl Pill {
         let x = side + if compact { 8. } else { 10. };
         let space = row.width - x - strip_width(track, controls, d.cfg.compact_layout());
         let width = space.clamp(0., title_limit(controls, v.width));
-        let (first, second) = lines(row.at(x, 0., width, row.height));
+        let text = row.at(x, 0., width, row.height);
+        let (first, second) = if has_line(d, track) {
+            playback_line(d, v, text.at(0., text.height - 3., width, 2.), track);
+            lines(text.at(0., 0., width, text.height - 4.))
+        } else {
+            lines(text)
+        };
         let (title, artist) = player::metadata(track);
         v.media_title(first, title, if compact { 11. } else { 13. });
-        v.text(
+        v.scrolling_text(
             second,
             artist,
             if compact { 10. } else { 11.5 },
@@ -297,10 +306,32 @@ impl Pill {
     }
 }
 
+fn has_line(d: &Desktop, track: &Track) -> bool {
+    d.cfg.enabled("mediaLine") && track.duration > 0 && !track.volume_only()
+}
+
+fn playback_line(d: &Desktop, v: &mut View, rail: Rect, track: &Track) {
+    let position = player::media_position(track, d.home.seek_preview);
+    let _ = player::progress_rail(v, rail, position, track.duration);
+}
+
+fn side_has_controls(d: &Desktop) -> bool {
+    !super::transient_pill(d)
+        && visible_track(d).is_none_or(|t| !t.volume_only() && d.cfg.enabled("spotify"))
+}
+
+pub(super) fn side_length(d: &Desktop) -> f32 {
+    let minimum: f32 = if side_has_controls(d) { 108. } else { 80. };
+    minimum.max(d.cfg.number("pillWidth") as f32)
+}
+
 pub(super) fn side(d: &Desktop, v: &mut View, r: Rect) {
-    let face = r.at(14., 8., 36., 36.);
-    let title = r.at(4., 48., 56., 18.);
-    let controls = r.at(2., 70., 60., 26.);
+    // Anchor the group inside its measured length. Extra padding never separates the buttons.
+    let space = if side_has_controls(d) { 108. } else { 80. };
+    let top = ((r.height - space) * 0.5).max(0.);
+    let face = r.at(14., top + 8., 36., 36.);
+    let title = r.at(4., top + 48., 56., 18.);
+    let controls = r.at(2., top + 70., 60., 26.);
     if let Some((heading, msg, _)) = &d.toast {
         v.center(face, *heading, 10., v.ink, true);
         v.media_title(title, msg, 11.);
@@ -326,6 +357,14 @@ pub(super) fn side(d: &Desktop, v: &mut View, r: Rect) {
             player::media_image(v, face, track, &d.cfg);
         }
         v.button_hit(face, "speaker", 8.);
+        if has_line(d, track) {
+            playback_line(
+                d,
+                v,
+                face.at(2., face.height + 1., face.width - 4., 2.),
+                track,
+            );
+        }
         let (name, artist) = player::metadata(track);
         if artist.is_empty() {
             v.media_title(title, name, 11.);
@@ -353,13 +392,13 @@ fn idle_transport(v: &mut View, row: Rect) {
     // No publisher means no actionable commands. Leave the parent pill's
     // normal Home action intact, including clicks between these controls.
     let disabled = glass_ui::style::mix(v.base, v.dim, 0.72);
-    for (index, glyph) in ['\u{E892}', '\u{E768}', '\u{E893}'].into_iter().enumerate() {
+    for (index, (cmd, glyph, size, _)) in player::transport(None).into_iter().enumerate() {
         let button = row.at(26. * index as f32, (row.height - 26.) * 0.5, 26., 26.);
-        if index == 1 {
+        if cmd == "play" {
             v.rect(button, 13., disabled, 1.);
-            v.icon(button, glyph, 14., v.base);
+            v.icon(button, glyph, size, v.base);
         } else {
-            v.icon(button, glyph, 12., disabled);
+            v.icon(button, glyph, size, disabled);
         }
     }
 }
@@ -429,8 +468,9 @@ impl AudioPulse {
 }
 
 fn lines(r: Rect) -> (Rect, Rect) {
-    let first = 13. * 1.3;
-    let second = 11.5 * 1.3;
+    let spacing = (r.height / (13. + 11.5)).min(1.3);
+    let first = 13. * spacing;
+    let second = 11.5 * spacing;
     let y = (r.height - first - second) / 2.;
     (
         r.at(0., y, r.width, first),
@@ -439,10 +479,7 @@ fn lines(r: Rect) -> (Rect, Rect) {
 }
 
 fn speaker_glyph(d: &Desktop) -> char {
-    let muted = d
-        .player_volume()
-        .is_some_and(|vol| vol.muted || vol.percent == 0);
-    if muted { '\u{E74F}' } else { '\u{E767}' }
+    crate::panels::mixer::speaker(d.player_volume())
 }
 
 fn transport(d: &Desktop, v: &mut View, r: Rect, track: &Track) {
@@ -454,7 +491,7 @@ fn transport(d: &Desktop, v: &mut View, r: Rect, track: &Track) {
     } else {
         [107., 81., 55., 26.]
     };
-    for ((cmd, glyph, size, enabled), offset) in player::transport(track)
+    for ((cmd, glyph, size, enabled), offset) in player::transport(Some(track))
         .into_iter()
         .chain([speaker])
         .zip(offsets)
@@ -513,6 +550,16 @@ fn transport(d: &Desktop, v: &mut View, r: Rect, track: &Track) {
 mod tests {
     use super::*;
     use glass_ui::view::Paint;
+
+    #[test]
+    fn metadata_stays_above_the_progress_line_at_every_pill_height() {
+        for height in 32..=86 {
+            let area = Rect::new(7., 14., 118., height as f32 - 4.);
+            let (first, second) = lines(area);
+            assert!(first.y >= area.y - 0.001 && first.y + first.height <= second.y + 0.001);
+            assert!(second.y + second.height <= area.y + area.height + 0.001);
+        }
+    }
 
     #[test]
     #[ignore = "offscreen desktop with Windows text metrics"]

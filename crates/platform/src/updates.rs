@@ -44,6 +44,7 @@ pub enum Request {
     Manage,
     Check,
     Stage,
+    Review(Version),
     Apply { version: Version, idle: bool },
 }
 
@@ -57,6 +58,7 @@ pub enum Status {
     Current,
     Available(Version),
     Staged(Version),
+    ReviewRequired(Version),
     Applied(Version),
     Error(&'static str),
 }
@@ -89,13 +91,18 @@ fn response(request: Request, success: bool, bytes: &[u8]) -> Status {
             }
             "VERIFY" => "Verification failed. Check the package and publisher before retrying.",
             "HELPER" => "Use Glass Setup to update with administrator window closing enabled.",
-            "RECOVERY" => "A verified backup is missing. Open Glass Setup to review the update.",
+            "ATTACHED" => {
+                "The updater could not run independently of Glass. Update with Glass Setup."
+            }
+            "RECOVERY" => {
+                "Glass could not verify its backup. Open Glass Setup to review the update."
+            }
             "CHANGED" => "The release changed. Check for updates again.",
             "BUSY" => "Activity resumed. Check again when ready.",
             _ => return FAILED,
         });
     }
-    if message == "CURRENT" && !matches!(request, Request::Apply { .. }) {
+    if message == "CURRENT" && matches!(request, Request::Check | Request::Stage) {
         return Status::Current;
     }
     let Some((code, version)) = message.split_once(' ') else {
@@ -110,6 +117,8 @@ fn response(request: Request, success: bool, bytes: &[u8]) -> Status {
     match (request, code) {
         (Request::Check, "AVAILABLE") => Status::Available(next),
         (Request::Stage, "STAGED") => Status::Staged(next),
+        (Request::Stage, "REVIEW") => Status::ReviewRequired(next),
+        (Request::Review(version), "OPENED") if next == version => Status::SetupOpened,
         (Request::Apply { version, .. }, "APPLIED") if next == version => Status::Applied(next),
         _ => FAILED,
     }
@@ -165,6 +174,10 @@ fn run(request: Request) -> Option<Status> {
         Request::Stage => {
             cmd.arg("-AppStage");
         }
+        Request::Review(version) => {
+            cmd.args(["-AppReview", "-ExpectedVersion"])
+                .arg(version.to_string());
+        }
         Request::Apply { version, idle } => {
             cmd.args(["-AppApply", "-ExpectedVersion"])
                 .arg(version.to_string());
@@ -192,10 +205,10 @@ impl Updates {
         if self.job.is_some() {
             return;
         }
-        if let Request::Apply { version, .. } = request
-            && self.status != Status::Staged(version)
-        {
-            return;
+        match request {
+            Request::Apply { version, .. } if self.status != Status::Staged(version) => return,
+            Request::Review(version) if self.status != Status::ReviewRequired(version) => return,
+            _ => {}
         }
         let failed = if request == Request::Manage {
             Status::SetupUnavailable
@@ -242,7 +255,25 @@ mod tests {
             response(Request::Manage, false, b"GLASS MANAGE"),
             Status::SetupUnavailable
         );
+        for (code, reason) in [("ATTACHED", "independently"), ("RECOVERY", "backup")] {
+            assert!(matches!(
+                response(Request::Stage, false, format!("GLASS {code}").as_bytes()),
+                Status::Error(message) if message.contains(reason)
+            ));
+        }
         let next = Version([2, 1, 7]);
+        let review = Request::Review(next);
+        assert_eq!(
+            response(Request::Stage, true, b"GLASS REVIEW 2.1.7"),
+            Status::ReviewRequired(next)
+        );
+        assert_eq!(
+            response(review, true, b"GLASS OPENED 2.1.7"),
+            Status::SetupOpened
+        );
+        assert_eq!(response(review, true, b"GLASS OPENED 2.1.8"), FAILED);
+        assert_eq!(response(review, true, b"GLASS APPLIED 2.1.7"), FAILED);
+        assert_eq!(response(review, true, b"GLASS CURRENT"), FAILED);
         let apply = Request::Apply {
             version: next,
             idle: true,
@@ -283,7 +314,11 @@ mod tests {
             );
         }
         let mut updates = Updates::default();
+        updates.start(review);
         updates.start(apply);
         assert_eq!(updates.status(), Status::Ready);
+        updates.status = Status::ReviewRequired(next);
+        updates.start(apply);
+        assert_eq!(updates.status(), Status::ReviewRequired(next));
     }
 }

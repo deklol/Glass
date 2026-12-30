@@ -1129,6 +1129,7 @@ try {
         }
         $codexHome = $env:CODEX_HOME
         $helper = Get-GlassCodex $codexHome $CodexHash
+        if ($installed -and !$helper) { throw 'The selected Codex helper is no longer present. Review uninstall again with the option off.' }
     }
     $trial = $null
     if ($TrialSettings -or $TrialSettingsHash -or $TrialPhotosHash) {
@@ -1286,13 +1287,16 @@ try {
         throw 'Registration or preferences changed during preflight.'
     }
     if ($remove) {
-        if ($RemoveCodex -and $helper) { [void](Get-GlassCodex $codexHome $CodexHash) }
+        if ($RemoveCodex -and $helper -and !(Get-GlassCodex $codexHome $CodexHash)) {
+            throw 'The Codex helper disappeared after review. Glass has not been uninstalled.'
+        }
         Write-GlassStage 'Removing'
         Remove-AppxPackage -Package $initialName
         if (Get-GlassRegistration) { throw 'Glass is still registered. Inspect Windows deployment status.' }
         if ($RemoveCodex -and $helper) {
             Write-GlassStage 'RemovingCodex'
-            Remove-GlassCodex $codexHome $CodexHash
+            try { Remove-GlassCodex $codexHome $CodexHash }
+            catch { throw "Glass was uninstalled. Codex cleanup could not be verified. Keep the recovery kit and check the helper before retrying. $($_.Exception.Message)" }
         }
     }
     if ($install) {

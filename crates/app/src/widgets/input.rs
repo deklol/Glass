@@ -8,8 +8,8 @@ pub(super) fn control_label(action: &str) -> Option<&'static str> {
         "wd:today" => "Show today",
         "wd:news:older" => "Older result",
         "wd:news:newer" => "Newer result",
-        "wd:news:prices" => "Markets · GBP",
-        "wd:news:results" => "Chelsea · Premier League",
+        "wd:news:prices" => "Crypto prices",
+        "wd:news:results" => "Football results",
         "wd:news:sources" => "Manage sources",
         "wd:news:refresh" => "Refresh public feeds",
         "wd:news:cancel" => "Cancel refresh",
@@ -170,7 +170,7 @@ impl Widgets {
                 return true;
             }
         }
-        if width > 960. {
+        if !self.narrow(width) {
             return false;
         }
         self.scroll(
@@ -251,7 +251,7 @@ impl Widgets {
         if hit == Some("paper") && self.news.pan(-dy, x, y) {
             return true;
         }
-        if width > 960. {
+        if !self.narrow(width) {
             return false;
         }
         let limit = Layout::new(self, width, height, self.stack_scroll).scroll_limit;

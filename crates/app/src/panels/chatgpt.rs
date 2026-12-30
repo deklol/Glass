@@ -213,16 +213,24 @@ impl State {
         panel: &str,
         background: bool,
         running: bool,
+        hidden: Option<&crate::gaming::Gaming>,
     ) -> bool {
         if !cfg.enabled(crate::plugins::CODEX.key) {
             // A stale panel must not keep a receiver alive or start a new read.
             let subscribed = self.inbox.take().is_some();
             return self.tick(false, false) || subscribed;
         }
-        let chat = cfg.pill_active("chatgpt");
-        let usage = cfg.pill_active("ai");
+        let chat = cfg.needs_pill("chatgpt", panel, hidden);
+        let usage = cfg.needs_pill("ai", panel, hidden);
         let open = matches!(panel, "chatgpt" | "widget:ai");
         let enabled = open || chat || usage;
+        // Only the selection identifier survives a temporary layout change.
+        // accept() validates it against the next activity snapshot.
+        let suspended_selection = if !chat && running && cfg.pill_active("chatgpt") {
+            self.selected.take()
+        } else {
+            None
+        };
         let mut changed = false;
         if !cfg!(test) && chat && cfg.enabled("codexBridge") {
             self.inbox.get_or_insert_default();
@@ -237,7 +245,9 @@ impl State {
             if let Some(inbox) = &mut self.inbox {
                 inbox.poll(now, false);
             }
-            return self.tick(false, false) || changed;
+            changed |= self.tick(false, false);
+            self.selected = suspended_selection;
+            return changed;
         }
         let scope = if chat || panel == "chatgpt" {
             Scope::Activity
@@ -247,6 +257,9 @@ impl State {
         if self.select_scope(scope) {
             self.refresh();
             changed = true;
+        }
+        if !chat {
+            self.selected = suspended_selection;
         }
         if let Some(inbox) = &mut self.inbox {
             changed |= self.activity.expire(now);
@@ -548,7 +561,7 @@ impl State {
             title,
             if compact { 12. } else { 13. },
         );
-        v.text(
+        v.scrolling_text(
             text.at(0., 0., text.width, h),
             status,
             if compact { 11. } else { 11.5 },
@@ -698,7 +711,7 @@ impl State {
     }
 }
 
-fn logo(v: &mut View, r: Rect, icon: Option<usize>) {
+pub(super) fn logo(v: &mut View, r: Rect, icon: Option<usize>) {
     if let Some(i) = icon {
         v.app_icon(r, -(i as isize) - 1, "ChatGPT");
     } else {
@@ -919,6 +932,29 @@ mod tests {
     }
 
     #[test]
+    fn temporary_omission_keeps_only_the_selection_until_revalidation() {
+        let snapshot = Snapshot {
+            threads: vec![Thread {
+                id: "a".into(),
+                name: "Title".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut state = ready(snapshot.clone());
+        state.command("summary:a").unwrap();
+        let cfg = crate::settings::Settings::default();
+        let hide = crate::gaming::Gaming::new(&cfg);
+        state.sync(&cfg, "", false, true, Some(&hide));
+        assert!(state.snapshot.is_none() && !state.expanded && state.inbox.is_none());
+        assert_eq!(state.selected.as_deref(), Some("a"));
+        state.accept(Scope::Activity, Ok(snapshot));
+        assert_eq!(state.selected.as_deref(), Some("a"));
+        state.accept(Scope::Activity, Ok(Snapshot::default()));
+        assert!(state.selected.is_none());
+    }
+
+    #[test]
     fn limits_keep_only_percentages_and_reopening_activity_bypasses_a_warm_cache() {
         let snapshot = Snapshot {
             threads: vec![Thread {
@@ -938,7 +974,7 @@ mod tests {
         let mut cfg = crate::settings::Settings::default();
         cfg.set_text("display.chatgpt", "None");
         // This panel is already open, so no live request should be needed.
-        state.sync(&cfg, "widget:ai", false, true);
+        state.sync(&cfg, "widget:ai", false, true, None);
         assert!(state.scope == Scope::Limits && state.pending.is_none());
         assert!(state.snapshot.is_none() && state.selected.is_none() && !state.expanded);
         assert_eq!(state.limits(), [Some(18), None]);
@@ -1278,12 +1314,12 @@ mod tests {
         state
             .activity
             .record(event("a", "1", Kind::Start), Instant::now());
-        assert!(state.sync(&cfg, "chatgpt", true, true));
+        assert!(state.sync(&cfg, "chatgpt", true, true, None));
         assert!(!state.open && state.inbox.is_none() && state.pending.is_none());
         assert!(state.activity.0.is_empty() && state.stamp.is_empty());
         assert!(send.try_send(Ok(Snapshot::default())).is_err());
         assert_eq!(state.limits(), [None; 2]);
         assert!(state.command("refresh").is_err());
-        assert!(!state.sync(&cfg, "widget:ai", true, true));
+        assert!(!state.sync(&cfg, "widget:ai", true, true, None));
     }
 }

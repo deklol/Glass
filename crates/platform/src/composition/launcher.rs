@@ -18,7 +18,12 @@ fn app_name(model: &Model) -> Option<&str> {
         return None;
     }
     model.items.iter().find_map(|item| match &item.paint {
-        glass_ui::view::Paint::AppIcon(_, name, ..) => Some(name.as_str()),
+        glass_ui::view::Paint::AppIcon(_, name, ..)
+        | glass_ui::view::Paint::CustomIcon(name, _)
+            if !name.is_empty() =>
+        {
+            Some(name.as_str())
+        }
         _ => None,
     })
 }
@@ -307,6 +312,21 @@ mod tests {
         }
         let r = Rect::new(10., 17., 26., 26.);
         assert!((LauncherLayout::Row.pivot(r, 800., 600., 1.4).1 * 0.4 - 6.76).abs() < 0.0001);
+    }
+
+    #[test]
+    fn returning_apps_keep_their_identity_across_artwork_changes() {
+        use glass_ui::view::Paint;
+        let mut v = View::new(600., 100., (0., 0.), true);
+        let r = Rect::new(6., 10., 26., 26.);
+        v.layer("launcher:7", r);
+        v.app_icon(r, 7, "Browser");
+        let model = &mut v.layers[0];
+        assert_eq!(app_name(model), Some("Browser"));
+        model.items[0].paint = Paint::CustomIcon("Browser".into(), [1u8].into());
+        assert_eq!(app_name(model), Some("Browser"));
+        model.items[0].paint = Paint::AppIcon(7.into(), String::new(), false, 0);
+        assert!(app_name(model).is_none());
     }
 
     #[test]

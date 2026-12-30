@@ -127,9 +127,14 @@ impl Monitor {
     pub fn draw(&self, v: &mut View, r: Rect, scroll: f32, pinned: bool) -> f32 {
         let body = r.inset(16.);
         let w = body.width;
+        crate::panels::task_manager_button(v, body.at(w - 184., 0., 32., 32.));
         v.text(
-            body.at(2., 0., w - 150., 32.),
-            "Hardware monitor",
+            body.at(2., 0., w - 190., 32.),
+            if w < 360. {
+                "Hardware"
+            } else {
+                "Hardware monitor"
+            },
             18.,
             v.ink,
             true,
@@ -351,6 +356,16 @@ mod tests {
         v.layer("monitor", area);
         monitor.expand(0);
         let end = monitor.draw(&mut v, area, 0., false);
+        let task_button = v.hits.iter().find(|h| h.action == "taskManager").unwrap();
+        assert!(
+            v.hits
+                .iter()
+                .filter(|h| h.action != "taskManager")
+                .all(|h| {
+                    let overlap = h.rect.intersection(task_button.rect);
+                    overlap.width <= 0. || overlap.height <= 0.
+                })
+        );
         assert!(end > 0. && v.hits.iter().any(|h| h.action == "hardware:0"));
         v.hits.clear();
         monitor.draw(&mut v, area, end, false);

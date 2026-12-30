@@ -79,6 +79,31 @@ impl Date {
             .ordinal()
     }
 
+    pub(crate) fn add_days(self, days: i32) -> Option<Self> {
+        let target = Self::new(self.year, self.month, self.day)?
+            .ordinal()
+            .checked_add(days)?;
+        if !(0..=Self::new(9999, 12, 31)?.ordinal()).contains(&target) {
+            return None;
+        }
+        // Ignoring leap years gives an upper bound within seven years of the answer.
+        let mut date = Self {
+            year: target / 365 + 1,
+            month: 1,
+            day: 1,
+        };
+        while date.ordinal() > target {
+            date.year -= 1;
+        }
+        let mut remaining = (target - date.ordinal()) as u32;
+        while remaining >= date.length() {
+            remaining -= date.length();
+            date.month += 1;
+        }
+        date.day += remaining;
+        Some(date)
+    }
+
     pub(crate) fn weekday(self) -> usize {
         (self.ordinal() % 7) as usize
     }
@@ -354,6 +379,7 @@ impl Widgets {
         let Some(today) = Date::new(now.year, now.month, now.day) else {
             return;
         };
+        self.calendar_today = Some(today);
         let shown = self.month.unwrap_or(today);
         let selected = self.selected.unwrap_or(today);
         let size = (rect.width * 0.0436).min(rect.height * 0.048)
@@ -429,6 +455,21 @@ impl Widgets {
             );
         }
         view.hit(foot, action);
+    }
+
+    pub(super) fn scroll_month(&mut self, delta: f32) -> bool {
+        let Some(shown) = self.month.or(self.calendar_today) else {
+            return false;
+        };
+        // A precision wheel can deliver many fractions of a notch.
+        self.calendar_wheel -= delta.clamp(-12., 12.);
+        let months = self.calendar_wheel.trunc() as i32;
+        self.calendar_wheel -= months as f32;
+        if months != 0 {
+            self.month = Some(shown.shift(months));
+            self.agenda_scroll = 0;
+        }
+        true
     }
 
     pub(super) fn scroll_agenda(&mut self, step: isize, x: f32, y: f32) -> bool {
@@ -543,6 +584,18 @@ mod tests {
         assert!(Date::parse("2100-02-29").is_none());
         assert!(Date::parse("2000-02-29").is_some());
         assert!(Date::parse("2026-00-13").is_none());
+    }
+
+    #[test]
+    fn day_offsets_cross_leap_days_centuries_and_supported_years() {
+        let day = |s| Date::parse(s).unwrap();
+        assert_eq!(day("2000-03-01").add_days(-1), Some(day("2000-02-29")));
+        assert_eq!(day("1900-02-28").add_days(1), Some(day("1900-03-01")));
+        assert_eq!(day("2000-01-01").add_days(36525), Some(day("2100-01-01")));
+        assert_eq!(day("9999-12-31").add_days(0), Some(day("9999-12-31")));
+        assert_eq!(day("9999-12-31").add_days(1), None);
+        assert_eq!(day("0001-01-01").add_days(-1), None);
+        assert_eq!(day("2026-12-29").add_days(i32::MAX), None);
     }
 
     #[test]

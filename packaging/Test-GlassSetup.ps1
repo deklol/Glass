@@ -91,6 +91,8 @@ function Wait-SetupResult {
     Complete-SetupStep
 }
 function Confirm-SetupPlan { $approve }
+function Test-SetupCodexHelper { $hasHelper }
+$hasHelper = $true
 
 $release = [pscustomobject]@{Version='1.2.3.0'; Publisher='CN=Test'}
 $installed = [pscustomobject]@{Version='1.2.2.0';Publisher='CN=Test';Status='Ok';IsDevelopmentMode=$false}
@@ -241,7 +243,9 @@ try {
     $mock = @'
 [CmdletBinding(SupportsShouldProcess,ConfirmImpact='High')]
 param($Action,$ReleaseHash,[switch]$EnableAdminClose,[switch]$EnableSignIn,[switch]$DisableSignIn,
+      [switch]$RemoveCodex,[string]$CodexHash,
       $PreviousRelease,$PreviousHash,[switch]$SkipRestorePoint,[long]$ManualPointRecord)
+if ($RemoveCodex -and ($Action -ne 'Remove' -or $CodexHash -ne ('B'*64))) { throw 'Unexpected helper cleanup.' }
 if ($ReleaseHash -ne ('A'*64)) { throw 'Synthetic failure.' }
 if ($PSCmdlet.ShouldProcess('Fixture','Exercise setup')) {
     $fault = '@FAULT@'
@@ -428,6 +432,31 @@ if ($PSCmdlet.ShouldProcess('Fixture','Exercise setup')) {
     }
     $approve = $false
     $content = New-SetupContent
+    Assert-Blocked { Get-SetupControls $content ([pscustomobject]@{ProviderProfile='bad'}) }
+    foreach ($profile in 'SDG','---','SD-') {
+        $content = New-SetupContent
+        $ui = Get-SetupControls $content ([pscustomobject]@{ProviderProfile=$profile})
+        $state = New-FixtureState Install
+        Connect-SetupControls
+        Show-SetupAccounts
+        Assert-SetupLayout
+        foreach ($page in 2,3,4) {
+            $service = @('Spotify','Discord','Gmail')[$page - 2]
+            $manual = $profile[$page - 2] -eq '-'
+            if (($ui[$service+'Note'].Text -like 'Requires*') -ne $manual) { throw "Wrong $service registration status." }
+            if ($page -eq 4) { $state.Step='GmailSetup'; Show-SetupGmail $ui }
+            Open-SetupGuide $page
+            $count = if ($page -eq 4) { if ($manual) { 7 } else { 2 } } elseif ($manual) { 4 } else { 3 }
+            if ($state.Guide.Pages.Count -ne $count -or
+                ($ui.GmailSkip.Visibility -eq 'Visible') -ne ($page -eq 4 -and $manual)) { throw "Unexpected $service registration guide." }
+            for ($i=0; $i -lt $count; $i++) {
+                Show-SetupGuideStep $i
+                Assert-GuideLayout
+            }
+            Close-SetupGuide
+        }
+    }
+    $content = New-SetupContent
     $ui = Get-SetupControls $content
     foreach ($mode in 'Update','Remove','Install') {
         Show-SetupPlan $ui $mode '0.1.26.0' '0.1.25.0'
@@ -443,6 +472,8 @@ if ($PSCmdlet.ShouldProcess('Fixture','Exercise setup')) {
             }
         }
         Show-SetupPlan $ui $mode $release.Version $previous
+        if (($ui.CodexOption.Visibility -eq 'Visible') -ne ($mode -eq 'Remove') -or
+            $ui.RemoveCodex.IsChecked -or (Get-SetupCodexHash $ui $mode)) { throw 'Unexpected Codex removal option.' }
         if (!$ui.TitleText.Text -or !$ui.Review.Content -or
             (($ui.Manage.Visibility -eq 'Visible') -ne ($mode -eq 'Remove')) -or
             (($ui.CloseOption.Visibility -eq 'Visible') -ne ($mode -ne 'Remove')) -or
@@ -489,6 +520,36 @@ if ($PSCmdlet.ShouldProcess('Fixture','Exercise setup')) {
             if ($summary -like '*close Glass*' -or (Get-SetupConfirmation $ui $removal) -notlike '*close Glass*Windows taskbars*' -or
                 !$summary.StartsWith('Remove Glass from this Windows account?') -or
                 $summary -notlike '*Codex hooks*certificate trust*') { throw 'Uninstall review mismatch.' }
+            $ui.RemoveCodex.IsChecked = $true
+            $ui.CustomHelper.IsExpanded = $true
+            $ui.HelperHash.Text = 'B'*64
+            Assert-SetupLayout
+            if ($ui.CustomHelper.Visibility -ne 'Visible' -or $ui.HelperHash.ActualWidth -lt 100) { throw 'Cannot enter a helper hash.' }
+            $ui.HelperHash.Clear()
+            if ((Get-SetupCodexHash $ui Remove) -cne 'A7A0F249521415140D59DE657D00AFECFF4B5DECFC53A115AF867C5BB277E076' -or
+                (Get-SetupCodexHash $ui Update)) { throw 'Wrong approved helper identity or scope.' }
+            $ui.HelperHash.Text = 'invalid'
+            Assert-Blocked { Get-SetupCodexHash $ui Remove }
+            $ui.HelperHash.Text = 'B'*64
+            $selectedHash = Get-SetupCodexHash $ui Remove
+            Assert-Blocked { Get-SetupArguments Install $hash $null $false 0 -CodexHash $selectedHash }
+            $cleanup = Get-SetupArguments Remove ('A'*64) $null $false 0 -CodexHash $selectedHash
+            if (!$cleanup.RemoveCodex -or $cleanup.CodexHash -cne ('B'*64) -or
+                (Get-SetupConfirmation $ui $cleanup) -notlike '*remove the verified*three Codex hooks*') {
+                throw 'The review did not match selected Codex removal.'
+            }
+            $state = New-FixtureState Remove
+            $state.Arguments = $cleanup
+            $approve = $false
+            Start-SetupCheck $state $false
+            Wait-SetupResult
+            if ($state.Commit -or !$ui.Review.IsEnabled) { throw 'Cancellation reached uninstall.' }
+            $hasHelper = $false
+            Show-SetupPlan $ui Remove $release.Version $previous
+            if ($ui.CodexOption.Visibility -ne 'Collapsed' -or $ui.RemoveCodex.IsChecked -or $ui.HelperHash.Text) {
+                throw 'Absent helper retained the previous selection.'
+            }
+            $hasHelper = $true
             Assert-Blocked { Show-SetupPlan $ui Permission '0.1.26.0' '0.1.26.0' }
             Show-SetupPlan $ui Permission $release.Version $release.Version
             Assert-SetupLayout

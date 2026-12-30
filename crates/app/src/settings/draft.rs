@@ -33,6 +33,10 @@ impl Draft {
         &self.value[self.selection()]
     }
 
+    pub fn at_end(&self) -> bool {
+        self.anchor == self.cursor && self.cursor == self.value.len()
+    }
+
     pub fn place(&mut self, position: u32, extend: bool) {
         let mut units = 0;
         self.cursor = self

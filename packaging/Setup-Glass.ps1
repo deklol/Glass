@@ -253,9 +253,34 @@ function Test-SetupCloseEnabled($Installed) {
     } finally { $identity.Dispose() }
 }
 
+function Test-SetupCodexHelper {
+    # Only look for Glass's own program here. The controller inspects the exact
+    # registration only when removal is explicitly selected.
+    $candidate = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\Glass-Codex\glass-codex.exe'
+    try {
+        Assert-GlassPath $candidate
+        Test-Path -LiteralPath $candidate -PathType Leaf
+    } catch { $false }
+}
+
+function Get-SetupCodexHash($Ui, [string]$Selection) {
+    if ($Selection -ne 'Remove' -or $Ui.CodexOption.Visibility -ne 'Visible' -or !$Ui.RemoveCodex.IsChecked) { return }
+    $recorded = $Ui.HelperHash.Text.Trim()
+    # Pin the original reviewed helper (DEV100). Never derive the expected
+    # hash from the executable about to be removed.
+    if (!$recorded) { return 'A7A0F249521415140D59DE657D00AFECFF4B5DECFC53A115AF867C5BB277E076' }
+    if ($recorded -notmatch '^[a-f0-9]{64}$') {
+        throw 'Enter the 64-character SHA-256 recorded at registration or clear the field for the original helper.'
+    }
+    $recorded
+}
+
 function Get-SetupArguments([string]$Mode, [string]$Hash, $Old, [bool]$Running, [long]$Manual,
                             [bool]$AdminClose = $false, [bool]$SignIn = $false, [string]$Startup = 'Unknown',
-                            [bool]$SkipRestorePoint = $false) {
+                            [bool]$SkipRestorePoint = $false, [string]$CodexHash = '') {
+    if ($CodexHash -and ($Mode -ne 'Remove' -or $CodexHash -notmatch '^[a-f0-9]{64}$')) {
+        throw 'A verified helper hash is valid only when uninstalling Glass.'
+    }
     if ($SkipRestorePoint -and ($Mode -ne 'Install' -or $Manual)) {
         throw 'Only a fresh install can skip a restore point. Clear the manual selection first.'
     }
@@ -269,6 +294,10 @@ function Get-SetupArguments([string]$Mode, [string]$Hash, $Old, [bool]$Running, 
         }
         'Remove' {
             if ($Running) { $options.CloseForRemoval = $true }
+            if ($CodexHash) {
+                $options.RemoveCodex = $true
+                $options.CodexHash = $CodexHash
+            }
             $options.Action = 'Remove'
         }
         'Update' {
@@ -334,6 +363,32 @@ function New-SetupContent {
     </RadialGradientBrush>
   </UserControl.Background>
   <UserControl.Resources>
+    <BooleanToVisibilityConverter x:Key="CheckedVisibility"/>
+    <ControlTemplate x:Key="Disclosure" TargetType="Expander">
+      <StackPanel>
+        <ToggleButton HorizontalAlignment="Left" Cursor="Hand" Content="{TemplateBinding Header}"
+                      IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
+          <ToggleButton.Template>
+            <ControlTemplate TargetType="ToggleButton">
+              <StackPanel Orientation="Horizontal" Background="Transparent" Margin="0,4">
+                <Path Name="Chevron" Data="M0,0 L4,4 8,0" Stroke="#FFBB8B" StrokeThickness="1.6"
+                      VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5" Margin="1,0,10,0"/>
+                <ContentPresenter TextBlock.Foreground="#FFCCA6"/>
+              </StackPanel>
+              <ControlTemplate.Triggers>
+                <Trigger Property="IsChecked" Value="True">
+                  <Setter TargetName="Chevron" Property="RenderTransform"><Setter.Value><RotateTransform Angle="180"/></Setter.Value></Setter>
+                </Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>
+          </ToggleButton.Template>
+        </ToggleButton>
+        <ContentPresenter Name="ExpandedBody" Visibility="Collapsed"/>
+      </StackPanel>
+      <ControlTemplate.Triggers>
+        <Trigger Property="IsExpanded" Value="True"><Setter TargetName="ExpandedBody" Property="Visibility" Value="Visible"/></Trigger>
+      </ControlTemplate.Triggers>
+    </ControlTemplate>
     <!-- Glass popup easing and ENTER_MS from crates/ui/src/transitions.rs and motion.rs. -->
     <Storyboard x:Key="PageIn" FillBehavior="Stop">
       <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)">
@@ -636,6 +691,18 @@ function New-SetupContent {
               </CheckBox>
               <TextBlock Name="Caption" FontWeight="SemiBold" Foreground="#FFBD92"/>
               <TextBlock Name="Details" Style="{StaticResource Body}"/>
+              <StackPanel Name="CodexOption" Margin="0,14,0,0" Visibility="Collapsed">
+                <CheckBox Name="RemoveCodex"><TextBlock Text="Also remove the Glass helper for Codex"/></CheckBox>
+                <TextBlock Style="{StaticResource Body}" Margin="32,4,0,0" Text="Removes only Glass's three status hooks and verified helper. Codex and your chats stay in place."/>
+                <Expander Name="CustomHelper" Template="{StaticResource Disclosure}" Header="Other helper build" Margin="32,8,0,0"
+                          Visibility="{Binding ElementName=RemoveCodex,Path=IsChecked,Converter={StaticResource CheckedVisibility}}">
+                  <StackPanel>
+                    <TextBlock Style="{StaticResource Body}" Text="Paste the SHA-256 saved when registering that build. Leave blank for the original helper."/>
+                    <TextBox Name="HelperHash" AutomationProperties.Name="Original helper SHA-256" Padding="8" Background="#201F26"
+                             BorderBrush="#73717F" Foreground="White" TextWrapping="Wrap" FontFamily="Consolas"/>
+                  </StackPanel>
+                </Expander>
+              </StackPanel>
               <CheckBox Name="Manual" Margin="32,10,0,0" Visibility="Collapsed">
                 <TextBlock Text="Use one I created in the last hour instead"/>
               </CheckBox>
@@ -695,7 +762,7 @@ function New-SetupContent {
               <ContentControl Content="" ContentTemplate="{StaticResource SpotifyLogo}" Focusable="False" VerticalAlignment="Center"/>
               <StackPanel Margin="0,0,4,0">
                 <TextBlock Text="Spotify" FontWeight="SemiBold" FontSize="16"/>
-                <TextBlock Text="Browse playlists and choose songs" Style="{StaticResource Body}"/>
+                <TextBlock Name="SpotifyNote" Style="{StaticResource Body}"/>
               </StackPanel>
             </DockPanel>
           </Border>
@@ -712,7 +779,7 @@ function New-SetupContent {
               <ContentControl Content="" ContentTemplate="{StaticResource DiscordLogo}" Focusable="False" VerticalAlignment="Center"/>
               <StackPanel Margin="0,0,4,0">
                 <TextBlock Text="Discord" FontWeight="SemiBold" FontSize="16"/>
-                <TextBlock Text="See your voice channel and speakers" Style="{StaticResource Body}"/>
+                <TextBlock Name="DiscordNote" Style="{StaticResource Body}"/>
               </StackPanel>
             </DockPanel>
           </Border>
@@ -726,7 +793,7 @@ function New-SetupContent {
               <ContentControl Content="" ContentTemplate="{StaticResource GmailLogo}" Focusable="False" VerticalAlignment="Center"/>
               <StackPanel Margin="0,0,4,0">
                 <TextBlock Text="Gmail" FontWeight="SemiBold" FontSize="16"/>
-                <TextBlock Text="Unread count and optional new mail alerts" Style="{StaticResource Body}"/>
+                <TextBlock Name="GmailNote" Style="{StaticResource Body}"/>
               </StackPanel>
             </DockPanel>
           </Border>
@@ -738,7 +805,7 @@ function New-SetupContent {
                 <ContentControl ContentTemplate="{StaticResource GmailLogo}" Focusable="False" Content=""/>
                 <TextBlock Text="Before you start" VerticalAlignment="Center" FontSize="16" FontWeight="SemiBold"/>
               </DockPanel>
-              <TextBlock Style="{StaticResource Body}" Text="Enable Gmail in Glass and choose whether to receive new email alerts. The guide shows how to get a Google desktop client ID if you need one."/>
+              <TextBlock Name="GmailDetails" Style="{StaticResource Body}"/>
               <Button Name="GmailGuide" Tag="4" HorizontalAlignment="Left" Margin="0,14,0,0" Content="View illustrated guide"/>
             </StackPanel>
           </Border>
@@ -775,34 +842,7 @@ function New-SetupContent {
           </TextBlock.Style>
         </TextBlock>
         <Expander Name="RecoveryDetails" Header="Backup details" Visibility="Collapsed"
-                  Margin="0,12,0,0" Foreground="#DFE0E6" IsExpanded="False">
-          <Expander.Template>
-            <ControlTemplate TargetType="Expander">
-              <StackPanel>
-                <ToggleButton HorizontalAlignment="Left" Cursor="Hand" Content="{TemplateBinding Header}"
-                              IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
-                  <ToggleButton.Template>
-                    <ControlTemplate TargetType="ToggleButton">
-                      <StackPanel Orientation="Horizontal" Background="Transparent" Margin="0,4">
-                        <Path Name="Chevron" Data="M0,0 L4,4 8,0" Stroke="#FFBB8B" StrokeThickness="1.6"
-                              VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5" Margin="1,0,10,0"/>
-                        <ContentPresenter TextBlock.Foreground="#FFCCA6"/>
-                      </StackPanel>
-                      <ControlTemplate.Triggers>
-                        <Trigger Property="IsChecked" Value="True">
-                          <Setter TargetName="Chevron" Property="RenderTransform"><Setter.Value><RotateTransform Angle="180"/></Setter.Value></Setter>
-                        </Trigger>
-                      </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                  </ToggleButton.Template>
-                </ToggleButton>
-                <ContentPresenter Name="ReceiptBody" Visibility="Collapsed"/>
-              </StackPanel>
-              <ControlTemplate.Triggers>
-                <Trigger Property="IsExpanded" Value="True"><Setter TargetName="ReceiptBody" Property="Visibility" Value="Visible"/></Trigger>
-              </ControlTemplate.Triggers>
-            </ControlTemplate>
-          </Expander.Template>
+                  Template="{StaticResource Disclosure}" Margin="0,12,0,0" Foreground="#DFE0E6" IsExpanded="False">
           <TextBox Name="Receipt" TextWrapping="Wrap" Margin="0,8,0,0" Padding="10"
                    AutomationProperties.Name="Private recovery receipt" FontSize="13" IsReadOnly="True"
                    Background="#24262D" Foreground="#DFE0E6" BorderThickness="0"/>
@@ -909,19 +949,35 @@ function New-SetupContent {
 '@)
 }
 
-function Get-SetupControls($Root) {
+function Get-SetupControls($Root, $Release) {
     $controls = @{}
     foreach ($name in ('Steps Body Version TitleText Intro Options Caption Details Manual Locate RecoveryDetails Startup ' +
         'Restore Protection Checkpoint RetryNote RetryProtection RetryManual SkipPoint ' +
         'SignIn StartupNote CloseOption AdminClose Permission EnableClose DisableClose Manage Reconnect Progress Status ' +
+        'CodexOption RemoveCodex CustomHelper HelperHash ' +
         'Receipt Cancel Review Back Welcome Track Stage Overview WelcomeNote Summary SummaryText Connections Spotify Discord Gmail ' +
         'SpotifyActions DiscordActions GmailActions GmailSetup SpotifyGuide DiscordGuide GmailGuide ' +
+        'SpotifyNote DiscordNote GmailNote GmailDetails ' +
         'Finish Launch LaunchNote SetupFooter ' +
         'GuideOverlay GuideLogo GuideService GuideCount GuideTrack GuideClose GuideScroll GuideBody GuideHeading ' +
         'GuideText GuideContext GuideLabel GuideAction GuideActionText GuideToggle GuideAddress GuideValue GuideHint ' +
         'GmailSkip GuideBack GuideNext').Split(' ')) {
         $controls[$name] = $Root.FindName($name)
         if (!$controls[$name]) { throw "Missing Glass Setup control $name." }
+    }
+    # This is the signed release record. Never inspect the user's account or
+    # build environment. Older kits retain their original guide flow.
+    $profile = if ($Release -and $Release.PSObject.Properties['ProviderProfile']) { $Release.ProviderProfile } else { 'SD-' }
+    if ($profile -isnot [string] -or $profile -cnotmatch '\A[S-][D-][G-]\z') { throw 'Invalid account setup profile.' }
+    $controls.ProviderProfile = $profile
+    $controls.SpotifyNote.Text = if ($profile[0] -eq 'S') { 'Browse playlists and choose songs' } else { 'Requires your Spotify client ID' }
+    $controls.DiscordNote.Text = if ($profile[1] -eq 'D') { 'See your voice channel and speakers' } else { 'Requires your Discord application ID' }
+    if ($profile[2] -eq 'G') {
+        $controls.GmailNote.Text = 'Unread count and optional new mail alerts'
+        $controls.GmailDetails.Text = 'Enable Gmail in Glass, choose your alerts and review access with Google.'
+    } else {
+        $controls.GmailNote.Text = 'Requires a Google desktop client ID'
+        $controls.GmailDetails.Text = 'Use your existing Google desktop client ID or follow the illustrated guide to create one. You can skip this service.'
     }
     $controls
 }
@@ -1014,6 +1070,10 @@ function Show-SetupPlan($Ui, [string]$Mode, [string]$Version, [string]$Previous,
     $Ui.Manage.Visibility = if (!$installing -and $supported) { 'Visible' } else { 'Collapsed' }
     $Ui.Reconnect.Visibility = if ($Mode -eq 'Remove' -and [version]$Version -ge [version]'0.1.35.0') { 'Visible' } else { 'Collapsed' }
     $Ui.Permission.Visibility = if ($Mode -eq 'Permission') { 'Visible' } else { 'Collapsed' }
+    $Ui.RemoveCodex.IsChecked = $false
+    $Ui.CustomHelper.IsExpanded = $false
+    $Ui.HelperHash.Clear()
+    $Ui.CodexOption.Visibility = if ($Mode -eq 'Remove' -and (Test-SetupCodexHelper)) { 'Visible' } else { 'Collapsed' }
     if ($installing) {
         $next = if ($fresh) { 'Review install' } else { 'Review update' }
         Set-SetupPage $Ui Options 2 'Preferences' 'Set up your desktop' 'Choose how Glass starts and which permissions to request.' $next
@@ -1031,7 +1091,7 @@ function Show-SetupPlan($Ui, [string]$Mode, [string]$Version, [string]$Previous,
         Set-SetupPage $Ui Options 0 'Installed' 'Manage Glass' 'Set up your accounts or uninstall Glass for this Windows account. To disconnect an account first, open Settings > Accounts in Glass.' 'Review uninstall'
         $Ui.Manage.Content = 'Administrator window closing'
         $Ui.Caption.Text = 'If you uninstall'
-        $Ui.Details.Text = 'Setup keeps a private backup and returns you to the Windows taskbar. Saved installers, optional Codex hooks and certificate trust stay in place.'
+        $Ui.Details.Text = 'Setup restores the Windows taskbar. Backups, saved installers, certificate trust and provider permissions stay in place.'
         if ($CloseEnabled) { $Ui.Details.Text += ' Windows will ask to remove the close helper.' }
     } else {
         if ($Mode -ne 'Permission' -or !$supported) { throw 'This version cannot change administrator close permission.' }
@@ -1097,7 +1157,11 @@ function Get-SetupConfirmation($Ui, $Options) {
         return "$change administrator close permission for this Windows account?" + $gap + $Ui.Details.Text
     }
     if ($Options.Action -eq 'Remove') {
-        $summary = 'Remove Glass from this Windows account?' + $gap + $Ui.Details.Text
+        $summary = 'Remove Glass from this Windows account?' + $gap
+        $summary += if ($Options.ContainsKey('RemoveCodex')) {
+            'Also remove the verified Glass helper and its three Codex hooks. Keep Codex and your chats.'
+        } else { 'Keep any Codex hooks and their helper.' }
+        $summary += $gap + $Ui.Details.Text
         if ($Options.ContainsKey('CloseForRemoval')) {
             $summary += $gap + 'Setup will close Glass and check the Windows taskbars before uninstalling. Running timers will stop.'
         }
@@ -1233,8 +1297,33 @@ function Start-SetupHandoff([int]$Target) {
     Set-SetupBusy $true 'Opening Glass and checking the taskbar on each display...'
 }
 
-function Get-SetupGuidePages([int]$Page) {
+function Get-SetupGuidePages([int]$Page, [string]$Profile) {
     # These examples are part of the signed Setup script. They never read account data.
+    if ($Page -in 2,3 -and $Profile[$Page - 2] -eq '-') {
+        $service = if ($Page -eq 2) { 'Spotify' } else { 'Discord' }
+        $redirect = if ($Page -eq 2) { 'http://127.0.0.1:43817/callback' } else { 'http://127.0.0.1/callback' }
+        @{
+            Title="Use your $service registration"
+            Text="This development build requires your own $service app. Save this redirect in its developer dashboard, then enter the public ID under Accounts in Glass."
+            Context="$service  /  Developer dashboard"; Label='Redirect URI'; Address=$redirect
+            Hint='Never open the redirect yourself or enter a secret. Skip this service if you do not have a registration.'
+        }
+    }
+    if ($Page -eq 4 -and $Profile[2] -eq 'G') {
+        @{
+            Title='Choose your Gmail permission'
+            Text='Enable Gmail in Glass. Choose an unread count or turn on New email alerts to identify individual arrivals.'
+            Context='Glass  /  Accounts  /  Gmail'; Label='Enable Gmail'; Toggle=$true
+            Hint='Choose which display shows the Gmail pill. You can turn it off at any time.'
+        }
+        @{
+            Title='Review access with Google'
+            Text='Select Connect. Check your account, app name and permission before approving. Alerts require access to message metadata.'
+            Context='Glass  /  Accounts  /  Gmail'; Label='Gmail'; Action='Connect'
+            Hint='Return to Glass to check the count. Alerts start with the next new arrival after the first inbox check.'
+        }
+        return
+    }
     switch ($Page) {
         2 {
             @{
@@ -1342,7 +1431,7 @@ function Show-SetupGuideStep([int]$Index) {
     $ui.GuideAction.Visibility = if ($step['Action']) { 'Visible' } else { 'Collapsed' }
     $ui.GuideToggle.Visibility = if ($step['Toggle']) { 'Visible' } else { 'Collapsed' }
     $ui.GuideAddress.Visibility = if ($step['Address']) { 'Visible' } else { 'Collapsed' }
-    $ui.GmailSkip.Visibility = if ($guide.Page -eq 4 -and $Index -eq 0) { 'Visible' } else { 'Collapsed' }
+    $ui.GmailSkip.Visibility = if ($guide.Page -eq 4 -and $ui.ProviderProfile[2] -eq '-' -and $Index -eq 0) { 'Visible' } else { 'Collapsed' }
     $ui.GuideBack.Visibility = if ($Index) { 'Visible' } else { 'Collapsed' }
     $ui.GuideNext.Content = if ($Index -lt $count - 1) { 'Next' } else { 'Done' }
     for ($i = 0; $i -lt $count; $i++) {
@@ -1359,7 +1448,7 @@ function Open-SetupGuide([int]$Page) {
     $available = ($state.Step -eq 'Connections' -and $Page -in 2,3) -or ($state.Step -eq 'GmailSetup' -and $Page -eq 4)
     if ($state.Job -or !$available) { throw 'Select a service first.' }
     $service = @('Spotify','Discord','Gmail')[$Page - 2]
-    $pages = @(Get-SetupGuidePages $Page)
+    $pages = @(Get-SetupGuidePages $Page $ui.ProviderProfile)
     $state.Guide = @{ Page=$Page; Pages=$pages; Index=0; ReturnFocus=$ui[$service + 'Guide'] }
     $ui.GuideLogo.ContentTemplate = $ui.GuideLogo.FindResource($service + 'Logo')
     $ui.GuideAction.Background = @('#72E69C','#B8C1FF','#A8CCFF')[$Page - 2]
@@ -1486,7 +1575,10 @@ function Complete-SetupStep {
     $ui.Receipt.Text = $recovery + [Environment]::NewLine + $receipt
     if ($state.Arguments.Action -eq 'Remove') {
         $state.Step = 'Complete'
-        Set-SetupPage $ui Complete 0 'Uninstall' 'Glass was removed' 'Setup saved a private receipt for recovery. Any Codex hooks, certificate trust and provider permissions stay in place.' ''
+        $result = if ($state.Arguments.ContainsKey('RemoveCodex')) {
+            'The Glass helper and its Codex hooks were removed.'
+        } else { 'Any Codex hooks and their helper were kept.' }
+        Set-SetupPage $ui Complete 0 'Uninstall' 'Glass was removed' "$result Recovery data, installers, certificate trust and provider permissions remain." ''
         $ui.RecoveryDetails.Visibility = 'Visible'
         return
     }
@@ -1523,7 +1615,8 @@ function Start-SetupReview {
             return
         }
     }
-    $state.Arguments = Get-SetupArguments $selection $ReleaseHash $state.Previous $running $manual $ui.AdminClose.IsChecked $ui.SignIn.IsChecked $state.Startup $skip
+    $codexHash = Get-SetupCodexHash $ui $selection
+    $state.Arguments = Get-SetupArguments $selection $ReleaseHash $state.Previous $running $manual $ui.AdminClose.IsChecked $ui.SignIn.IsChecked $state.Startup $skip $codexHash
     Start-SetupCheck $state $false
     Set-SetupBusy $true 'Checking the signed files and your current installation...'
 }
@@ -1700,7 +1793,7 @@ try {
     $state.Installed = $mode -eq 'Remove'
     $enabled = $mode -in 'Update','Remove' -and (Test-SetupCloseEnabled $installed)
     $content = New-SetupContent
-    $ui = Get-SetupControls $content
+    $ui = Get-SetupControls $content $release
     $window = [Windows.Window]::new()
     $window.Title = 'Glass Setup'
     $logo = [Windows.Media.Geometry]::Parse('M25.2,6.8 A13,13 0 1 0 29,16 H17')

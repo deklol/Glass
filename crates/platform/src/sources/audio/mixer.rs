@@ -60,12 +60,7 @@ fn started(process: HANDLE) -> Option<u64> {
 }
 
 fn label(path: &str) -> Option<String> {
-    let name = Path::new(path).file_stem()?.to_str()?.trim();
-    if name.is_empty() || name.chars().any(|c| {
-        c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-    }) {
-        return None;
-    }
+    let name = crate::catalog::display_name(path)?;
     let mut chars = name.chars();
     Some(chars.next()?.to_uppercase().chain(chars).take(48).collect())
 }

@@ -1,5 +1,5 @@
 //! Desktop mode shares one settings store, media session and set of samplers.
-use super::{Desktop, View, bar};
+use super::{Desktop, Surface, View};
 use crate::panels::{preferences::Account, switcher};
 use crate::settings::PAGES;
 use glass_platform::{Display, GlowSource, Host, Overlay, SetupPage};
@@ -7,6 +7,7 @@ use std::mem;
 
 impl Desktop {
     pub(crate) fn set_overlay(&mut self, enabled: bool) {
+        self.file_hover.reset();
         if self.panel != "shot" {
             self.open("");
         }
@@ -116,6 +117,10 @@ impl Host for Desktop {
     fn voice_changed(&mut self) -> bool {
         self.discord.poll()
     }
+
+    fn alert_changed(&mut self) -> bool {
+        self.poll_alerts()
+    }
     fn observed_windows(&mut self) -> &mut [glass_platform::sources::Window] {
         &mut self.windows
     }
@@ -150,7 +155,7 @@ impl Host for Desktop {
 
     fn overlay(&self) -> Option<Overlay> {
         self.overlay.then(|| Overlay {
-            all: self.cfg.enabled("both"),
+            all: self.cfg.multiple_bars(),
         })
     }
 
@@ -163,9 +168,18 @@ impl Host for Desktop {
         self.banner(reason);
     }
 
-    fn reveal_edge(&self) -> Option<glass_ui::view::RevealEdges> {
-        (self.hidden && !self.game_active && self.panel.is_empty() && !self.widgets.active())
-            .then(|| glass_ui::view::RevealEdges::new(self.cfg.text("position"), self.top()))
+    fn reveal_edge(&self, display: Option<Display>) -> Option<glass_ui::view::RevealEdges> {
+        let hidden = if display == self.display {
+            self.hidden
+        } else {
+            self.should_hide_bar(display)
+        };
+        (hidden
+            && self.cfg.display_bar(display)
+            && !self.game_active
+            && self.panel.is_empty()
+            && !self.widgets.active())
+        .then(|| self.bar_edges(display))
     }
 
     fn set_monitors(&mut self, monitors: Vec<glass_platform::Monitor>) {
@@ -187,7 +201,10 @@ impl Host for Desktop {
     }
 
     fn bind_display(&mut self, display: Option<Display>) {
+        self.file_hover.reset();
         self.display = display;
+        self.hidden = self.panel.is_empty() && self.should_hide_bar(display);
+        self.reveal_origin = None;
         self.tray_hint_dismissed = false;
         self.focus = None;
         self.actions.clear();
@@ -236,7 +253,12 @@ impl Host for Desktop {
             && !self.suspended
             && !self.game
             && self.panel != "shot"
-            && !self.windows.is_empty()
+            && self.windows.iter().any(|window| {
+                !self.cfg.enabled("switchHere")
+                    || self
+                        .display
+                        .is_none_or(|display| window.display == Some(display.id))
+            })
     }
 
     fn switch(&mut self, reverse: bool, foreground: isize) {
@@ -249,8 +271,9 @@ impl Host for Desktop {
             }
         } else {
             self.open("switch");
-            let current = self.windows.iter().position(|w| w.id == foreground);
-            self.selected = initial_index(self.windows.len(), current, reverse);
+            let count = switcher::count(self);
+            let current = switcher::filtered(self).position(|w| w.id == foreground);
+            self.selected = initial_index(count, current, reverse);
         }
         self.scroll = switcher::scroll_to_selected(self);
     }
@@ -288,17 +311,16 @@ impl Host for Desktop {
         let press = self.pressed.take();
         let focus = self.focus.take();
         let size = mem::replace(&mut self.size, (v.width, v.height));
+        let light_mode = self.light_mode;
+        self.cfg.paint_display(Some(screen));
         self.prepare_view(v);
-        if screen.primary && !self.widgets.active() {
-            self.widgets.draw(v, &self.cfg, &self.time, &self.windows);
-        }
-        if !v.fullscreen_client && !self.hidden && self.replay_at.is_none() {
-            bar::draw(self, v);
-        }
+        self.draw_base(v, Surface::Companion);
         self.replace_icons(v);
         if v.collect_access {
             self.describe_controls(v);
         }
+        self.cfg.paint_display(None);
+        self.light_mode = light_mode;
         self.size = size;
         self.menu = menu;
         self.focus_base = focus_base;
@@ -318,6 +340,7 @@ fn transient_panel(panel: &str) -> bool {
         "switch"
             | "start"
             | "home"
+            | "calendar"
             | "player"
             | "hardware"
             | "chatgpt"

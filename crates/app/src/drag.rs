@@ -8,6 +8,7 @@ use glass_ui::motion::BarEdge;
 use glass_ui::view::{Effect, Hit, Rect, View};
 
 pub enum Source {
+    StartPin(usize),
     Group(String),
     Launcher(isize),
     Sample(&'static str),
@@ -77,6 +78,17 @@ fn reorder_sample(
 
 impl Drag {
     pub fn begin(d: &Desktop, hit: &Hit, x: f32, y: f32) -> Option<Self> {
+        if d.panel == "start"
+            && d.menu.is_none()
+            && d.start_page.root()
+            && let Some(slot) = hit.action.strip_prefix("startPin:")
+        {
+            return Some(Self {
+                source: Source::StartPin(slot.parse().ok()?),
+                origin: hit.rect,
+                tilt: 0.,
+            });
+        }
         if !d.panel.is_empty() || d.menu.is_some() || d.widgets.active() || d.game {
             return None;
         }
@@ -106,6 +118,9 @@ impl Drag {
         {
             return None;
         } else if let Some((id, bounds)) = d.bar.iter().find(|(_, r)| r.contains(x, y)) {
+            if d.cfg.enabled("lockLayout") {
+                return None;
+            }
             if id == "apps"
                 && let Some(name) = command.strip_prefix("sample:toggle:")
             {
@@ -116,7 +131,7 @@ impl Drag {
             {
                 (Source::Launcher(item), hit.rect)
             } else if id == "menubar"
-                || id == "apps" && crate::bar::themes::split(d.cfg.text("theme"))
+                || id == "apps" && crate::bar::themes::split(d.cfg.display_theme(d.display))
             {
                 return None;
             } else {
@@ -138,7 +153,7 @@ impl Drag {
 
     pub fn threshold(&self) -> f32 {
         match self.source {
-            Source::Group(_) => 9.,
+            Source::StartPin(_) | Source::Group(_) => 9.,
             Source::Launcher(_) | Source::Sample(_) => 5.,
             Source::Preview(_) | Source::SamplePreview(_) => 14.,
             Source::Quick => 6.,
@@ -146,11 +161,12 @@ impl Drag {
     }
 
     pub fn follow(&mut self, d: &mut Desktop, hit: &Hit, pointer: (f32, f32), movement: f32) {
-        let edge = BarEdge::new(d.cfg.text("position"));
+        let edge = BarEdge::new(d.cfg.display_position(d.display));
         if !matches!(self.source, Source::Preview(_) | Source::SamplePreview(_)) {
             d.tooltip = None;
         }
         match &self.source {
+            Source::StartPin(_) => {}
             Source::Preview(_) | Source::SamplePreview(_) => {
                 self.tilt = (movement * 0.4).clamp(-10., 10.)
             }
@@ -166,7 +182,7 @@ impl Drag {
                 let order = d.cfg.order();
                 let index = |id: &str| order.iter().position(|name| name == id);
                 let Some(from) = index(id) else { return };
-                let split = crate::bar::themes::split(d.cfg.text("theme"));
+                let split = crate::bar::themes::split(d.cfg.display_theme(d.display));
                 let siblings = d
                     .bar
                     .iter()
@@ -219,6 +235,7 @@ impl Drag {
 
     pub fn key(&self, d: &Desktop) -> Option<String> {
         Some(match &self.source {
+            Source::StartPin(_) => return None,
             Source::Group(id) => format!("bar:{id}"),
             Source::Launcher(id) => format!("launcher:{id}"),
             Source::Sample(id) => format!("launcher:example-{id}"),
@@ -241,6 +258,10 @@ pub fn decorate(d: &mut Desktop, view: &mut View) {
     let Some(drag) = press.drag.as_ref() else {
         return;
     };
+    if let Source::StartPin(slot) = drag.source {
+        crate::panels::start::folders::ghost(d, view, slot, press.last);
+        return;
+    }
     let Some(key) = drag.key(d) else { return };
     let Some(index) = view.layers.iter().position(|l| l.key == key) else {
         return;
@@ -299,6 +320,26 @@ pub fn decorate(d: &mut Desktop, view: &mut View) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locking_the_bar_blocks_reordering_without_locking_window_previews() {
+        let mut d = Desktop::new();
+        d.cfg = crate::settings::Settings::default();
+        let rect = Rect::new(10., 20., 98., 44.);
+        d.bar = vec![("apps".into(), rect)];
+        let mut hit = Hit {
+            rect,
+            action: "launch:0".into(),
+        };
+        assert!(Drag::begin(&d, &hit, 12., 30.).is_some());
+        d.cfg.toggle("lockLayout");
+        assert!(Drag::begin(&d, &hit, 12., 30.).is_none());
+        hit.action = "start".into();
+        assert!(Drag::begin(&d, &hit, 12., 30.).is_none());
+        hit.action = "preview:42".into();
+        d.tip_bounds = Some(rect);
+        assert!(Drag::begin(&d, &hit, 12., 30.).is_some());
+    }
 
     #[test]
     fn reorder_uses_sibling_centres_and_ignores_the_source() {

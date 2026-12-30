@@ -43,7 +43,8 @@ use windows::{
             Shell::{
                 Common::COMDLG_FILTERSPEC, FOS_ALLOWMULTISELECT, FOS_DONTADDTORECENT,
                 FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_NODEREFERENCELINKS,
-                FOS_PATHMUSTEXIST, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+                FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+                SIGDN_FILESYSPATH,
             },
         },
     },
@@ -55,6 +56,7 @@ const AUDIO_COUNT: &str = "Choose between 1 and 16 local audio files.";
 
 #[derive(Clone, Copy)]
 pub enum FileKind {
+    Layout,
     Pill,
     Edition,
     Picture,
@@ -65,6 +67,7 @@ pub enum FileKind {
 impl FileKind {
     fn filter(self) -> (PCWSTR, &'static str) {
         match self {
+            Self::Layout => (w!("Glass layout"), "*.glasslayout"),
             Self::Pill => (w!("Glass pill template"), "*.json"),
             Self::Edition => (
                 w!("News edition or RSS / Atom feed"),
@@ -87,7 +90,7 @@ impl FileKind {
 }
 
 pub fn choose(kind: FileKind) -> Result<Option<PathBuf>, String> {
-    let Some(path) = dialog(kind, false).map_err(|e| e.to_string())?.pop() else {
+    let Some(path) = dialog(Some(kind), false).map_err(|e| e.to_string())?.pop() else {
         return Ok(None);
     };
     validate(&path, kind)?;
@@ -130,28 +133,42 @@ fn accent_dialog_round_trips_rgb() {
 
 /// An empty list is cancellation. Only the explicitly selected files are opened.
 pub fn choose_audio() -> Result<Vec<PathBuf>, String> {
-    dialog(FileKind::Audio, true).map_err(|e| e.to_string())
+    dialog(Some(FileKind::Audio), true).map_err(|e| e.to_string())
 }
 
-fn dialog(kind: FileKind, multiple: bool) -> WinResult<Vec<PathBuf>> {
-    let (name, pattern) = kind.filter();
-    let spec = HSTRING::from(pattern);
+pub fn choose_layout_folder() -> Result<Option<PathBuf>, String> {
+    let folder = dialog(None, false).map_err(|e| e.to_string())?.pop();
+    if let Some(path) = &folder {
+        local_directory(path)?;
+    }
+    Ok(folder)
+}
+
+fn dialog(kind: Option<FileKind>, multiple: bool) -> WinResult<Vec<PathBuf>> {
     // SAFETY: The caller owns the UI apartment. Both filter strings outlive
     // the dialog. The returned shell path is copied and freed exactly once.
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
-            pszName: name,
-            pszSpec: PCWSTR(spec.as_ptr()),
-        }])?;
         let mut options = dialog.GetOptions()?
             | FOS_FORCEFILESYSTEM
-            | FOS_FILEMUSTEXIST
             | FOS_PATHMUSTEXIST
             | FOS_NODEREFERENCELINKS
             | FOS_NOCHANGEDIR
             | FOS_DONTADDTORECENT;
+        let spec;
+        if let Some(kind) = kind {
+            let (name, pattern) = kind.filter();
+            spec = HSTRING::from(pattern);
+            dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                pszName: name,
+                pszSpec: PCWSTR(spec.as_ptr()),
+            }])?;
+            options |= FOS_FILEMUSTEXIST;
+        } else {
+            options |= FOS_PICKFOLDERS;
+            dialog.SetTitle(w!("Choose a folder for your Glass layout"))?;
+        }
         if multiple {
             options |= FOS_ALLOWMULTISELECT;
             dialog.SetTitle(w!("Select up to 16 local audio files"))?;
@@ -347,6 +364,16 @@ pub fn readable_picture(bytes: &[u8]) -> bool {
     // SAFETY: All local WIC objects were released before leaving validate_picture.
     unsafe { CoUninitialize() };
     valid
+}
+
+// Base64 fits a single 64 KiB settings string at this size.
+pub const START_PICTURE_LIMIT: usize = 48 * 1024;
+
+/// Validate a saved Start picture in the already initialised UI apartment.
+pub fn valid_icon_picture(bytes: &[u8]) -> bool {
+    bytes.len() <= START_PICTURE_LIMIT
+        && picture_header(bytes)
+        && crate::drawing::validate_picture(bytes).is_ok()
 }
 
 pub fn checked_picture(path: &Path) -> Result<Arc<[u8]>, String> {

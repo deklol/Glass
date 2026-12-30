@@ -10,13 +10,28 @@ use metrics::Status;
 pub(crate) use player::AudioPulse;
 use player::Pill;
 
-use crate::desktop::Desktop;
-use glass_platform::sources::{LocalTime, Track};
+use crate::desktop::{Desktop, Pins};
+use crate::settings::Overflow;
+use glass_platform::sources::{LocalTime, Track, Window};
 use glass_ui::{
-    motion::Wave,
+    motion::{BarEdge, Wave},
     view::{Effect, Rect, View},
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
+
+pub fn network_rate(value: u64, bits: bool) -> String {
+    if bits {
+        let mbps = value as f64 / 125_000.;
+        return if mbps >= 1000. {
+            format!("{:.1} Gbps", mbps / 1000.)
+        } else if mbps >= 1. {
+            format!("{mbps:.1} Mbps")
+        } else {
+            format!("{:.0} Kbps", mbps * 1000.)
+        };
+    }
+    rate(value)
+}
 
 pub fn rate(value: u64) -> String {
     if value >= 1 << 20 {
@@ -37,7 +52,7 @@ pub fn clock(t: &LocalTime, format: &str) -> String {
     }
 }
 
-fn status_date(t: &LocalTime, format: &str) -> [String; 2] {
+pub(crate) fn status_date(t: &LocalTime, format: &str) -> [String; 2] {
     use crate::widgets::calendar::{DAYS, Date};
     if format == "Hidden" {
         return Default::default();
@@ -94,7 +109,7 @@ impl Scope {
         let Some(display) = display else {
             return screen_filter(cfg).map_or(Self::All, Self::Role);
         };
-        if cfg.enabled("both") && cfg.local_windows(display) {
+        if cfg.multiple_bars() && cfg.local_windows(display) {
             Self::Display(display.id)
         } else {
             Self::All
@@ -112,13 +127,17 @@ impl Scope {
 
 pub(crate) fn preview_group<'a>(
     d: &Desktop,
-    windows: &'a [glass_platform::sources::Window],
-    app: &'a str,
-) -> impl Iterator<Item = &'a glass_platform::sources::Window> + Clone {
+    windows: &'a [Window],
+    source: &'a Window,
+) -> impl Iterator<Item = &'a Window> + Clone {
     let scope = Scope::for_bar(&d.cfg, d.display);
-    windows
-        .iter()
-        .filter(move |w| scope.includes(w.secondary, w.display) && w.app.eq_ignore_ascii_case(app))
+    let app = source
+        .icon_name()
+        .filter(|_| !d.cfg.enabled("separateWindows"));
+    windows.iter().filter(move |w| {
+        scope.includes(w.secondary, w.display)
+            && app.map_or_else(|| w.same_target(source), |name| w.matches_app(name))
+    })
 }
 
 fn launcher_items<'a>(
@@ -126,6 +145,7 @@ fn launcher_items<'a>(
     windows: &'a [glass_platform::sources::Window],
     apps: &crate::desktop::AppNames,
     scope: Scope,
+    separate: bool,
 ) -> Vec<(isize, &'a str)> {
     let mut items = Vec::with_capacity(pins.bar.len() + windows.len());
     let visible = |w: &glass_platform::sources::Window| scope.includes(w.secondary, w.display);
@@ -138,41 +158,64 @@ fn launcher_items<'a>(
         }
         if let Some(w) = windows
             .iter()
-            .filter(|w| visible(w) && w.app.eq_ignore_ascii_case(name))
-            .min_by_key(|w| !w.foreground)
+            .filter(|w| visible(w) && w.matches_app(name))
+            .min_by_key(|w| {
+                if separate {
+                    w.id
+                } else {
+                    isize::from(!w.foreground)
+                }
+            })
         {
             items.push((w.id, w.app.as_str()));
         } else if let Some(i) = apps.position(name) {
             items.push((-(i as isize) - 1, name.as_str()));
-        } else if let Some(w) = windows.iter().find(|w| w.app.eq_ignore_ascii_case(name)) {
+        } else if let Some(w) = windows.iter().find(|w| w.matches_app(name)) {
             // A live-only pin can still focus its window on the other screen.
             items.push((w.id, w.app.as_str()));
         }
     }
+    let pinned = items.len();
     for w in windows {
-        if !visible(w) || pins.hidden.iter().any(|n| n.eq_ignore_ascii_case(&w.app)) {
+        if !visible(w) {
             continue;
         }
-        if let Some(item) = items
+        let Some(name) = w.icon_name() else {
+            // Keep each caption-only window switchable by its own HWND.
+            items.push((w.id, ""));
+            continue;
+        };
+        if pins.hidden.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        if separate {
+            if !items[..pinned].iter().any(|item| item.0 == w.id) {
+                items.push((w.id, name));
+            }
+        } else if let Some(item) = items
             .iter_mut()
-            .find(|(_, app)| app.eq_ignore_ascii_case(&w.app))
+            .find(|(_, app)| app.eq_ignore_ascii_case(name))
         {
             if w.foreground {
-                *item = (w.id, &w.app);
+                *item = (w.id, name);
             }
         } else {
-            items.push((w.id, &w.app));
+            items.push((w.id, name));
         }
+    }
+    if separate {
+        // Do not move an ungrouped icon when its window gains focus.
+        items[pinned..].sort_unstable_by_key(|item| item.0);
     }
     items
 }
 
 fn media_visible(d: &Desktop) -> bool {
-    d.cfg.enabled("media")
-        && d.toast.is_none()
-        && d.shot.is_none()
-        && d.meter.is_none()
-        && !d.home.has_timer()
+    d.cfg.enabled("media") && !transient_pill(d)
+}
+
+fn transient_pill(d: &Desktop) -> bool {
+    d.toast.is_some() || d.shot.is_some() || d.meter.is_some() || d.home.has_timer()
 }
 
 fn visible_track(d: &Desktop) -> Option<&Track> {
@@ -190,14 +233,14 @@ fn revision(value: impl Hash) -> u64 {
 }
 
 fn track_revision(t: &Track, controls: bool) -> u64 {
-    revision((
-        &t.source,
-        &t.title,
-        &t.artist,
-        t.playing,
-        controls,
-        t.artwork.is_some(),
-    ))
+    // This key starts the entire face's entrance. Paint items and scrolling
+    // labels already update independently when playback metadata changes.
+    let source = if glass_platform::sources::is_spotify(&t.source) {
+        "Spotify"
+    } else {
+        &t.source
+    };
+    revision(("player", source, controls, t.volume_only()))
 }
 
 fn launcher_inset(cfg: &crate::settings::Settings) -> f32 {
@@ -215,7 +258,7 @@ fn geometry(
     pill: &Pill,
     status: &Status,
     meters: &mut metrics::Meters,
-) -> Vec<(String, Rect)> {
+) -> (Vec<(String, Rect)>, Overflow) {
     let cfg = &d.cfg;
     let num = |key| cfg.number(key) as f32;
     let pad = num("padding");
@@ -232,9 +275,8 @@ fn geometry(
             "apps" => launcher::length(cfg, launcher_count),
             "memory" | "cpu" | "disk" | "network" => meters.width(d, id, pad),
             "hardware" => d.monitor.pill_width(pad),
-            "chatgpt" => d.chatgpt.pill_width(num("size"), pad),
-            "gmail" => 72. + 2. * pad,
-            "discord" => crate::panels::discord::pill_width(d, num("size"), pad),
+            _ if let Some(plugin) = crate::plugins::pill(id) => (plugin.width)(d, num("size"), pad),
+            "pill" if themes::on_side(cfg, id) => player::side_length(d),
             "pill" => pill.width,
             "status" => status.width(false),
             "tray" => {
@@ -251,14 +293,25 @@ fn geometry(
         } else {
             num("size")
         };
-        parts.push((id.to_owned(), w, h));
+        parts.push((id.to_owned(), cfg.fitted_width(d.display, id, w), h));
     }
     if themes::split(cfg.text("theme")) {
-        themes::split_layout(&mut parts, cfg, view, d.display)
+        (
+            themes::split_layout(&mut parts, cfg, view, d.display),
+            Overflow::default(),
+        )
     } else if themes::vertical(cfg) {
-        themes::side_layout(parts, cfg, view, d.display)
+        (
+            themes::side_layout(parts, cfg, view, d.display),
+            Overflow::default(),
+        )
     } else {
-        fit(parts, cfg, view, status.width(true), d.display)
+        let (rects, mut overflow) = fit(parts, cfg, view, status.width(true), d.display);
+        // A temporary timer or toast does not measure the underlying player.
+        if transient_pill(d) {
+            overflow.omit("pill", 0.);
+        }
+        (rects, overflow)
     }
 }
 
@@ -273,7 +326,7 @@ fn fit(
     view: &View,
     compact_status: f32,
     display: Option<glass_platform::Display>,
-) -> Vec<(String, Rect)> {
+) -> (Vec<(String, Rect)>, Overflow) {
     let (width, height) = (view.width, view.height);
     let num = |key| cfg.number(key) as f32;
     let gap = num("spacing");
@@ -290,6 +343,7 @@ fn fit(
         let floor = (190. + 2. * num("padding")).min(voice.1);
         voice.1 = (voice.1 - over.min(crate::panels::discord::LABEL_SHRINK)).max(floor);
     }
+    let mut omitted = Overflow::default();
     for id in crate::extensions::SLOTS.into_iter().rev().chain([
         "gmail",
         "github",
@@ -308,10 +362,15 @@ fn fit(
         if total(&parts) * minimum <= avail {
             break;
         }
-        parts.retain(|p| p.0 != id);
+        if let Some(index) = parts.iter().position(|part| part.0 == id) {
+            omitted.omit(id, parts.remove(index).1);
+        }
     }
-    if width < 840. && total(&parts) * minimum > avail {
-        parts.retain(|p| p.0 != "pill")
+    if width < 840.
+        && total(&parts) * minimum > avail
+        && let Some(index) = parts.iter().position(|part| part.0 == "pill")
+    {
+        omitted.omit("pill", parts.remove(index).1);
     }
     if total(&parts) * minimum > avail {
         let narrow = width < 540.;
@@ -354,14 +413,15 @@ fn fit(
         "Right" => width - w * zoom - 8.,
         _ => (width - w * zoom) / 2.,
     };
-    parts
+    let rects = parts
         .into_iter()
         .map(|(name, width, height)| {
             let rect = Rect::new(x, center - height * zoom * 0.5, width * zoom, height * zoom);
             x += (width + gap) * zoom;
             (name, rect)
         })
-        .collect()
+        .collect();
+    (rects, omitted)
 }
 
 /// Preserve the original coordinates as the closing destination. The panel
@@ -436,17 +496,50 @@ fn taskbar_glass(cfg: &crate::settings::Settings, v: &mut View) {
     }
 }
 
-pub fn draw(d: &mut Desktop, v: &mut View) {
-    let split = themes::split(d.cfg.text("theme"));
-    let vertical = themes::vertical(&d.cfg);
-    if !split
-        && !vertical
-        && let Some(display) = d.display
-        && glass_platform::sources::Window::coverage(&d.windows, display.id)
-            == glass_platform::sources::Coverage::WorkArea
-    {
-        taskbar_glass(&d.cfg, v);
+pub(crate) struct Frame<'a> {
+    pub rects: Vec<(String, Rect)>,
+    pub overflow: Overflow,
+    apps: Vec<(isize, &'a str)>,
+    sample_count: usize,
+    primary: Option<bool>,
+    inset: f32,
+    status: Status,
+    pill: Pill,
+    meters: metrics::Meters,
+    split: bool,
+    launcher_edge: BarEdge,
+}
+
+impl Frame<'_> {
+    fn edge(&self, name: &str) -> BarEdge {
+        if self.split && name != "apps" {
+            BarEdge::Top
+        } else {
+            self.launcher_edge
+        }
     }
+
+    pub(crate) fn widget_viewport(&self, v: &View) -> Rect {
+        let (mut left, mut top, mut right, mut bottom) = (0_f32, 0_f32, v.width, v.height);
+        for (name, r) in &self.rects {
+            match self.edge(name) {
+                BarEdge::Left => left = left.max(r.x + r.width),
+                BarEdge::Right => right = right.min(r.x),
+                BarEdge::Top => top = top.max(r.y + r.height),
+                BarEdge::Bottom => bottom = bottom.min(r.y),
+            }
+        }
+        Rect::new(left, top, right - left, bottom - top)
+    }
+}
+
+// Borrow only launcher strings across the desktop and widget paint passes.
+pub(crate) fn measure<'a>(
+    d: &Desktop,
+    v: &View,
+    pins: &'a Pins,
+    windows: &'a [Window],
+) -> Frame<'a> {
     let primary = match d.display {
         Some(screen) => glass_platform::sources::has_other_screen().then_some(screen.primary),
         None => Some(d.cfg.text("role") != "Second screen"),
@@ -455,10 +548,11 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
     let launcher_visible = visible("apps");
     let apps = if launcher_visible {
         launcher_items(
-            &d.pins,
-            &d.windows,
+            pins,
+            windows,
             &d.apps,
             Scope::for_bar(&d.cfg, d.display),
+            d.cfg.enabled("separateWindows"),
         )
     } else {
         Vec::new()
@@ -477,7 +571,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
             inset,
             d.cfg.compact_layout(),
         )
-        .with_connection(d.stats.connection)
+        .with_devices(d.stats.connection, metrics::visible_battery(d))
     } else {
         Status::default()
     };
@@ -487,7 +581,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
         Pill::default()
     };
     let mut meters = metrics::Meters::default();
-    d.bar = geometry(
+    let (rects, overflow) = geometry(
         d,
         v,
         primary,
@@ -496,10 +590,38 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
         &status,
         &mut meters,
     );
+    Frame {
+        rects,
+        overflow,
+        apps,
+        sample_count,
+        primary,
+        inset,
+        status,
+        pill,
+        meters,
+        split: themes::split(d.cfg.text("theme")),
+        launcher_edge: BarEdge::new(d.cfg.text("position")),
+    }
+}
+
+pub(crate) fn draw(d: &Desktop, v: &mut View, mut frame: Frame<'_>) -> usize {
+    let mut app_scroll = d.app_scroll;
+    let split = frame.split;
+    let vertical = themes::vertical(&d.cfg);
+    if !split
+        && !vertical
+        && let Some(display) = d.display
+        && (d.cfg.text("stripWhen") == "Always"
+            || Window::coverage(&d.windows, display.id)
+                == glass_platform::sources::Coverage::WorkArea)
+    {
+        taskbar_glass(&d.cfg, v);
+    }
     // With every pill hidden, keep its display controls reachable.
     if d.bar.is_empty()
         && d.cfg.visible_order(d.tray_count() > 0).all(|id| {
-            !d.cfg.visible_on(id, d.display, primary) || (id == "chatgpt" && !d.codex_running)
+            !d.cfg.visible_on(id, d.display, frame.primary) || (id == "chatgpt" && !d.codex_running)
         })
     {
         let edge = (d.cfg.number("edge") as f32).max(2.);
@@ -509,8 +631,6 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
         v.tool(button, '\u{e713}', "settings:Pills");
     }
     let shared = themes::shelf(d, v);
-    d.layout =
-        (!d.panel.is_empty() && d.panel != "overflow").then(|| crate::panels::placement(d, v));
     let layout = if let Some((panel, Effect::Attached { anchor }, _)) = d.layout {
         let gap = d
             .bar
@@ -522,21 +642,14 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
         None
     };
     let origin = d.reveal_origin.unwrap_or((v.width * 0.5, v.height * 0.5));
-    let launcher_edge = glass_ui::motion::BarEdge::new(d.cfg.text("position"));
-    let edge_for = |name: &str| {
-        if split && name != "apps" {
-            glass_ui::motion::BarEdge::Top
-        } else {
-            launcher_edge
-        }
-    };
     let range = d
         .bar
         .iter()
-        .map(|(name, r)| edge_for(name).distance(origin, *r))
+        .map(|(name, r)| frame.edge(name).distance(origin, *r))
         .fold((f32::INFINITY, 0f32), |(min, max), d| {
             (min.min(d), max.max(d))
         });
+    let inset = frame.inset;
     for (index, (name, original)) in d.bar.iter().enumerate() {
         let start = v.layers.len();
         let Some(r) = layout
@@ -556,7 +669,12 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
         }
         let side = vertical && (!split || name == "apps");
         let scale = if side {
-            r.width / cfg.number("size") as f32
+            r.width
+                / if name == "apps" {
+                    cfg.number("size") as f32
+                } else {
+                    themes::SIDE_WIDTH
+                }
         } else if split && name != "apps" {
             r.height / 38.
         } else {
@@ -568,6 +686,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
                     cfg.number("size")
                 }) as f32
         };
+        let plugin = crate::plugins::pill(name);
         let action = match name.as_str() {
             "apps" => "start".to_owned(),
             "pill" if matches!(d.toast, Some(("Gmail", ..))) => "openGmail".into(),
@@ -575,9 +694,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
             "pill" if d.shot.is_some() => "editShot".into(),
             "pill" => media_destination(cfg.enabled("media"), d.home.has_timer()).into(),
             "hardware" => "hardware".into(),
-            "chatgpt" => "openChatGPT".into(),
-            "discord" => "openDiscord".into(),
-            "gmail" => "openGmail".into(),
+            _ if let Some(plugin) = plugin => plugin.action.into(),
             "tray" => "trayQuick".into(),
             "status" => "clockHome".into(),
             _ if cfg.custom_pill(name).is_some() => format!("customPill:{name}"),
@@ -637,22 +754,18 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
         v.blur = saved_blur;
         v.hit(r, action);
         match name.as_str() {
-            "apps" => d.app_scroll = launcher(d, v, r, scale, &apps, sample_count),
-            _ if side => themes::side_module(d, v, r, name, &mut meters),
-            "ai" | "github" | "weather" => crate::insights::pill(d, v, r, name, scale),
-            "memory" | "disk" | "cpu" | "network" => {
-                v.page(r, scale, |v, r| meters.draw(d, v, r, name));
+            "apps" => app_scroll = launcher(d, v, r, scale, &frame.apps, frame.sample_count),
+            _ if let Some(plugin) = plugin => {
+                v.page(r, scale, |v, r| (plugin.draw)(d, v, r, inset, side));
             }
-            "status" => v.page(r, scale, |v, r| status.draw(d, v, r)),
-            "pill" => v.page(r, scale, |v, r| pill.draw(d, v, r)),
+            _ if side => themes::side_module(d, v, r, name, &mut frame.meters),
+            "github" | "weather" => crate::insights::pill(d, v, r, name, scale),
+            "memory" | "disk" | "cpu" | "network" => {
+                v.page(r, scale, |v, r| frame.meters.draw(d, v, r, name));
+            }
+            "status" => v.page(r, scale, |v, r| frame.status.draw(d, v, r)),
+            "pill" => v.page(r, scale, |v, r| frame.pill.draw(d, v, r)),
             "hardware" => v.page(r, scale, |v, r| d.monitor.pill(v, r, inset)),
-            "gmail" => v.page(r, scale, |v, r| crate::panels::gmail::pill(d, v, r, inset)),
-            "discord" => v.page(r, scale, |v, r| {
-                crate::panels::discord::pill(d, v, r, inset)
-            }),
-            "chatgpt" => v.page(r, scale, |v, r| {
-                d.chatgpt.pill(v, r, d.apps.position("ChatGPT"), inset)
-            }),
             "tray" if d.devices.preview => d.devices.draw_tray(v, r, scale),
             "tray" => v.page(r, scale, |v, r| {
                 for (i, app) in d.pins.tray.iter().enumerate() {
@@ -690,7 +803,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
             _ => {}
         }
         (v.base, v.ink, v.dim) = (base, ink, dim);
-        let wave = Wave::from_edge(edge_for(name), origin, r, range);
+        let wave = Wave::from_edge(frame.edge(name), origin, r, range);
         for layer in &mut v.layers[start..] {
             layer.wave = Some(wave);
         }
@@ -701,13 +814,14 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
             && let Some(shot) = &d.shot
             && shot.started.elapsed().as_secs_f32() < 0.56 / v.speed
         {
-            let to = pill.shot_rect(r, scale);
+            let to = frame.pill.shot_rect(r, scale);
             v.layer("shot-flight", shot.from);
             v.layers.last_mut().unwrap().revision = revision(shot.started).max(1);
             d.home.draw_picture(v, shot.from, &shot.image);
             v.effect(Effect::Flight { to });
         }
     }
+    app_scroll
 }
 
 #[cfg(test)]
@@ -758,7 +872,7 @@ mod tests {
             .zip([139., 140., 136., 177., 514., 310., 182.])
             .map(|(id, width)| (id, width, cfg.number("size") as f32))
             .collect();
-        let placed = fit(
+        let (placed, _) = fit(
             row,
             &cfg,
             &View::new(2560., 1440., (-1., -1.), false),
@@ -778,7 +892,7 @@ mod tests {
     fn packed_bar_preserves_five_discord_avatars_and_a_readable_caption() {
         let cfg = crate::settings::Settings::default();
         let row = vec![("apps".into(), 640., 44.), ("discord".into(), 360., 44.)];
-        let placed = fit(
+        let (placed, _) = fit(
             row,
             &cfg,
             &View::new(960., 600., (-1., -1.), false),
@@ -798,7 +912,7 @@ mod tests {
         cfg.set_text("position", "Top");
         cfg.set_number("scale", 125);
         let row = vec![("apps".into(), 52., 44.), ("pill".into(), 180., 62.)];
-        let placed = fit(
+        let (placed, _) = fit(
             row,
             &cfg,
             &View::new(800., 600., (-1., -1.), false),
@@ -815,7 +929,7 @@ mod tests {
             let mut cfg = crate::settings::Settings::default();
             let mut view = View::new(width, height, (-1., -1.), false);
             let row = |cfg: &crate::settings::Settings, v: &View| {
-                fit(vec![("apps".into(), 300., 44.)], cfg, v, 82., None)[0].1
+                fit(vec![("apps".into(), 300., 44.)], cfg, v, 82., None).0[0].1
             };
             view.reserved = (0., 48.);
             let r = row(&cfg, &view);
@@ -847,11 +961,18 @@ mod tests {
                 None,
             )
         };
-        assert_eq!(at(840.)[1].0, "pill");
-        let middle = at(839.);
+        let (wide, _) = at(840.);
+        assert_eq!(wide[1].0, "pill");
+        let (middle, omitted) = at(839.);
+        let mut fitted = crate::settings::Settings::default();
+        fitted.record_overflow(None, omitted);
+        assert!(fitted.pill_active("pill") && !fitted.needs_pill("pill", "", None));
+        assert!(fitted.needs_pill("pill", "pill", None));
+        fitted.record_overflow(None, Overflow::default());
+        assert!(fitted.needs_pill("pill", "", None));
         assert_eq!(middle.len(), 2);
         assert_eq!(middle[1].0, "status");
-        let narrow = at(500.);
+        let (narrow, _) = at(500.);
         let zoom = narrow[0].1.height / 44.;
         assert!((narrow[0].1.width / zoom - 484.).abs() < 0.01);
         assert!((narrow[1].1.width / zoom - 82.).abs() < 0.01);
@@ -880,6 +1001,38 @@ mod tests {
         assert!(scope(&cfg, 1).includes(Some(true), Some(2)));
     }
     #[test]
+    fn matching_captions_are_neither_pins_nor_a_preview_group() {
+        let mut d = Desktop::new();
+        d.pins.bar = vec!["Spotify".into()];
+        d.apps = vec!["Spotify".to_owned()].into();
+        let mut windows = [
+            Window::caption_fixture("Spotify"),
+            Window::caption_fixture("Spotify"),
+            Window::fixture(),
+        ];
+        for (index, window) in windows.iter_mut().enumerate() {
+            window.id = 71 + index as isize;
+            window.app = "Spotify".into();
+            window.title = "Spotify".into();
+            window.foreground = true;
+        }
+        assert_eq!(
+            launcher_items(&d.pins, &windows[..2], &d.apps, Scope::All, false),
+            [(-1, "Spotify"), (71, ""), (72, "")]
+        );
+        windows[2].title = "Track".into();
+        assert_eq!(
+            launcher_items(&d.pins, &windows, &d.apps, Scope::All, false),
+            [(73, "Spotify"), (71, ""), (72, "")]
+        );
+        for source in &windows {
+            let mut group = preview_group(&d, &windows, source);
+            assert_eq!(group.next().map(|w| w.id), Some(source.id));
+            assert!(group.next().is_none());
+        }
+    }
+
+    #[test]
     fn launcher_keeps_pin_order_and_catalogue_indices_across_displays() {
         let pins = crate::desktop::Pins {
             bar: vec![
@@ -893,9 +1046,39 @@ mod tests {
         let apps = vec!["Browser".to_owned(), "Other".into(), "Player".into()].into();
         for scope in [Scope::All, Scope::Display(1), Scope::Display(2)] {
             assert_eq!(
-                launcher_items(&pins, &[], &apps, scope),
+                launcher_items(&pins, &[], &apps, scope, false),
                 [(-3, "Player"), (-1, "Browser")]
             );
+        }
+    }
+
+    #[test]
+    fn separate_icons_keep_one_pin_and_independent_previews() {
+        let mut d = Desktop::new();
+        d.cfg = crate::settings::Settings::default();
+        d.cfg.toggle("separateWindows");
+        d.pins.bar = vec!["Player".into()];
+        let windows: Vec<_> = (1..=3)
+            .rev()
+            .map(|id| {
+                let mut w = Window::fixture();
+                w.id = id;
+                w.foreground = id == 3;
+                w.display = Some(if id == 2 { 2 } else { 1 });
+                w
+            })
+            .collect();
+        let ids = |scope, separate| {
+            launcher_items(&d.pins, &windows, &d.apps, scope, separate)
+                .into_iter()
+                .map(|item| item.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(Scope::All, false), [3]);
+        assert_eq!(ids(Scope::All, true), [1, 2, 3]);
+        assert_eq!(ids(Scope::Display(1), true), [1, 3]);
+        for w in &windows {
+            assert!(preview_group(&d, &windows, w).eq([w]));
         }
     }
 
@@ -921,9 +1104,8 @@ mod tests {
         assert_eq!(media_destination(false, false), "home");
     }
 
-    #[test]
-    fn playback_position_does_not_restart_pill_entry() {
-        let mut track = Track {
+    fn sample_track() -> Track {
+        Track {
             title: "Title".into(),
             artist: "Artist".into(),
             source: "Player".into(),
@@ -936,16 +1118,76 @@ mod tests {
             can_previous: false,
             can_toggle: true,
             can_next: false,
-        };
+        }
+    }
+
+    #[test]
+    #[ignore = "offscreen media frames with Windows text metrics"]
+    fn trial_song_changes_repaint_in_place_without_moving_playback_controls() {
+        let mut d = Desktop::new();
+        d.cfg = crate::settings::Settings::default();
+        for source in ["Spotify.exe", "Firefox", "VLC"] {
+            for screen in [1024., 2560.] {
+                for requested in [0, 245] {
+                    d.cfg.set_number("pillWidth", requested);
+                    let mut baseline = None;
+                    for (index, title) in ["A", "", "A longer title scrolling through the pill"]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        d.track = Some(Track {
+                            source: source.into(),
+                            title: title.into(),
+                            position: if index == 0 { 45 } else { 0 },
+                            artist: if index == 1 {
+                                String::new()
+                            } else {
+                                "Artist".into()
+                            },
+                            artwork: (index == 2)
+                                .then(|| (&include_bytes!("../../assets/gmail.png")[..]).into()),
+                            playing: index != 1,
+                            ..sample_track()
+                        });
+                        let pill = Pill::new(&d, screen, 18.);
+                        let mut view = View::new(screen, 1080., (-1., -1.), true);
+                        view.title_speed = Some(20.);
+                        let area = Rect::new(0., 0., pill.width, 44.);
+                        view.layer("bar:pill", area);
+                        pill.draw(&d, &mut view, area);
+                        let layer = &view.layers[0];
+                        if !title.is_empty() {
+                            assert_eq!(layer.titles[0].text, title);
+                        }
+                        let button = view.hits.iter().find(|h| h.action == "play").unwrap();
+                        let frame = (layer.revision, pill.width, button.rect);
+                        assert_eq!(
+                            &frame,
+                            baseline.get_or_insert(frame),
+                            "{source} song {index}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn player_identity_and_control_mode_own_the_entrance() {
+        let mut track = sample_track();
         let first = track_revision(&track, true);
         track.position = 1;
         assert_eq!(first, track_revision(&track, true));
         assert_ne!(first, track_revision(&track, false));
         track.playing = false;
-        assert_ne!(first, track_revision(&track, true));
+        assert_eq!(first, track_revision(&track, true));
         track.playing = true;
         track.source = "Browser".into();
         assert_ne!(first, track_revision(&track, true));
+        track.source = "Spotify.exe".into();
+        let spotify = track_revision(&track, true);
+        track.source = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into();
+        assert_eq!(spotify, track_revision(&track, true));
     }
     #[test]
     fn attached_panel_preserves_spacing_and_resting_geometry() {
@@ -1029,5 +1271,9 @@ mod tests {
         assert_eq!(clock(&time, "12 h seconds"), "12:00:07 PM");
         assert_eq!(clock(&time, "24 h seconds"), "12:00:07");
         assert_eq!(rate(1048576), "1.0 MB/s");
+        assert_eq!(network_rate(1048576, false), "1.0 MB/s");
+        assert_eq!(network_rate(1250, true), "10 Kbps");
+        assert_eq!(network_rate(125000, true), "1.0 Mbps");
+        assert_eq!(network_rate(125000000, true), "1.0 Gbps");
     }
 }

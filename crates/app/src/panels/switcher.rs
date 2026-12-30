@@ -1,6 +1,6 @@
 use crate::{desktop::Desktop, settings::Settings};
 use glass_platform::sources::{Track, Window, is_spotify};
-use glass_ui::view::{Backdrop, Effect, Rect, SwitchGrid, View};
+use glass_ui::view::{Backdrop, Effect, IconSource, Rect, SwitchGrid, View};
 use std::cell::RefCell;
 
 pub(crate) const ASPECT: f32 = 1.76;
@@ -16,6 +16,7 @@ fn tile_gap(screen: f32) -> f32 {
 #[derive(Default)]
 struct Matches {
     query: String,
+    display: Option<isize>,
     indices: Vec<usize>,
 }
 
@@ -42,19 +43,26 @@ fn matches_query(app: &str, title: &str, query: &str, text: &mut String) -> bool
 
 fn indices(d: &Desktop) -> impl ExactSizeIterator<Item = usize> + '_ {
     let cache = &d.switch_filter.0;
-    let matches = if d.query.is_empty() {
+    let display = d
+        .display
+        .filter(|_| d.cfg.enabled("switchHere"))
+        .map(|m| m.id);
+    let matches = if d.query.is_empty() && display.is_none() {
         None
     } else {
-        if cache.borrow().query != d.query {
+        if cache.borrow().query != d.query || cache.borrow().display != display {
             let query = d.query.to_lowercase();
             let mut text = String::new();
             let mut result = cache.borrow_mut();
             result.query.clone_from(&d.query);
+            result.display = display;
             result.indices.clear();
             result
                 .indices
                 .extend(d.windows.iter().enumerate().filter_map(|(i, w)| {
-                    matches_query(&w.app, &w.title, &query, &mut text).then_some(i)
+                    (display.is_none_or(|id| w.display == Some(id))
+                        && matches_query(&w.app, &w.title, &query, &mut text))
+                    .then_some(i)
                 }));
         }
         Some(cache.borrow())
@@ -251,14 +259,14 @@ pub(super) fn surface(
     }
 }
 
-fn thumbnail(v: &mut View, window: &Window, r: Rect, clip: Rect) {
+fn thumbnail(v: &mut View, window: &Window, icon: IconSource, r: Rect, clip: Rect) {
     // Paint a labelled fallback beneath the live surface. Carry the viewport
     // separately so DWM can crop a scrolling tile without rescaling the video.
     let side = (r.height - 24.).clamp(16., 36.);
     let top = ((r.height - side - 22.) / 2.).max(0.);
     v.app_icon(
         r.at((r.width - side) / 2., top, side, side),
-        window.icon_id(),
+        icon,
         &window.app,
     );
     v.center(
@@ -292,13 +300,15 @@ fn selection(v: &mut View, tile: Rect, clip: Rect, id: isize) {
 
 fn draw_tile(
     v: &mut View,
+    d: &Desktop,
     window: &Window,
     index: usize,
     tile: Rect,
     area: Rect,
-    chosen: bool,
     label: f32,
 ) -> Rect {
+    let chosen = index == d.selected;
+    let icon = d.apps.window_icon(window);
     let id = window.id;
     let key = format!("tile:{id}");
     let hover = v.fade(&key, v.over(tile.intersection(area)));
@@ -324,7 +334,7 @@ fn draw_tile(
         );
         end -= 24. + gap;
     }
-    v.app_icon(r.at(11., 10., 20., 20.), window.icon_id(), &window.app);
+    v.app_icon(r.at(11., 10., 20., 20.), icon, &window.app);
     v.text(
         r.at(title_x, 4., end - title_x, 32.),
         &window.title,
@@ -336,7 +346,7 @@ fn draw_tile(
     let preview = r.at(8., 41., r.width - 16., r.height - 49.);
     let card = if v.light_surface() { 0.46 } else { 0.065 };
     v.rect(preview, 11., 0xffffff, card);
-    thumbnail(v, window, preview, area);
+    thumbnail(v, window, icon, preview, area);
     r
 }
 
@@ -395,7 +405,7 @@ pub fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
         if tile.y + tile.height <= area.y {
             continue;
         }
-        let r = draw_tile(v, window, index, tile, area, index == d.selected, label);
+        let r = draw_tile(v, d, window, index, tile, area, label);
         if index == d.selected {
             selected = Some((r, window.id));
         }
@@ -530,9 +540,10 @@ pub(crate) fn preview_card(preview: Rect, strip: Rect) -> Rect {
     Rect::new(preview.x - 10., strip.y, preview.width + 20., strip.height)
 }
 
-fn draw_preview(v: &mut View, window: &Window, card: Rect, strip: Rect) {
+fn draw_preview(v: &mut View, d: &Desktop, window: &Window, card: Rect, strip: Rect) {
     let id = window.id;
-    v.app_icon(card.at(10., 13.5, 17., 17.), window.icon_id(), &window.app);
+    let icon = d.apps.window_icon(window);
+    v.app_icon(card.at(10., 13.5, 17., 17.), icon, &window.app);
     v.text(
         card.at(35., 6., card.width - 85., 32.),
         &window.title,
@@ -547,42 +558,23 @@ fn draw_preview(v: &mut View, window: &Window, card: Rect, strip: Rect) {
     );
     let image = card.at(10., 41., card.width - 20., (card.width - 20.) / ASPECT);
     v.rect(image, 8., v.base, 0.9);
-    thumbnail(v, window, image, strip);
+    thumbnail(v, window, icon, image, strip);
     v.hit(image, format!("preview:{id}"));
 }
 
-fn transport(v: &mut View, r: Rect, track: &Track) {
-    for (index, (cmd, glyph, enabled)) in [
-        ("prev", '\u{E892}', track.can_previous),
-        (
-            "play",
-            if track.playing {
-                '\u{E769}'
-            } else {
-                '\u{E768}'
-            },
-            track.can_toggle,
-        ),
-        ("next", '\u{E893}', track.can_next),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let button = r.at(
-            (r.width - 112.) / 2. + index as f32 * 40.,
-            r.height - 42.,
-            32.,
-            32.,
-        );
-        if enabled {
-            if cmd == "play" {
-                v.rect(button, 16., v.accent, 1.);
-            }
-            v.tool(button, glyph, cmd);
-        } else {
-            v.icon(button, glyph, 13., v.dim);
-        }
-    }
+fn transport(v: &mut View, d: &Desktop, r: Rect, track: &Track) {
+    super::player::transport_row(
+        v,
+        r.at((r.width - 112.) / 2., r.height - 42., 32., 32.),
+        40.,
+        track,
+        d.home.seek_preview,
+        d.cfg.enabled("mediaProgress"),
+    );
+}
+
+fn permits_transport(window: &Window, source: &str, local: bool) -> bool {
+    !local && window.icon_name().is_some_and(is_spotify) && is_spotify(source)
 }
 
 pub fn tooltip(d: &Desktop, v: &mut View) {
@@ -664,20 +656,20 @@ pub fn tooltip(d: &Desktop, v: &mut View) {
     let track = d
         .track
         .as_ref()
-        .filter(|t| is_spotify(&window.app) && is_spotify(&t.source) && !d.local.active());
+        .filter(|t| permits_transport(window, &t.source, d.local.active()));
     if let Some((target, card)) = dragged {
         if let Some(source) = d.windows.iter().find(|w| w.id == target) {
             tip_background(d, v, target, card, 18.);
-            draw_preview(v, source, card, card);
+            draw_preview(v, d, source, card, card);
             if let Some(track) = track {
-                transport(v, card, track);
+                transport(v, d, card, track);
             }
         }
         v.hits.truncate(prior_hits);
         return;
     }
 
-    let group = crate::bar::preview_group(d, &d.windows, &window.app);
+    let group = crate::bar::preview_group(d, &d.windows, window);
     let mut strip = PreviewStrip::new(
         available,
         anchor,
@@ -695,12 +687,12 @@ pub fn tooltip(d: &Desktop, v: &mut View) {
     v.hit(r, "inside");
     for (index, target) in std::iter::once(first).chain(cards).enumerate() {
         let card = strip.card(index);
-        draw_preview(v, target, card, r);
+        draw_preview(v, d, target, card, r);
         v.preview_focus(card);
     }
     strip.navigation(v);
     if let Some(track) = track {
-        transport(v, r, track);
+        transport(v, d, r, track);
     }
 }
 
@@ -718,6 +710,64 @@ fn tip_background(d: &Desktop, v: &mut View, key: isize, r: Rect, radius: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_transport_requires_spotify_identity_on_both_sides() {
+        let mut caption = Window::caption_fixture("Spotify");
+        assert!(!permits_transport(&caption, "Spotify", false));
+        caption.title = "Song".into();
+        assert!(!permits_transport(&caption, "Spotify", false));
+        let mut window = Window::fixture();
+        window.app = "Spotify".into();
+        window.title = "Track".into();
+        assert!(permits_transport(&window, "Spotify.exe", false));
+        assert!(!permits_transport(&window, "Spotify", true));
+        assert!(!permits_transport(&window, "Firefox.exe", false));
+        window.app = "Firefox".into();
+        assert!(!permits_transport(&window, "Spotify", false));
+    }
+
+    #[test]
+    fn calculator_previews_share_artwork_and_keep_each_real_window_target() {
+        use glass_ui::view::Paint;
+        let mut d = Desktop::new();
+        d.apps = vec!["Calculator".to_owned()].into();
+        let area = Rect::new(0., 0., 600., 220.);
+        for switcher in [true, false] {
+            let mut v = View::new(600., 220., (-1., -1.), false);
+            v.layer("cards", area);
+            for index in 0..2 {
+                let mut window = Window::fixture();
+                window.id = 71 + index as isize;
+                window.app = "Calculator".into();
+                window.title = format!("Calculator {index}");
+                let tile = area.at(index as f32 * 300., 0., 290., 220.);
+                if switcher {
+                    draw_tile(&mut v, &d, &window, index, tile, area, 1.);
+                } else {
+                    draw_preview(&mut v, &d, &window, tile, area);
+                }
+                assert_eq!(v.previews[index].window, window.id);
+                for command in ["closeApp", if switcher { "activate" } else { "preview" }] {
+                    let action = format!("{command}:{}", window.id);
+                    assert!(v.hits.iter().any(|h| h.action == action));
+                }
+            }
+            let icons = v
+                .layers
+                .iter()
+                .flat_map(|l| &l.items)
+                .filter_map(|item| match &item.paint {
+                    Paint::AppIcon(id, ..) => Some(*id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                icons,
+                [71, 71, 72, 72].map(|id| IconSource::for_window(-1, id))
+            );
+        }
+    }
 
     #[test]
     fn desktop_switcher_samples_the_theme_without_a_masked_dimmer() {

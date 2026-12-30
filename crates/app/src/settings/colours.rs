@@ -120,7 +120,7 @@ pub(crate) fn theme_sample(name: &str, system_light: bool) -> (u32, u32) {
 fn resolve(cfg: &Settings, light: bool) -> Colours {
     // Only explicit values take precedence. Schema defaults for earlier
     // versions must not mask the selected palette or overwrite a saved tint.
-    let colour = |key: &str| parse_hex(cfg.values.get(key)?.as_str()?);
+    let colour = |key: &str| parse_hex(cfg.colour_override(key)?);
     let afterglow = cfg.text("theme") == "Afterglow";
     let (surface, accent, effects) = palette(cfg.text("palette"), light, cfg.text("theme"));
     let base = colour("surfaceColor").unwrap_or(surface);

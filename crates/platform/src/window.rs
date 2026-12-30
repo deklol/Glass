@@ -4,6 +4,7 @@ use crate::{
 };
 mod alt_tab;
 mod coverage;
+mod file_drag;
 mod fullscreen;
 mod monitors;
 mod overlay;
@@ -199,12 +200,11 @@ impl CloseInput {
         }
         if msg.message == WM_KEYDOWN || Self::alt_delete(msg) {
             // Exactly one press, previous state and transition bits both clear.
+            let key = VIRTUAL_KEY(u16::try_from(msg.wParam.0).ok()?);
             return (source.deviceType == IMDT_KEYBOARD
                 && msg.lParam.0 & 0xc000_ffff == 1
-                && matches!(
-                    VIRTUAL_KEY(u16::try_from(msg.wParam.0).ok()?),
-                    VK_DELETE | VK_RETURN | VK_SPACE
-                ))
+                && (matches!(key, VK_DELETE | VK_RETURN | VK_SPACE)
+                    || key == VK_W && action().is_some()))
             .then_some(msg.time);
         }
         match source.deviceType {
@@ -254,6 +254,8 @@ const RETIRE: usize = 2;
 const AUDIO_PULSE: u32 = WM_APP + 18;
 pub(crate) const VOICE_CHANGE: u32 = WM_APP + 19;
 const OPEN_SETUP: u32 = WM_APP + 20;
+pub(crate) const ALERT_CHANGE: u32 = WM_APP + 21;
+pub(crate) const REFRESH_DISPLAYS: u32 = WM_APP + 22;
 const CLASS: windows::core::PCWSTR = w!("Glass.Preview");
 
 pub fn run<A: Host>(app: impl FnOnce() -> A) -> Result<()> {
@@ -445,6 +447,9 @@ fn session(
         app.event(Event::BackdropUnavailable);
     }
     let outcome = pump(&mut active, &mut windows, app, mode, keys);
+    if mode.is_some() {
+        app.event(Event::FileDrag(None));
+    }
     if app.switching() {
         app.finish_switch(None);
     }
@@ -590,7 +595,7 @@ unsafe extern "system" fn window_message(
             WM_SIZE => RESIZE,
             // Never dispatch a release against a layout from a different DPI
             // or screen arrangement than the original pointer press.
-            WM_DISPLAYCHANGE => RESIZE | TOPOLOGY | CANCEL,
+            WM_DISPLAYCHANGE | REFRESH_DISPLAYS => RESIZE | TOPOLOGY | CANCEL,
             WM_DEVICECHANGE if w.0 == DBT_DEVNODES_CHANGED as usize => TOPOLOGY,
             WM_MOVE | WM_SETFOCUS => ACCESS_LAYOUT,
             WM_SETTINGCHANGE => SETTINGS | TOPOLOGY,
@@ -785,6 +790,18 @@ fn pump(
     keys: Option<ReturnShortcut>,
 ) -> Result<Route> {
     let timer_window = active.hwnd();
+    // Only register the bar HWNDs. The ordinary preview and the separate
+    // desktop widget planes must not intercept OLE drags.
+    let drag = mode.and_then(|_| {
+        let handles = peers.iter().chain([&*active]).map(Surface::hwnd);
+        file_drag::Session::register(handles)
+            .inspect_err(|error| {
+                diagnostics::failure("file_drag.register", i64::from(error.code().0));
+                app.warn("File drag hover unavailable. Other taskbar controls still work.");
+            })
+            .ok()
+    });
+    let mut previous_drag: Option<file_drag::Hover> = None;
     let coverage = crate::guardian::supervised_desktop().then(coverage::subscribe);
     let mut bands: Option<crate::sources::PulseStream> = None;
     let mut source = GlowSource::Meter;
@@ -826,6 +843,47 @@ fn pump(
     // passes no pointers into application code and cannot borrow this state.
     unsafe {
         while !app.quit() {
+            if let Some(drag) = &drag {
+                if PENDING.get() & (CANCEL | CAPTURE_LOST | TOPOLOGY | RESIZE) != 0
+                    || app.switching()
+                {
+                    drag.cancel();
+                }
+                let next = drag.current();
+                if previous_drag != next {
+                    if let Some(old) = previous_drag
+                        && !next.is_some_and(|new| new.continues(old))
+                    {
+                        dirty |= app.event(Event::FileDrag(None));
+                    }
+                    previous_drag = next;
+                    if let Some(mut hover) = next {
+                        if hover.window != active.hwnd()
+                            && app.can_follow_pointer()
+                            && GetCapture().is_invalid()
+                            && let Some(peer) = peers.iter_mut().find(|p| p.hwnd() == hover.window)
+                        {
+                            select_surface(active, peer, app, motion, system_light);
+                            tracking_leave = None;
+                            place_caret = None;
+                            dirty = true;
+                            update_peers = true;
+                        }
+                        if active.hwnd() != hover.window
+                            || !ScreenToClient(hover.window, &mut hover.point).as_bool()
+                        {
+                            drag.cancel();
+                            continue;
+                        }
+                        let scale = active.dimensions.2;
+                        cursor = (hover.point.x as f32 / scale, hover.point.y as f32 / scale);
+                        dirty |= app.event(Event::FileDrag(Some(cursor)));
+                        if !dirty {
+                            dirty = active.launcher_pointer(cursor);
+                        }
+                    }
+                }
+            }
             // A widget editor opened from the second bar belongs with its
             // widgets. Never move the desktop layout to the pointer's display.
             if app.editing_widgets()
@@ -1058,12 +1116,12 @@ fn pump(
                 frame = Instant::now();
                 active.layout(app, cursor, motion, system_light, true);
                 diagnostics::layout(&active.view);
-                let edge = app.reveal_edge();
+                let edge = app.reveal_edge(active.display());
                 let result = active.render(edge).and_then(|mut unavailable| {
                     for peer in peers.iter_mut() {
                         if update_peers || peer.view.animating() {
                             peer.layout(app, (-1., -1.), motion, system_light, false);
-                            unavailable |= peer.render(edge)?;
+                            unavailable |= peer.render(app.reveal_edge(peer.display()))?;
                         }
                     }
                     active.sync_titles(peers)?;
@@ -1171,6 +1229,8 @@ fn pump(
             }
             let interval = if hidden {
                 0
+            } else if previous_drag.is_some() {
+                app.interval_ms().clamp(16, 32)
             } else {
                 app.interval_ms()
                     .clamp(16, if glow_visible { 150 } else { 60000 })
@@ -1239,8 +1299,13 @@ fn pump(
                 _ => {}
             }
             let input_source = CloseInput::source(&msg);
-            if msg.message == VOICE_CHANGE && msg.hwnd.is_invalid() {
-                if !hidden && app.voice_changed() {
+            if matches!(msg.message, VOICE_CHANGE | ALERT_CHANGE) && msg.hwnd.is_invalid() {
+                if !hidden
+                    && match msg.message {
+                        VOICE_CHANGE => app.voice_changed(),
+                        _ => app.alert_changed(),
+                    }
+                {
                     dirty = true;
                     update_peers = true;
                 }
@@ -1275,10 +1340,27 @@ fn pump(
                     return Ok(Route::Quit);
                 }
                 if !hidden {
+                    // GetMessage can dispatch OLE callbacks before returning a
+                    // timer. Never service a dwell against the previous point.
+                    if let Some(drag) = &drag {
+                        if previous_drag != drag.current() {
+                            continue;
+                        }
+                        if let Some(hover) = previous_drag
+                            && (hover.window != active.hwnd()
+                                || (GetAsyncKeyState(i32::from(VK_LBUTTON.0)) >= 0
+                                    && GetAsyncKeyState(i32::from(VK_RBUTTON.0)) >= 0)
+                                || pointer_window().is_none_or(|(under, _)| under != hover.window))
+                        {
+                            drag.cancel();
+                            continue;
+                        }
+                    }
                     // A blur clears hover even if the pointer stays over a bar.
                     // Reconcile lost movement on the existing tick, without
                     // activating Glass or treating screen geometry as ownership.
                     if mode.is_some()
+                        && previous_drag.is_none()
                         && app.can_follow_pointer()
                         && GetCapture().is_invalid()
                         && let Some((under, mut point)) = pointer_window()
@@ -1386,6 +1468,15 @@ fn pump(
                         && !panning
                         && PENDING.get() & (CANCEL | CAPTURE_LOST | BLUR) == 0;
                     close_input.observe(&msg, source, focused, GetTickCount(), || {
+                        if msg.message == WM_KEYDOWN {
+                            // W only qualifies for the focused switcher's Ctrl+W command.
+                            return (GetKeyState(i32::from(VK_CONTROL.0)) < 0
+                                && [VK_SHIFT, VK_LWIN, VK_RWIN]
+                                    .into_iter()
+                                    .all(|key| GetKeyState(i32::from(key.0)) >= 0))
+                            .then(|| app.switch_target().map(|w| w.id))
+                            .flatten();
+                        }
                         let prefix = if matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONUP) {
                             "closeApp:"
                         } else {
@@ -1528,6 +1619,13 @@ fn pump(
                         translate = param != usize::from(VK_SPACE.0) || !app.space_is_command();
                         let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                         let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                        if ctrl
+                            && param == usize::from(VK_W.0)
+                            && app.switching()
+                            && gesture.is_none()
+                        {
+                            continue;
+                        }
                         Some(Event::Key(key(param as u16), ctrl, shift))
                     }
                     WM_CHAR
@@ -1749,6 +1847,31 @@ mod close_tests {
             );
         }
         assert_eq!(keydown(VK_ESCAPE, 1, keyboard, true, 101), None);
+        assert_eq!(keydown(VK_W, 1, keyboard, true, 101), None);
+        let close_selected = |flags, active, source| {
+            let msg = MSG {
+                message: WM_KEYDOWN,
+                time: 100,
+                wParam: WPARAM(usize::from(VK_W.0)),
+                lParam: LPARAM(flags),
+                ..Default::default()
+            };
+            CloseInput::default().observe(&msg, source, active, 101, || Some(1))
+        };
+        assert_eq!(close_selected(1, true, keyboard), Some(100));
+        assert_eq!(close_selected(1 | (1 << 30), true, keyboard), None);
+        assert_eq!(close_selected(1, false, keyboard), None);
+        assert_eq!(
+            close_selected(
+                1,
+                true,
+                INPUT_MESSAGE_SOURCE {
+                    originId: IMO_INJECTED,
+                    ..keyboard
+                }
+            ),
+            None
+        );
         assert!(fresh(u32::MAX - 4, 5));
         assert!(!fresh(101, 100));
     }

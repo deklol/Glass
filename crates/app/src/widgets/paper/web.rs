@@ -64,10 +64,19 @@ pub(in crate::widgets) struct Web {
     fresh: [bool; SLOTS],
 }
 
+// Consent and dispatch enumerate the same selection. Editing the selection never
+// starts a request or clones the previous edition's photos.
+enum RequestSource<'a> {
+    Feed(usize, Option<&'a Config>),
+    Club(u32),
+    Currency(u8),
+    BankHolidays,
+}
+
 enum Topic {
     News(usize, Option<Config>, Vec<Story>),
-    Scores,
-    Markets,
+    Scores(u32),
+    Markets(u8),
     Holidays,
 }
 
@@ -79,10 +88,23 @@ enum Data {
     Holidays(Holidays),
 }
 
+#[derive(Default)]
+struct Cancellation {
+    feed: AtomicBool,
+    photos: AtomicBool,
+}
+
+impl Cancellation {
+    fn stop(&self) {
+        self.photos.store(true, Ordering::Release);
+        self.feed.store(true, Ordering::Release);
+    }
+}
+
 struct Worker {
     label: String,
     index: Option<usize>,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Cancellation>,
     task: JoinHandle<Result<Data, String>>,
 }
 
@@ -121,7 +143,7 @@ impl Batch {
         self.ignored[index] = true;
         for worker in &self.workers {
             if worker.index == Some(index) {
-                worker.cancel.store(true, Ordering::Release);
+                worker.cancel.stop();
             }
         }
     }
@@ -129,8 +151,15 @@ impl Batch {
     fn stop(&mut self) {
         self.cancelled = true;
         for worker in &self.workers {
-            worker.cancel.store(true, Ordering::Release);
+            worker.cancel.stop();
         }
+    }
+
+    fn ticket(&self) -> Arc<Cancellation> {
+        Arc::new(Cancellation {
+            photos: AtomicBool::new(!self.images),
+            ..Cancellation::default()
+        })
     }
 
     fn launch(&mut self) {
@@ -143,13 +172,12 @@ impl Batch {
                 Topic::News(i, ..) => Some(*i),
                 _ => None,
             };
-            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel = self.ticket();
             let ticket = Arc::clone(&cancel);
             let budget = Arc::clone(&self.budget);
-            let images = self.images;
             let worker = thread::Builder::new()
                 .name("Glass public data".into())
-                .spawn(move || read::fetch(topic, images, &ticket, &budget));
+                .spawn(move || read::fetch(topic, &ticket, &budget));
             match worker {
                 Ok(task) => self.workers.push(Worker {
                     label,
@@ -208,6 +236,17 @@ impl Drop for Batch {
 }
 
 impl Web {
+    pub(super) fn layout_changed(&mut self) {
+        self.changed = true;
+    }
+
+    pub(super) fn visibility_changed(&mut self, index: usize, hidden: bool) {
+        if hidden && let Some(batch) = &mut self.batch {
+            batch.ignore(index);
+        }
+        self.changed = true;
+    }
+
     pub(super) fn local(&mut self, index: usize) {
         self.fresh[index] = false;
     }
@@ -323,7 +362,11 @@ impl Widgets {
         if !self.news.status.is_empty() {
             return self.news.status.clone();
         }
-        if self.news.stories.iter().all(Vec::is_empty) {
+        if self
+            .news
+            .sections()
+            .all(|i| self.news.stories[i].is_empty())
+        {
             "Offline".into()
         } else {
             "Saved".into()
@@ -344,32 +387,58 @@ impl Widgets {
         }
     }
 
-    fn refresh_public(&mut self) {
-        if self.web.batch.is_some() || self.panel != Panel::Refresh {
-            return;
+    pub(in crate::widgets) fn cancel_news_photos(&mut self) {
+        if let Some(batch) = &mut self.web.batch {
+            // Re-enabling photos restores the cache. Only a new refresh may fetch more.
+            batch.images = false;
+            for worker in &batch.workers {
+                worker.cancel.photos.store(true, Ordering::Release);
+            }
         }
-        self.cancel_edition();
-        let mut batch = Batch::new(false, self.prefs.news.images);
-        for index in self.news.sections() {
+    }
+
+    fn refresh_sources(&self) -> impl Iterator<Item = RequestSource<'_>> {
+        let news = &self.prefs.news;
+        let paper = self.prefs.paper.visible();
+        let feeds = self.news.sections().filter_map(move |i| {
             let config = self
                 .web
                 .archive
                 .feeds
-                .get(&index)
-                .and_then(|feed| feed.config.clone());
-            if self.news.sources[index].is_some() && config.is_none() {
-                continue;
-            }
-            batch.pending.push_back((
-                self.news.section_name(index).to_owned(),
-                self.news_topic(index, config),
-            ));
+                .get(&i)
+                .and_then(|feed| feed.config.as_ref());
+            (paper && (self.news.sources[i].is_none() || config.is_some()))
+                .then_some(RequestSource::Feed(i, config))
+        });
+        feeds
+            .chain((paper && news.scores).then_some(RequestSource::Club(news.club)))
+            .chain((paper && news.markets).then_some(RequestSource::Currency(news.currency)))
+            .chain(
+                (self.prefs.calendar.visible() && self.prefs.holidays && news.public_holidays)
+                    .then_some(RequestSource::BankHolidays),
+            )
+    }
+
+    fn refresh_public(&mut self) {
+        if self.web.batch.is_some() || self.panel != Panel::Refresh {
+            return;
         }
-        batch.pending.extend([
-            ("Chelsea results".into(), Topic::Scores),
-            ("Markets".into(), Topic::Markets),
-            ("Holidays".into(), Topic::Holidays),
-        ]);
+        let mut batch = Batch::new(false, self.prefs.news.images);
+        for source in self.refresh_sources() {
+            batch.pending.push_back(match source {
+                RequestSource::Feed(i, config) => (
+                    self.news.section_name(i).to_owned(),
+                    self.news_topic(i, config.cloned()),
+                ),
+                RequestSource::Club(id) => ("Football results".into(), Topic::Scores(id)),
+                RequestSource::Currency(index) => ("Markets".into(), Topic::Markets(index)),
+                RequestSource::BankHolidays => ("Holidays".into(), Topic::Holidays),
+            });
+        }
+        if batch.pending.is_empty() {
+            return;
+        }
+        self.cancel_edition();
         batch.launch();
         self.web.batch = Some(batch);
         self.open(Panel::Closed);
@@ -414,6 +483,7 @@ impl Widgets {
                     continue;
                 }
                 if batch.single {
+                    self.news.hidden[*index] = false;
                     let mode = if self.web.read_only {
                         " for this session"
                     } else {
@@ -446,9 +516,9 @@ impl Widgets {
             self.web.archive.front = now();
             self.news.status = format!("Updated {}", local_time_label(self.web.archive.front));
             if self.web.read_only {
-                "News, results, holidays and markets refreshed for this session".to_owned()
+                "Selected sources refreshed for this session".to_owned()
             } else {
-                "News, results, holidays and markets refreshed".to_owned()
+                "Selected sources refreshed".to_owned()
             }
         } else if !batch.failed.is_empty() {
             let names = batch.failed.join(", ");
@@ -490,6 +560,133 @@ mod tests {
             stories: vec![entry],
             at: 1_782_765_000,
         }
+    }
+
+    #[test]
+    fn leading_section_survives_reload_and_hidden_or_stale_slots_cannot_take_over() {
+        let mut app = Widgets::default();
+        app.publish(Data::News(0, section(false)), true);
+        app.publish(Data::News(4, section(true)), true);
+        app.command("wd:news:sources");
+        app.command("wd:news:lead:4");
+        assert_eq!(app.news.visible(), [(4, 0), (0, 0)]);
+        let mut view = View::new(800., 600., (-1., -1.), false);
+        view.collect_access = true;
+        app.draw(&mut view, &Default::default(), &Default::default(), &[]);
+        assert!(view.checked["wd:news:lead:4"]);
+        let hit = |id: &str| view.hits.iter().find(|h| h.action == id).unwrap().rect;
+        let pin = hit("wd:news:lead:4");
+        assert!(pin.x + pin.width < hit("wd:news:visible:4").x);
+        let mut saved = app.take_news_save().unwrap();
+        let mut restored = Widgets::default();
+        restored.restore_news(&saved);
+        assert_eq!(restored.news.visible(), [(4, 0), (0, 0)]);
+        restored.command("wd:news:sources");
+        restored.command("wd:news:lead:4");
+        assert_eq!(restored.news.visible(), [(0, 0), (4, 0)]);
+        restored.command("wd:news:lead:4");
+        restored.command("wd:news:visible:4");
+        restored.command("wd:news:lead:4");
+        assert_eq!(restored.news.lead, None);
+        assert_eq!(restored.news.visible(), [(0, 0)]);
+        saved["lead"] = usize::MAX.into();
+        restored.restore_news(&saved);
+        assert_eq!(restored.news.lead, None);
+    }
+
+    #[test]
+    fn custom_only_refresh_skips_hidden_publishers_and_services_across_restore() {
+        let mut w = Widgets::default();
+        w.publish(Data::News(0, section(false)), true);
+        w.publish(Data::News(4, section(true)), true);
+        w.command("wd:news:UK");
+        w.command("wd:news:sources");
+        for index in 0..LOCAL {
+            w.command(&format!("wd:news:visible:{index}"));
+        }
+        assert_eq!(w.news.section, None);
+        assert_eq!(w.news.visible(), [(4, 0)]);
+        w.command("wd:news:UK");
+        assert_eq!(w.news.section, None);
+        w.command("wd:settings:paper");
+        for id in ["markets", "scores", "publicHolidays"] {
+            w.command(&format!("wd:option:{id}"));
+        }
+        let mut restored = Widgets::default();
+        restored.restore(&w.save());
+        restored.restore_news(&w.take_news_save().unwrap());
+        assert_eq!(restored.news.visible(), [(4, 0)]);
+        assert!(matches!(
+            restored.refresh_sources().collect::<Vec<_>>().as_slice(),
+            [RequestSource::Feed(4, Some(_))]
+        ));
+        restored.command("wd:news:sources");
+        restored.command("wd:news:visible:4");
+        restored.command("wd:news:refresh");
+        assert_eq!(restored.refresh_sources().count(), 0);
+        let mut view = View::new(1080., 720., (-1., -1.), false);
+        restored.draw(&mut view, &Default::default(), &Default::default(), &[]);
+        assert!(!view.hits.iter().any(|h| h.action == "wd:news:refreshNow"));
+        assert!(view.hits.iter().any(|h| h.action == "wd:news:sources"));
+        restored.command("wd:news:sources");
+        restored.command("wd:news:visible:0");
+        assert_eq!(restored.news.visible(), [(0, 0)]);
+        assert!(!restored.news_busy());
+    }
+
+    #[test]
+    fn club_and_currency_changes_cancel_stale_results_and_persist_only_valid_choices() {
+        let mut w = Widgets::default();
+        w.command("wd:settings:paper");
+        w.command("wd:news:club");
+        for invalid in [
+            "0",
+            "1000000",
+            "https://example.org/football/team/_/id/123/club",
+            "https://www.espn.com/football/team/_/id/4?a_token=hidden",
+        ] {
+            assert!(w.replace_field("wd:input", invalid));
+            w.command("wd:submit");
+            assert!(w.panel == Panel::Club);
+            assert_eq!(w.prefs.news.club, CHELSEA);
+        }
+        assert!(w.replace_field(
+            "wd:input",
+            "https://www.espn.co.uk/football/team/_/id/123/club"
+        ));
+        w.web.batch = Some(Batch::new(false, false));
+        w.command("wd:submit");
+        assert_eq!(w.poll_news().unwrap().0, CANCELLED);
+        w.command("wd:option:currency:2");
+        w.command("wd:option:currency:200");
+        let mut next = Widgets::default();
+        next.restore(&w.save());
+        assert!(
+            next.refresh_sources()
+                .any(|s| matches!(s, RequestSource::Club(123)))
+        );
+        assert!(
+            next.refresh_sources()
+                .any(|s| matches!(s, RequestSource::Currency(2)))
+        );
+        let mut data = serde_json::json!({});
+        for (id, _) in ASSETS {
+            data[id] =
+                serde_json::json!({"eur": 12.45, "eur_24h_change": 0, "last_updated_at": 1234});
+        }
+        assert!(quotes(&data, 0).is_none());
+        next.publish(Data::Markets(quotes(&data, 2).unwrap()), true);
+        let saved = next.take_news_save().unwrap();
+        let mut wrong_currency = Widgets::default();
+        wrong_currency.restore_news(&saved);
+        assert!(wrong_currency.news.quotes.is_empty());
+        w.restore_news(&saved);
+        assert_eq!(w.news.quotes[0].value, "€12.45");
+        w.command("wd:remove:calendar");
+        assert!(
+            !w.refresh_sources()
+                .any(|s| matches!(s, RequestSource::BankHolidays))
+        );
     }
 
     #[test]
@@ -734,6 +931,59 @@ mod tests {
     }
 
     #[test]
+    fn disabling_photos_during_refresh_keeps_headlines_other_data_and_cached_images() {
+        let mut widgets = Widgets::default();
+        let mut prior = section(false);
+        prior.stories[0].remote_photo = true;
+        widgets.publish(Data::News(0, prior), false);
+        let mut updated = section(false);
+        updated.stories[0].title = "New headline".into();
+        updated.stories[0].photo = None;
+        let mut holidays = Holidays::default();
+        holidays[0].insert("2026-12-25".into(), "Christmas Day".into());
+        let mut batch = Batch::new(false, true);
+        batch.results.push(Data::News(0, updated));
+        batch.results.push(Data::Holidays(holidays));
+
+        // Hold the worker at the picture step until the actual setting changes.
+        let (resume, paused) = std::sync::mpsc::channel();
+        let cancel = batch.ticket();
+        let ticket = Arc::clone(&cancel);
+        batch.workers.push(Worker {
+            label: "Technology".into(),
+            index: Some(3),
+            cancel,
+            task: thread::spawn(move || {
+                paused.recv().unwrap();
+                assert!(!ticket.feed.load(Ordering::Acquire));
+                let mut news = section(false);
+                if ticket.photos.load(Ordering::Acquire) {
+                    news.stories[0].photo = None;
+                }
+                Ok(Data::News(3, news))
+            }),
+        });
+        widgets.web.batch = Some(batch);
+        widgets.command("wd:settings:paper");
+        widgets.command("wd:option:images");
+        assert!(!widgets.prefs.news.images);
+        let batch = widgets.web.batch.as_ref().unwrap();
+        assert!(!batch.cancelled);
+        assert!(batch.ticket().photos.load(Ordering::Acquire));
+        resume.send(()).unwrap();
+        while !batch.workers[0].task.is_finished() {
+            thread::yield_now();
+        }
+        let (notice, _) = widgets.poll_news().unwrap();
+        assert!(notice.contains("refreshed"));
+        assert_eq!(widgets.news.stories[0][0].title, "New headline");
+        assert!(widgets.news.stories[0][0].photo.is_some());
+        assert!(widgets.news.stories[3][0].photo.is_none());
+        assert_eq!(widgets.holiday_dates[0]["2026-12-25"], "Christmas Day");
+        assert!(widgets.take_news_save().is_some());
+    }
+
+    #[test]
     fn removing_a_feed_stops_only_its_own_active_ticket() {
         let mut widgets = Widgets::default();
         let mut batch = Batch::new(false, true);
@@ -748,8 +998,10 @@ mod tests {
         widgets.web.batch = Some(batch);
         widgets.web.remove(LOCAL);
         let batch = widgets.web.batch.as_ref().unwrap();
-        assert!(!batch.workers[0].cancel.load(Ordering::Acquire));
-        assert!(batch.workers[1].cancel.load(Ordering::Acquire));
+        assert!(!batch.workers[0].cancel.feed.load(Ordering::Acquire));
+        assert!(!batch.workers[0].cancel.photos.load(Ordering::Acquire));
+        assert!(batch.workers[1].cancel.feed.load(Ordering::Acquire));
+        assert!(batch.workers[1].cancel.photos.load(Ordering::Acquire));
         assert!(batch.ignored[LOCAL]);
     }
 

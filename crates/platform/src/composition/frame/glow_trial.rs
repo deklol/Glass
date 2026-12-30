@@ -11,7 +11,10 @@ use windows::{
 };
 
 // Read the blue channel on a transparent background at the edge and 6 px inward.
-fn sample(frame: &Direct3D11CaptureFrame) -> Result<(u8, u8)> {
+fn sample(
+    frame: &Direct3D11CaptureFrame,
+    staging: &mut Option<ID3D11Texture2D>,
+) -> Result<(u8, u8)> {
     let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
     // SAFETY: Keep the frame alive while copying its own BGRA texture. Map only
     // a CPU-readable staging copy and read two in-bounds bytes before Unmap.
@@ -22,19 +25,22 @@ fn sample(frame: &Direct3D11CaptureFrame) -> Result<(u8, u8)> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         source.GetDesc(&mut desc);
         assert_eq!((desc.Width, desc.Height), (216, 44));
-        desc.Usage = D3D11_USAGE_STAGING;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-        desc.BindFlags = 0;
-        desc.MiscFlags = 0;
-        let mut copy = None;
-        device.CreateTexture2D(&desc, None, Some(&mut copy))?;
-        let copy = copy.unwrap();
-        context.CopyResource(&copy, &source);
+        // The private pool has one fixed format and size throughout the trial.
+        // Keep texture allocation off the timed path after the first readback.
+        if staging.is_none() {
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            desc.BindFlags = 0;
+            desc.MiscFlags = 0;
+            device.CreateTexture2D(&desc, None, Some(staging))?;
+        }
+        let copy = staging.as_ref().expect("created staging texture");
+        context.CopyResource(copy, &source);
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-        context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+        context.Map(copy, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
         let pixel = map.pData.cast::<u8>().add(108 * 4);
         let result = (*pixel, *pixel.add(6 * map.RowPitch as usize));
-        context.Unmap(&copy, 0);
+        context.Unmap(copy, 0);
         Ok(result)
     }
 }
@@ -95,7 +101,9 @@ fn check_envelope(renderer: &Renderer, intensity: f32) -> Result<()> {
         let guard: ID3D11Multithread = d3d.GetImmediateContext()?.cast()?;
         let _ = guard.SetMultithreadProtected(true);
     }
-    let pool = Direct3D11CaptureFramePool::Create(
+    // The compositor's dispatcher also drives the visual under test. Deliver the
+    // capture on its own worker so measuring it cannot starve that dispatcher.
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
         &device,
         DirectXPixelFormat::B8G8R8A8UIntNormalized,
         2,
@@ -107,7 +115,9 @@ fn check_envelope(renderer: &Renderer, intensity: f32) -> Result<()> {
     let mut feed = crate::sources::test_envelope();
     let start = Instant::now();
     let mut tick = 0;
-    let mut frames = Vec::new();
+    let mut frames = Vec::with_capacity(3300);
+    let mut staging = None;
+    let mut readbacks = Vec::with_capacity(1600);
     let mut pixels = (0, 0);
     let mut dropped_at = None;
     while start.elapsed() < Duration::from_millis(6500) {
@@ -151,14 +161,20 @@ fn check_envelope(renderer: &Renderer, intensity: f32) -> Result<()> {
             }
             tick += 10;
         }
-        match pool.TryGetNextFrame() {
-            Ok(frame) => {
-                pixels = sample(&frame)?;
-                frame.Close()?;
+        // Drain at most the two pool slots. Keep every observation, including
+        // late frames, and use wall time for the original response deadlines.
+        for _ in 0..2 {
+            match pool.TryGetNextFrame() {
+                Ok(frame) => {
+                    pixels = sample(&frame, &mut staging)?;
+                    let received = start.elapsed().as_millis() as usize;
+                    readbacks.push(received);
+                    frames.push((received, pixels));
+                    frame.Close()?;
+                }
+                Err(e) if e.code() == windows::Win32::Foundation::S_OK => break,
+                Err(e) => return Err(e),
             }
-            // A null frame is normal between compositor updates.
-            Err(e) if e.code() == windows::Win32::Foundation::S_OK => {}
-            Err(e) => return Err(e),
         }
         frames.push((start.elapsed().as_millis() as usize, pixels));
         std::thread::sleep(Duration::from_millis(2));
@@ -186,7 +202,12 @@ fn check_envelope(renderer: &Renderer, intensity: f32) -> Result<()> {
     eprintln!("Steady edge and inner light {baseline:?}");
     for hit in [400, 800, 1470, 2040, 2430] {
         let peak = range(hit, hit + 120).max().unwrap();
-        assert!(peak.0 > baseline.0 * 2 && peak.1 > baseline.1 * 2);
+        assert!(
+            peak.0 > baseline.0 * 2 && peak.1 > baseline.1 * 2,
+            "hit {hit} ms, peak {peak:?}, baseline {baseline:?}, received frames {:?}",
+            &readbacks[readbacks.partition_point(|&t| t < hit)
+                ..readbacks.partition_point(|&t| t < hit + 120)]
+        );
         let first = frames
             .iter()
             .find(|(t, p)| *t >= hit && p.0 > baseline.0 * 2)

@@ -39,17 +39,24 @@ fn content_height(id: &str, drives: usize, width: f32) -> f32 {
         "network" => 194.,
         "disk" => DRIVE_ROW * drives.max(1) as f32,
         "wallpaper" => walls::height(width - 36. - 2. * PADDING),
-        "weather" => 186.,
         "ai" => 148.,
         "github" => 170. + (width - 36. - 2. * PADDING + 3.) * 7. / 18.,
         _ => 72.,
     }
 }
 
+fn body_height(d: &Desktop, id: &str, width: f32) -> f32 {
+    if id == "weather" {
+        d.insights.weather_height(width - 36. - 2. * PADDING)
+    } else {
+        content_height(id, d.stats.drives.len(), width)
+    }
+}
+
 pub(super) fn size(d: &Desktop) -> (f32, f32) {
     let id = id(d);
-    let width = 370.;
-    let body = content_height(id, d.stats.drives.len(), super::page_width(d, width));
+    let width = if id == "weather" { 408. } else { 370. };
+    let body = body_height(d, id, super::page_width(d, width));
     let stamp = if sampled(id) { 34. } else { 0. };
     (width, TOP + PADDING * 2. + body + stamp + FOOT)
 }
@@ -67,8 +74,14 @@ pub(super) fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
     };
     let outer = v.current_clip();
     v.clip(Some(outer.map_or(r, |clip| clip.intersection(r))));
+    let controls = if sampled(id) {
+        super::task_manager_button(v, body.at(body.width - 70., 19., 32., 32.));
+        82.
+    } else {
+        44.
+    };
     v.text(
-        body.at(0., 16., body.width - 44., 38.),
+        body.at(0., 16., body.width - controls, 38.),
         title(id),
         19.,
         v.ink,
@@ -79,7 +92,7 @@ pub(super) fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
         '\u{e713}',
         settings,
     );
-    let height = content_height(id, d.stats.drives.len(), r.width);
+    let height = body_height(d, id, r.width);
     let card = body.at(0., TOP, body.width, height + PADDING * 2.);
     v.rect(card, 15., v.ink, 0.055);
     let mut area = card.inset(PADDING);
@@ -148,10 +161,12 @@ pub(super) fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
                 .enumerate()
             {
                 let y = i as f32 * 100.;
-                let rate = d
-                    .stats
-                    .network
-                    .map(|(down, up)| bar::rate(if i == 0 { down } else { up }));
+                let rate = d.stats.network.map(|(down, up)| {
+                    bar::network_rate(
+                        if i == 0 { down } else { up },
+                        d.cfg.text("networkUnit") == "Bits/s",
+                    )
+                });
                 v.icon(area.at(0., y, 18., 24.), arrow, 14., v.accent_text());
                 let label = format!("{direction} · {}", rate.as_deref().unwrap_or("—"));
                 v.text(area.at(24., y, w - 24., 24.), label, 14., v.ink, true);

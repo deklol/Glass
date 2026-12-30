@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use sketch::{Picture, Sketch};
 use std::{
     collections::BTreeMap,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const TABS: [(&str, &str); 3] = [
@@ -149,7 +149,40 @@ struct Timer {
     started: Option<Instant>,
 }
 
+// Elapsed time within a session uses Instant. Wall time is only for the
+// interval between a saved checkpoint and the next launch.
+fn wall_millis() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_millis()
+        .try_into()
+        .ok()
+}
+
 impl Timer {
+    fn checkpoint(&self, now: u64) -> Value {
+        json!({"length":self.length.as_millis(), "left":self.left().as_millis(),
+            "running":self.started.is_some(),"saved":now})
+    }
+
+    fn restore(saved: &Value, now: u64) -> Option<Self> {
+        let length = saved["length"].as_u64()?;
+        let left = saved["left"].as_u64()?;
+        let running = saved["running"].as_bool()?;
+        let at = saved["saved"].as_u64()?;
+        if length == 0 || length > 7 * 24 * 60 * 60 * 1000 || left > length {
+            return None;
+        }
+        let elapsed = if running { now.saturating_sub(at) } else { 0 };
+        let remaining = left.checked_sub(elapsed)?;
+        (remaining > 0).then(|| Self {
+            length: Duration::from_millis(length),
+            remaining: Duration::from_millis(remaining),
+            started: running.then(Instant::now),
+        })
+    }
+
     fn left(&self) -> Duration {
         self.started.map_or(self.remaining, |start| {
             self.remaining.saturating_sub(start.elapsed())
@@ -170,10 +203,45 @@ struct Notice {
 }
 
 #[derive(Default)]
+struct Stopwatch {
+    elapsed: Duration,
+    started: Option<Instant>,
+    split: Option<Duration>,
+    last_tenth: u64,
+}
+
+impl Stopwatch {
+    fn elapsed(&self, now: Instant) -> Duration {
+        self.elapsed
+            + self
+                .started
+                .map_or(Duration::ZERO, |start| now.saturating_duration_since(start))
+    }
+
+    fn toggle(&mut self, now: Instant) {
+        self.elapsed = self.elapsed(now);
+        self.started = self.started.is_none().then_some(now);
+    }
+
+    fn label(time: Duration) -> String {
+        let s = time.as_secs();
+        format!(
+            "{:02}:{:02}:{:02}.{}",
+            s / 3600,
+            s / 60 % 60,
+            s % 60,
+            time.subsec_millis() / 100
+        )
+    }
+}
+
+#[derive(Default)]
 pub struct Home {
     pub seek_preview: Option<u32>,
     pub local_audio: bool,
     timer: Option<Timer>,
+    watch: Stopwatch,
+    show_watch: bool,
     focus: bool,
     tab: usize,
     field: Field,
@@ -182,6 +250,8 @@ pub struct Home {
     notes: Vec<Notice>,
     next_notice: usize,
     month: Option<Date>,
+    calendar_area: Option<(Rect, Date)>,
+    wheel_months: f32,
     day: Option<Date>,
     agenda: BTreeMap<String, Vec<String>>,
     clips: Vec<Clip>,
@@ -197,17 +267,47 @@ pub struct Home {
 
 impl Home {
     pub fn reset_scroll(&mut self) {
+        self.calendar_area = None;
+        self.wheel_months = 0.;
         self.list = Scroll::default();
         self.detail = Scroll::default();
     }
 
     pub fn scroll(&mut self, delta: f32, x: f32, y: f32) -> bool {
+        if let Some((area, today)) = self.calendar_area
+            && area.contains(x, y)
+            && delta.is_finite()
+            && !self.typing()
+        {
+            self.wheel_months -= delta.clamp(-12., 12.);
+            let step = self.wheel_months.trunc() as i32;
+            if step != 0 {
+                self.month = Some(self.month.unwrap_or(today).shift(step));
+                self.wheel_months -= step as f32;
+            }
+            return true;
+        }
+        self.wheel_months = 0.;
         self.list.wheel(delta, x, y) || self.detail.wheel(delta, x, y)
     }
 
-    // Only tasks persist here. The desktop calendar owns the shared agenda.
+    // The desktop calendar owns the shared agenda. Timer persistence is opt-in.
     pub fn save(&self) -> Value {
         json!({"todo": self.tasks})
+    }
+
+    pub(crate) fn save_timer(&self, home: &mut Value) {
+        if let Some(timer) = &self.timer
+            && let Some(now) = wall_millis()
+        {
+            home["countdown"] = timer.checkpoint(now);
+        }
+    }
+
+    pub(crate) fn restore_timer(&mut self, home: &Value) {
+        self.timer = home
+            .get("countdown")
+            .and_then(|saved| Timer::restore(saved, wall_millis()?));
     }
 
     pub fn restore(&mut self, value: &Value) {
@@ -268,6 +368,15 @@ impl Home {
         self.timer.is_some()
     }
 
+    pub(crate) fn watch_running(&self) -> bool {
+        self.show_watch && self.watch.started.is_some()
+    }
+
+    pub(crate) fn watch_tick(&mut self, now: Instant) -> bool {
+        let tenth = (self.watch.elapsed(now).as_millis() / 100) as u64;
+        std::mem::replace(&mut self.watch.last_tenth, tenth) != tenth
+    }
+
     pub fn timer(&self) -> Option<(String, f32, bool)> {
         let timer = self.timer.as_ref()?;
         let left = timer.left();
@@ -281,6 +390,7 @@ impl Home {
     }
 
     fn start(&mut self, minutes: u32) {
+        self.show_watch = false;
         let length = Duration::from_secs(u64::from(minutes.clamp(1, 999)) * 60);
         self.timer = Some(Timer {
             length,
@@ -410,6 +520,22 @@ impl Home {
             "blur" => self.edit(Field::None),
             "minutes" => self.edit(Field::Minutes(arg.parse().unwrap_or(25))),
             "timer" => self.start(arg.parse().unwrap_or(25)),
+            "clockMode" => {
+                self.show_watch = !self.show_watch;
+                self.edit(Field::None);
+            }
+            "watch" => self.watch.toggle(Instant::now()),
+            "split" if self.watch.started.is_some() => {
+                self.watch.split = Some(self.watch.elapsed(Instant::now()))
+            }
+            "resetWatch" if self.watch.started.is_none() => self.watch = Stopwatch::default(),
+            "extendTimer" => {
+                if let Some(timer) = &mut self.timer {
+                    let extra = Duration::from_secs(300);
+                    timer.length += extra;
+                    timer.remaining += extra;
+                }
+            }
             "pause" => {
                 if let Some(timer) = &mut self.timer {
                     timer.pause_or_resume();
@@ -531,41 +657,17 @@ fn timecode(seconds: u32) -> String {
 }
 
 fn timeline(v: &mut View, area: Rect, position: u32, duration: u32, seekable: bool) {
-    if duration == 0 {
+    use super::player::{PROGRESS_FILL, PROGRESS_INK};
+    let rail = area.at(0., area.height / 2. - 2., area.width, 4.);
+    let Some(progress) = super::player::progress_rail(v, rail, position, duration) else {
         return;
-    }
-    let position = position.min(duration);
-    let width = area.width;
-    if width <= 0. {
-        return;
-    }
-    let rail = area.at(0., area.height / 2. - 2., width, 4.);
-    let progress = width * (position as f32 / duration as f32);
-    v.rect(rail, 2., v.ink, 0.15);
-    v.rect(
-        Rect {
-            width: progress,
-            ..rail
-        },
-        2.,
-        v.accent_text(),
-        1.,
-    );
+    };
     if seekable {
         let thumb = rail.at(progress - 7.5, -5.5, 15., 15.);
-        v.rect(thumb, 7.5, v.ink, 1.);
-        v.rect(thumb.inset(3.), 4.5, v.accent, 1.);
+        v.rect(thumb, 7.5, PROGRESS_FILL, 1.);
+        v.outline(thumb.inset(0.5), 7., PROGRESS_INK, 0.38, 1.);
         v.hit(area, "seek");
     }
-}
-
-// Session metadata is external. Keep both clipped labels single-line and bounded.
-fn media_label(value: &str) -> String {
-    value
-        .chars()
-        .take(128)
-        .filter(|c| !c.is_control())
-        .collect()
 }
 
 pub(super) fn tab_strip<'a>(
@@ -655,13 +757,7 @@ impl Home {
         let (title, artist) = super::player::metadata(track);
         let text_width = folder - x - 8.;
         v.media_title(r.at(x, 10., text_width, 21.), title, 14.5);
-        v.text(
-            r.at(x, 31., text_width, 18.),
-            media_label(artist),
-            12.5,
-            v.dim,
-            false,
-        );
+        v.scrolling_text(r.at(x, 31., text_width, 18.), artist, 12.5, v.dim, false);
 
         if track.volume_only() {
             return cover;
@@ -696,36 +792,14 @@ impl Home {
                 false,
             );
         }
-        for (index, (action, glyph, size, enabled)) in
-            super::player::transport(track).into_iter().enumerate()
-        {
-            let button = r.at(left + index as f32 * 48., y, 32., 32.);
-            if !enabled {
-                v.icon(
-                    button,
-                    glyph,
-                    size,
-                    glass_ui::style::mix(v.base, v.dim, 0.55),
-                );
-                continue;
-            }
-            let face = v.button_face(button, action, false);
-            let ink = if action == "play" {
-                let hover = v.fade("media-play", v.over(button));
-                super::player::play_face(
-                    v,
-                    face,
-                    track,
-                    self.seek_preview,
-                    settings.enabled("mediaProgress"),
-                    hover,
-                )
-            } else {
-                v.ink
-            };
-            v.icon(face, glyph, size * face.height / button.height, ink);
-            v.button_hit(button, action, 16.);
-        }
+        super::player::transport_row(
+            v,
+            r.at(left, y, 32., 32.),
+            48.,
+            track,
+            self.seek_preview,
+            settings.enabled("mediaProgress"),
+        );
         cover
     }
 
@@ -769,17 +843,50 @@ impl Home {
         if let Some(tab) = self.active_tab(settings) {
             height += 49. + self.tab_height(tab).min(180.);
         }
-        if settings.enabled("calendar")
-            && let Some(today) = Date::new(now.year, now.month, now.day)
-        {
+        if settings.enabled("calendar") {
+            height += self.month_height(settings, now);
+        }
+        height
+    }
+
+    fn month_height(&self, settings: &Settings, now: &LocalTime) -> f32 {
+        if let Some(today) = Date::new(now.year, now.month, now.day) {
             let rows = self.weeks(today, settings.enabled("monday"));
             let events = self
                 .agenda
                 .get(&self.day.unwrap_or(today).key())
                 .map_or(1, |v| v.len().max(1));
-            height += 95. + rows as f32 * 29. + events as f32 * 34. + 36.;
+            95. + rows as f32 * 29. + events as f32 * 34. + 36.
+        } else {
+            0.
         }
-        height
+    }
+
+    pub(super) fn calendar_height(&self, settings: &Settings, now: &LocalTime) -> f32 {
+        36. + 36. + self.month_height(settings, now)
+    }
+
+    pub(super) fn calendar_panel(
+        &mut self,
+        v: &mut View,
+        r: Rect,
+        settings: &Settings,
+        now: &LocalTime,
+    ) -> f32 {
+        let body = r.inset(18.);
+        let w = body.width;
+        let today = Date::new(now.year, now.month, now.day);
+        let title = today.map_or_else(
+            || "Calendar".to_owned(),
+            |day| format!("{}, {} {}", DAYS[day.weekday()], day.day, day.month_name()),
+        );
+        v.text(body.at(0., 0., w - 84., 36.), title, 17., v.ink, true);
+        v.tool(body.at(w - 70., 2., 32., 32.), '\u{e80f}', "home");
+        v.tool(body.at(w - 32., 2., 32., 32.), '\u{e711}', "close");
+        self.calendar_area = None;
+        72. + today.map_or(0., |day| {
+            self.month_view(v, body.at(0., 36., w, 0.), settings, day)
+        })
     }
 
     pub fn draw(
@@ -873,34 +980,118 @@ impl Home {
                 glass_platform::guardian::supervised_desktop(),
             );
         }
+        self.calendar_area = None;
         if settings.enabled("calendar")
             && let Some(today) = today
         {
-            let desktop = settings.extra("desktops");
-            let region = desktop
-                .and_then(|d| d["region"].as_u64())
-                .unwrap_or(0)
-                .min(2);
-            y += self.calendar(
-                v,
-                body.at(0., y, w, 0.),
-                today,
-                settings.enabled("monday"),
-                desktop
-                    .and_then(|d| d["holidays"].as_bool())
-                    .unwrap_or(true)
-                    .then_some(region as u8),
-            );
+            y += self.month_view(v, body.at(0., y, w, 0.), settings, today);
         }
         y + 36.
+    }
+
+    fn month_view(&mut self, v: &mut View, body: Rect, settings: &Settings, today: Date) -> f32 {
+        let area = body.at(
+            0.,
+            24.,
+            body.width,
+            65. + self.weeks(today, settings.enabled("monday")) as f32 * 29.,
+        );
+        self.calendar_area = Some((
+            v.current_clip()
+                .map_or(area, |clip| clip.intersection(area)),
+            today,
+        ));
+        let desktop = settings.extra("desktops");
+        let region = desktop
+            .and_then(|d| d["region"].as_u64())
+            .unwrap_or(0)
+            .min(2);
+        self.calendar(
+            v,
+            body,
+            today,
+            settings.enabled("monday"),
+            desktop
+                .and_then(|d| d["holidays"].as_bool())
+                .unwrap_or(true)
+                .then_some(region as u8),
+        )
     }
 
     fn timer_card(&self, v: &mut View, r: Rect, minutes: u32) {
         let w = r.width;
         v.rect(r, 15., v.ink, 0.05);
-        v.icon(r.at(10., 10., 26., 32.), '\u{e916}', 17., v.ink);
+        if v.collect_access {
+            v.labels.insert(
+                "home:clockMode".into(),
+                if self.show_watch {
+                    "Show timer"
+                } else {
+                    "Show stopwatch"
+                }
+                .into(),
+            );
+        }
+        v.tool(
+            r.at(5., 10., 32., 32.),
+            if self.show_watch {
+                '\u{e916}'
+            } else {
+                '\u{e94a}'
+            },
+            "home:clockMode",
+        );
+        if self.show_watch {
+            let running = self.watch.started.is_some();
+            let label = if running {
+                "Pause"
+            } else if self.watch.elapsed.is_zero() {
+                "Start"
+            } else {
+                "Resume"
+            };
+            v.text(
+                r.at(
+                    46.,
+                    if self.watch.split.is_some() { 2. } else { 10. },
+                    w - 220.,
+                    32.,
+                ),
+                Stopwatch::label(self.watch.elapsed(Instant::now())),
+                17.,
+                v.ink,
+                true,
+            );
+            if let Some(split) = self.watch.split {
+                v.text(
+                    r.at(46., 29., w - 220., 18.),
+                    format!("Split  {}", Stopwatch::label(split)),
+                    11.,
+                    v.dim,
+                    false,
+                );
+            }
+            if running {
+                v.button(r.at(w - 164., 10., 72., 32.), "Split", "home:split", false);
+            } else if !self.watch.elapsed.is_zero() {
+                v.button(
+                    r.at(w - 164., 10., 72., 32.),
+                    "Reset",
+                    "home:resetWatch",
+                    false,
+                );
+            }
+            v.button(r.at(w - 84., 10., 74., 32.), label, "home:watch", true);
+            return;
+        }
         if let Some((text, _, paused)) = self.timer() {
-            v.text(r.at(46., 0., w - 140., 52.), text, 14., v.ink, true);
+            v.text(r.at(46., 0., w - 214., 52.), text, 14., v.ink, true);
+            v.button(
+                r.at(w - 158., 10., 70., 32.),
+                "+5 min",
+                "home:extendTimer",
+                false,
+            );
             v.tool(
                 r.at(w - 80., 10., 32., 32.),
                 if paused { '\u{e768}' } else { '\u{e769}' },
@@ -1414,6 +1605,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn countdown_resume_subtracts_only_running_time_and_never_adds_time() {
+        let mut saved = json!({"length":60000,"left":45000,"running":true,"saved":10000});
+        let resumed = Timer::restore(&saved, 15000).unwrap();
+        assert_eq!(resumed.remaining, Duration::from_secs(40));
+        assert!(resumed.started.is_some());
+        assert!(Timer::restore(&saved, 55000).is_none());
+        assert!(Timer::restore(&saved, u64::MAX).is_none());
+        assert_eq!(
+            Timer::restore(&saved, 1).unwrap().remaining,
+            Duration::from_secs(45)
+        );
+        saved["running"] = json!(false);
+        let paused = Timer::restore(&saved, 9999999).unwrap();
+        assert_eq!(paused.left(), Duration::from_secs(45));
+        assert!(paused.started.is_none());
+        assert_eq!(paused.checkpoint(10000), saved);
+        saved["left"] = json!(61000);
+        assert!(Timer::restore(&saved, 10000).is_none());
+        assert!(Timer::restore(&Value::Null, 10000).is_none());
+        let mut home = Home::default();
+        home.command("home:timer:25");
+        assert!(home.save().get("countdown").is_none());
+        let mut stored = home.save();
+        home.save_timer(&mut stored);
+        let mut restored = Home::default();
+        restored.restore_timer(&stored);
+        assert!(restored.has_timer());
+        restored.command("home:stop");
+        let mut cleared = restored.save();
+        restored.save_timer(&mut cleared);
+        assert!(cleared.get("countdown").is_none());
+    }
+
+    #[test]
+    fn stopwatch_keeps_elapsed_time_across_pauses_and_focus_extensions() {
+        let mut home = Home::default();
+        let start = Instant::now();
+        home.command("home:timer:25");
+        home.command("home:clockMode");
+        home.watch.toggle(start);
+        home.command("home:resetWatch");
+        assert!(home.watch_running());
+        assert!(!home.watch_tick(start + Duration::from_millis(73)));
+        assert!(home.watch_tick(start + Duration::from_millis(101)));
+        assert!(!home.watch_tick(start + Duration::from_millis(179)));
+        home.watch.toggle(start + Duration::from_millis(1270));
+        home.command("home:extendTimer");
+        let timer = home.timer.as_ref().unwrap();
+        assert_eq!(timer.length, Duration::from_secs(1800));
+        assert_eq!(timer.remaining, timer.length);
+        let resume = start + Duration::from_secs(60);
+        home.watch.toggle(resume);
+        home.watch.toggle(resume + Duration::from_millis(860));
+        assert_eq!(Stopwatch::label(home.watch.elapsed), "00:00:02.1");
+        home.command("home:resetWatch");
+        assert!(home.watch.elapsed.is_zero());
+        assert!(home.timer.is_some());
+    }
+
+    #[test]
     fn stash_only_offers_wallpaper_samples_in_preview() {
         for desktop in [false, true] {
             let rect = Rect::new(0., 0., 420., 180.);
@@ -1487,6 +1738,24 @@ mod tests {
             home.key(c);
         }
         home.key('\r');
+    }
+
+    #[test]
+    fn seek_progress_and_thumb_match_the_white_play_button() {
+        use glass_ui::view::Paint;
+        for base in [0x161619, 0xf7f7f7] {
+            let mut v = View::new(240., 30., (-1., -1.), false);
+            v.base = base;
+            v.accent = 0xffcc00;
+            timeline(&mut v, Rect::new(10., 0., 200., 30.), 25, 100, true);
+            let items = &v.layers[0].items;
+            for rect in [Rect::new(10., 13., 50., 4.), Rect::new(52.5, 7.5, 15., 15.)] {
+                assert!(
+                    items.iter().any(|item| item.rect == rect
+                        && matches!(item.paint, Paint::Fill(_, 0xffffff, 1.)))
+                );
+            }
+        }
     }
 
     #[test]
@@ -1590,8 +1859,24 @@ mod tests {
             view.layers[0]
                 .items
                 .iter()
-                .any(|item| { matches!(item.paint, Paint::Fill(16., rgb, 1.) if rgb == view.ink) })
+                .any(|item| matches!(item.paint, Paint::Fill(16., 0xffffff, 1.)))
         );
+        let long_artist = Track {
+            artist: "\u{1f3b5}".repeat(150),
+            ..track
+        };
+        let mut view = View::new(420., 116., (0., 0.), true);
+        view.title_speed = Some(24.);
+        view.layer("player", Rect::new(0., 0., 420., 116.));
+        Home::default().player(
+            &mut view,
+            Rect::new(0., 0., 420., 116.),
+            Some(&long_artist),
+            &Settings::default(),
+        );
+        let labels = &view.layers[0].titles;
+        assert_eq!(labels.len(), 2);
+        assert_eq!(labels[1].text.chars().count(), 128);
     }
 
     #[test]
@@ -1648,7 +1933,6 @@ mod tests {
         );
         assert!(view.hits.iter().any(|h| h.action == "stopAudio"));
         assert!(!view.hits.iter().any(|h| h.action == "seek"));
-        assert_eq!(media_label(&"\u{1f3b5}".repeat(150)).chars().count(), 128);
     }
 
     #[test]
@@ -1706,6 +1990,26 @@ mod tests {
         assert!(view.hits.iter().any(|hit| hit.action == "history"));
         assert!(!view.hits.iter().any(|hit| hit.action == "home:pick:1"));
         assert_eq!(home.save(), Home::default().save());
+    }
+
+    #[test]
+    fn calendar_wheel_accumulates_inside_grid_and_preserves_the_chosen_day() {
+        let today = Date::new(2026, 12, 29).unwrap();
+        let mut home = Home {
+            calendar_area: Some((Rect::new(0., 0., 300., 200.), today)),
+            day: Some(today),
+            ..Home::default()
+        };
+        assert!(!home.scroll(-1., 5., 240.));
+        assert!(home.scroll(-0.5, 5., 80.));
+        assert_eq!(home.month, None);
+        assert!(home.scroll(-0.5, 5., 80.));
+        assert_eq!(home.month, Date::new(2027, 1, 1));
+        assert!(home.scroll(1., 5., 80.));
+        assert_eq!(home.month, Date::new(2026, 12, 1));
+        assert_eq!(home.day, Some(today));
+        home.reset_scroll();
+        assert!(!home.scroll(-1., 5., 80.));
     }
 
     #[test]

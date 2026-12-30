@@ -5,7 +5,7 @@ use crate::{
     desktop::Desktop,
     settings::{Draft, Kind, PAGES, Row, Settings, colour_field, colours},
 };
-pub(crate) use accounts::Account;
+pub(crate) use accounts::{Account, AccountGuide};
 use glass_platform::updates::{Request, Status as Update};
 use glass_platform::{alerts::Status, startup::Status as Startup};
 use glass_ui::{
@@ -38,6 +38,7 @@ struct Session {
     alerts: Status,
     startup: Startup,
     update: Update,
+    pending: accounts::Pending,
 }
 
 impl Session {
@@ -67,11 +68,11 @@ impl Session {
             }
         }
         session_status(&mut rows, self.writable, self.reduced_motion);
+        if PAGES.get(page) == Some(&"Accounts") {
+            accounts::check_requests(cfg, self, &mut rows);
+        }
         for row in &mut rows {
             match row.key.as_str() {
-                "gmail:connect" if !self.desktop || !self.writable => {
-                    row.unavailable = Some("Use installed Glass with writable settings")
-                }
                 "clearWindows" if self.samples => row.unavailable = None,
                 "alertsOn" if self.alerts != Status::Off => {
                     row.unavailable = Some(if self.alerts == Status::Pending {
@@ -114,6 +115,7 @@ fn update_rows(rows: &mut Vec<Row>, index: usize, status: Update) {
         Update::Pending(request) => {
             rows[index].unavailable = Some(match request {
                 Request::Manage => "Verifying Glass Setup…",
+                Request::Review(_) => "Verifying the update before opening Glass Setup…",
                 Request::Check => "Checking GitHub…",
                 Request::Stage => "Downloading and verifying the signed kit…",
                 Request::Apply { .. } => "Verifying recovery and preparing to restart Glass…",
@@ -125,6 +127,9 @@ fn update_rows(rows: &mut Vec<Row>, index: usize, status: Update) {
         }
         Update::Staged(version) => {
             message = action_row("applyUpdate", &format!("Install Glass {version}"));
+        }
+        Update::ReviewRequired(version) => {
+            message = action_row("reviewUpdate", &format!("Review Glass {version}"));
         }
         Update::Current => message.label = "No newer stable release found.".into(),
         Update::Applied(version) => message.label = format!("Glass {version} installed."),
@@ -160,7 +165,7 @@ fn startup_row(status: Startup) -> Row {
 fn removal_rows(via_setup: bool) -> [Row; 5] {
     let (note, exit) = if via_setup {
         (
-            "Disconnect accounts first to clear local access. Setup checks administrator close permission and saves a backup. Glass stays open until you confirm uninstall. If Setup is unavailable, open the matching GlassSetup.exe. Codex hooks, certificate trust and provider permissions remain.",
+            "Disconnect accounts first to clear local access. Setup checks administrator close permission, saves a backup and can remove the Glass helper for Codex. Glass stays open until you confirm uninstall. If Setup is unavailable, open the matching GlassSetup.exe. Certificate trust and provider permissions remain.",
             action_row("exitForSetup", "Exit without uninstalling"),
         )
     } else {
@@ -210,6 +215,9 @@ impl Search {
             if *page == "Accounts" {
                 rows.splice(0..0, accounts::search_rows());
             }
+            if *page == "Displays" {
+                cfg.append_display_search(&mut rows, session.tray);
+            }
             if *page == "Pills" {
                 for id in crate::settings::ISLANDS
                     .into_iter()
@@ -236,7 +244,7 @@ impl Search {
                     Kind::Choice(options) => {
                         for option in options {
                             text.push(' ');
-                            text.push_str(option);
+                            text.push_str(choice_label(cfg, &row.key, option));
                         }
                     }
                     Kind::Action => {
@@ -350,7 +358,8 @@ fn navigation(v: &mut View, r: Rect, page: usize, scroll: f32, icon: &str) {
     let limit = nav_limit(r.height);
     let inner = side.width - 2. * pad - if limit > 0. { 4. } else { 0. };
     v.rect(side.at(side.width, 0., 1., side.height), 0., v.ink, 0.15);
-    v.clip(Some(side));
+    let outer = v.current_clip();
+    v.clip(Some(outer.map_or(side, |clip| side.intersection(clip))));
     let brand = side.at(pad + 9., -scroll, inner - 9., BRAND);
     mark(v, brand.at(0., 15.5, 19., 19.), icon);
     v.text(
@@ -390,7 +399,7 @@ fn navigation(v: &mut View, r: Rect, page: usize, scroll: f32, icon: &str) {
         v.button_hit(tab, key, 11.);
     }
     scrollbar(v, side, scroll, limit);
-    v.clip(None);
+    v.clip(outer);
 }
 
 fn header(v: &mut View, head: Rect, title: &str, query: &str) {
@@ -443,8 +452,13 @@ pub fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
         alerts: d.alerts.status(),
         startup: d.sign_in.status(),
         update: d.updates.status(),
+        pending: accounts::pending(d),
     };
+    // Shared controls always edit and display the global defaults. Per-monitor
+    // choices are edited separately on Displays, even on an overridden bar.
+    d.cfg.paint_display(None);
     draw_session(d, v, r, session);
+    d.cfg.paint_display(d.display);
 }
 
 #[cfg(test)]
@@ -482,6 +496,23 @@ fn draw_session(d: &mut Desktop, v: &mut View, r: Rect, session: Session) {
     let rows: &[Row] = if d.review_removal {
         review = removal_rows(d.remove_via_setup);
         &review
+    } else if let Some(layout) = &d.layout_review {
+        page = vec![
+            Row {
+                kind: Kind::Heading,
+                ..action_row("", &format!("Apply the {} layout?", layout.theme()))
+            },
+            Row {
+                kind: Kind::Note,
+                ..action_row(
+                    "",
+                    "Replaces this theme’s colours, sizing and pill opacity, plus global Start, clock, motion and shortcut preferences. Your accounts, permissions, apps, screen overrides, custom images and widget data stay on this PC.",
+                )
+            },
+            action_row("cancelLayout", "Keep current settings"),
+            action_row("applyLayout", "Use the imported settings"),
+        ];
+        &page
     } else if browsing {
         page = if PAGES[d.page] == "Accounts" {
             accounts::rows(d, session)
@@ -582,14 +613,28 @@ fn hint(row: &Row) -> Option<&'static str> {
         }
         "quit" => "Your Windows taskbar stays unchanged.",
         "reset" => "Restores bar layout and colours. Keeps notes, pins and imported pills.",
+        "exportLayout" => {
+            "Save this theme, clock, motion and quick shortcuts. No accounts, images or personal files."
+        }
+        "importLayout" => "Choose a local .glasslayout file. Review it here before applying.",
+        "quick:Edit" => "Choose eight shortcuts. Select one already in use to swap positions.",
+        "startPlace" => "Anchor to the Start icon, its launcher or the centre of the screen.",
+        "resumeTimer" => {
+            "Running timers count time away. Paused timers stay paused. The stopwatch stays in this session."
+        }
+        "battery" => "Shown when Windows reports a battery level and the clock has room.",
+        "previewMode" => {
+            "Controls hover previews. You can still show a group by clicking its icon."
+        }
+        "switchHere" => "With no eligible windows on this screen, Windows handles Alt + Tab.",
         "unifiedOpacity" => "Turn off to restore individual settings.",
         "floating" => "Keep neighbouring pills still when a panel opens.",
         "position" => {
             "Move the bar to any screen edge. Mac and Linux keep a separate menu at the top."
         }
-        "hide" => "When in the way hides the bar when any window is maximised.",
+        "hide" => "When in the way hides the bar only on the display with a maximised window.",
         "equal" => "Keep every group at the same height",
-        "pillWidth" => "Zero fits the contents",
+        "pillWidth" => "Zero fits the screen and keeps controls still between songs",
         "mediaPulse" => {
             "Requires media, animations and a visible background. Calm motion turns off the glow."
         }
@@ -601,14 +646,17 @@ fn hint(row: &Row) -> Option<&'static str> {
             "Band analysis follows the playing app, including its tabs. When idle or off, all output counts, including calls."
         }
         "stripEnabled" => {
-            "Blur the taskbar space on screens with a maximised window. Full-screen video hides the bar."
+            "Frost the space behind a horizontal bar. Full-screen video hides the bar."
         }
         "switchBlur" | "switchTint" => "Relative to the theme on the live window switcher.",
         "slot" => "Distance from the centre of one app icon to the next.",
         "reserve" => {
             "Centre the bar in the available Windows strip. Turn off for manual edge spacing."
         }
-        "both" => "Turn off to keep Glass on your primary display.",
+        "both" => "Sets the default for extra displays. Override individual screens in Displays.",
+        "pickStartPicture" => {
+            "A square PNG, JPEG or WebP up to 48 KiB. Glass saves a local copy for all themes. Choosing a built-in icon removes the copy."
+        }
         "role" => "Windowed simulation only. Desktop bars use the actual screen.",
 
         "loadAudio" => "Choose local tracks for this session.",
@@ -628,9 +676,24 @@ fn hint(row: &Row) -> Option<&'static str> {
         "mediaProgress" => {
             "Fill the play button as the song or video advances. Live streams with no duration stay plain."
         }
+        "mediaLine" => {
+            "Show progress even when playback buttons are hidden. Live streams stay plain."
+        }
+        "fileHover" => {
+            "Hold a file over an app, then over a preview to choose a window. Drop inside the app itself."
+        }
+        "appBadges" => {
+            "Use counts and progress exposed by Windows. Apps without a Windows indicator stay plain."
+        }
+        "separateWindows" => {
+            "Each icon opens and previews one window. Pinned apps keep their place."
+        }
         "spotify" => "Show playback controls for Spotify, browsers and other media players.",
         "openReleases" => "Opens the private Glass repository in your browser.",
-        "applyUpdate" => "Backs up settings and restarts Glass. In-memory timers will reset.",
+        "applyUpdate" => {
+            "Backs up settings and restarts Glass. Enable countdown resume in Home panel to keep a timer."
+        }
+        "reviewUpdate" => "Review the update in Setup. Windows may ask about the close helper.",
         "stageUpdate" => "Verifies the package and publisher before offering installation.",
         "checkUpdate" => "Checks stable releases in the private Glass repository.",
         "palette" => "Each palette has light and dark colours.",
@@ -696,7 +759,7 @@ struct Line<'a> {
 }
 
 impl<'a> Line<'a> {
-    fn new(row: &'a Row, next: Option<&'a Row>, width: f32, compact: bool) -> Self {
+    fn new(cfg: &Settings, row: &'a Row, next: Option<&'a Row>, width: f32, compact: bool) -> Self {
         let pad = if compact { 9. } else { 14. };
         let gap = if compact { 6. } else { 10. };
         let room = (width - 2. * pad).max(1.);
@@ -755,7 +818,7 @@ impl<'a> Line<'a> {
                             step - 2.
                         }
                     } else {
-                        (segment_width(item, compact, swatches)
+                        (segment_width(choice_label(cfg, &row.key, item), compact, swatches)
                             + match row.key.as_str() {
                                 "palette" => 17.,
                                 "theme" => 29.,
@@ -947,6 +1010,18 @@ fn range(v: &mut View, r: Rect, cfg: &Settings, row: &Row, min: i32, max: i32) {
     }
 }
 
+pub(crate) fn choice_label<'a>(cfg: &Settings, key: &str, item: &'a str) -> &'a str {
+    if (key == "align" || key.ends_with(".align")) && cfg.vertical_alignment(key) {
+        match item {
+            "Left" => "Top",
+            "Right" => "Bottom",
+            _ => item,
+        }
+    } else {
+        item
+    }
+}
+
 fn choice(v: &mut View, r: Rect, line: &Line<'_>, cfg: &Settings, items: &[&str], available: bool) {
     let key = line.row.key.as_str();
     let swatches = key == "accent";
@@ -1019,18 +1094,7 @@ fn choice(v: &mut View, r: Rect, line: &Line<'_>, cfg: &Settings, items: &[&str]
                     false,
                 );
             } else {
-                let label = if (key == "align" || key.ends_with(".align"))
-                    && crate::bar::themes::vertical(cfg)
-                {
-                    match *item {
-                        "Left" => "Top",
-                        "Right" => "Bottom",
-                        other => other,
-                    }
-                } else {
-                    *item
-                };
-                v.center(face, label, 12.5, ink, false);
+                v.center(face, choice_label(cfg, key, item), 12.5, ink, false);
             }
         }
     }
@@ -1157,29 +1221,41 @@ fn field(v: &mut View, r: Rect, cfg: &Settings, key: &str, edit: (&str, &Draft),
     }
 }
 
+fn describe_static(v: &mut View, r: Rect, row: &Row) {
+    use glass_ui::view::{Accessible, Hit, Role};
+    let (name, role) = match (row.kind, row.unavailable) {
+        (Kind::Heading | Kind::Note, _) => (row.label.clone(), Role::Text),
+        (kind, Some(reason)) => {
+            let role = match kind {
+                Kind::Toggle | Kind::Startup(_) => Role::Toggle,
+                Kind::Range(..) => Role::Slider,
+                Kind::Text => Role::Edit,
+                _ => Role::Button,
+            };
+            (format!("{} · {reason}", row.label), role)
+        }
+        _ => return,
+    };
+    let rect = v.current_clip().map_or(r, |clip| r.intersection(clip));
+    if rect.width > 0. && rect.height > 0. {
+        v.accessible.push(Accessible {
+            hit: Hit {
+                rect,
+                action: String::new(),
+            },
+            name,
+            role,
+            focused: false,
+            disabled: row.unavailable.is_some(),
+            checked: None,
+            value: None,
+            range: None,
+        });
+    }
+}
+
 fn action(v: &mut View, r: Rect, row: &Row) {
     let available = row.unavailable.is_none();
-    if v.collect_access
-        && let Some(reason) = row.unavailable
-    {
-        use glass_ui::view::{Accessible, Hit, Role};
-        let rect = v.current_clip().map_or(r, |clip| r.intersection(clip));
-        if rect.width > 0. && rect.height > 0. {
-            v.accessible.push(Accessible {
-                hit: Hit {
-                    rect,
-                    action: String::new(),
-                },
-                name: format!("{} · {reason}", row.label),
-                role: Role::Button,
-                focused: false,
-                disabled: true,
-                checked: None,
-                value: None,
-                range: None,
-            });
-        }
-    }
     let face = if available {
         if v.collect_access {
             v.labels
@@ -1210,6 +1286,21 @@ fn draw_line(v: &mut View, line: &Line<'_>, r: Rect, cfg: &Settings, edit: (&str
     let control = r.at(pos.x, pos.y, pos.width, pos.height);
     if !line.section() {
         line.caption(v, r);
+    }
+    if v.collect_access {
+        if available
+            && matches!(
+                row.kind,
+                Kind::Toggle | Kind::Range(..) | Kind::Choice(_) | Kind::Text
+            )
+        {
+            v.labels.insert(key.to_owned(), row.label.clone());
+        } else {
+            describe_static(v, r, row);
+        }
+        if let Some(next) = line.next {
+            describe_static(v, r, next);
+        }
     }
     match row.kind {
         Kind::Heading if line.labels().len() == 1 => heading(v, r, cfg, &row.label),
@@ -1289,7 +1380,7 @@ fn draw_rows(
                 && (row.label == other.label
                     || row.key == "author:github" && other.key == "author:website")
         });
-        let mut line = Line::new(row, next, viewport.width, compact);
+        let mut line = Line::new(cfg, row, next, viewport.width, compact);
         if lines.is_empty() && row.kind == Kind::Heading && row.label != "Glass" {
             line.height -= 13.;
         }
@@ -1306,7 +1397,10 @@ fn draw_rows(
     let scroll = scroll.clamp(0., limit);
     let mut y = -scroll;
     let faint = if v.light_surface() { 0.267 } else { 0.051 };
-    v.clip(Some(viewport));
+    let outer = v.current_clip();
+    v.clip(Some(
+        outer.map_or(viewport, |clip| viewport.intersection(clip)),
+    ));
     for (i, line) in lines.iter().enumerate() {
         if y >= viewport.height {
             break;
@@ -1345,7 +1439,7 @@ fn draw_rows(
             walls::Target::Appearance,
         );
     }
-    v.clip(None);
+    v.clip(outer);
     scrollbar(
         v,
         Rect {
@@ -1372,6 +1466,7 @@ mod tests {
         alerts: Status::Off,
         startup: Startup::Portable,
         update: Update::Ready,
+        pending: [None; crate::plugins::ALL.len()],
     };
 
     #[test]
@@ -1430,6 +1525,7 @@ mod tests {
             (Update::Pending(Request::Check), ""),
             (Update::Available(version), "stageUpdate"),
             (Update::Staged(version), "applyUpdate"),
+            (Update::ReviewRequired(version), "reviewUpdate"),
             (Update::Error("Unavailable"), "checkUpdate"),
         ] {
             let session = Session {
@@ -1453,6 +1549,7 @@ mod tests {
                 );
                 let present = |key: &str| view.hits.iter().any(|hit| hit.action == key);
                 assert_eq!(present("applyUpdate"), action == "applyUpdate");
+                assert_eq!(present("reviewUpdate"), action == "reviewUpdate");
                 assert_eq!(present("stageUpdate"), action == "stageUpdate");
                 assert_eq!(present("checkUpdate"), !action.is_empty());
                 assert!(present("set:updatePolicy:Install when idle"));
@@ -1511,6 +1608,20 @@ mod tests {
                 d.cfg.toggle("plugin.gmail");
             }
             let before = accounts::rows(&d, SESSION);
+            let connect_state = |cfg: &Settings, session| {
+                let mut search = Search::default();
+                search.update(cfg, name, session);
+                search
+                    .rows
+                    .iter()
+                    .find(|row| row.key == connect)
+                    .unwrap()
+                    .unavailable
+            };
+            assert_eq!(
+                connect_state(&d.cfg, SESSION),
+                Some("Save the public app ID first")
+            );
             assert_eq!(before.first().unwrap().button(), "Back");
             assert_eq!(before.last().unwrap().button(), "Done");
             assert!(before.iter().any(|r| r.key == key));
@@ -1523,6 +1634,25 @@ mod tests {
             assert!(!d.cfg.enabled(link));
             d.cfg.set_text(key, id);
             let configured = accounts::rows(&d, SESSION);
+            assert!(connect_state(&d.cfg, SESSION).is_none());
+            let waiting = Session {
+                pending: crate::plugins::ALL
+                    .map(|plugin| plugin.account.filter(|id| *id == service)),
+                ..SESSION
+            };
+            let mut search = Search::default();
+            for session in [SESSION, waiting, SESSION] {
+                search.update(&d.cfg, name, session);
+                let is_waiting = session.pending.contains(&Some(service));
+                let details = accounts::rows(&d, session);
+                for rows in [&search.rows, &details] {
+                    assert_eq!(rows.iter().any(|row| row.key == connect), !is_waiting);
+                    assert_eq!(
+                        rows.iter().any(|row| row.key.ends_with(":cancel")),
+                        is_waiting
+                    );
+                }
+            }
             assert!(
                 configured
                     .iter()
@@ -1537,6 +1667,10 @@ mod tests {
                 writable: false,
                 ..SESSION
             };
+            assert_eq!(
+                connect_state(&d.cfg, read_only),
+                Some("Use installed Glass with writable settings")
+            );
             assert!(
                 accounts::rows(&d, read_only)
                     .iter()
@@ -1617,6 +1751,11 @@ mod tests {
         assert_eq!(rows[4].button(), "Exit and open");
         let managed = removal_rows(true);
         assert!(managed[1].label.contains("GlassSetup.exe"));
+        assert!(
+            managed[1]
+                .label
+                .contains("can remove the Glass helper for Codex")
+        );
         assert!(managed[1].label.contains("stays open"));
         assert!(!managed[3].label.contains("Exit"));
         assert_eq!(managed[3].button(), "Open setup");
@@ -1700,6 +1839,91 @@ mod tests {
                 .iter()
                 .all(|r| !r.key.starts_with("removePill:"))
         );
+    }
+
+    #[test]
+    fn display_settings_share_visible_names_with_search_and_accessibility() {
+        use glass_platform::{Display, Monitor};
+        let mut d = Desktop::new();
+        d.cfg = Settings::default();
+        d.cfg.set_text("position", "Left");
+        d.cfg.set_monitors(
+            (1..=2)
+                .map(|id| Monitor {
+                    display: Display {
+                        id,
+                        primary: id == 1,
+                    },
+                    name: format!("Panel {id}"),
+                    key: format!("{id:032x}"),
+                    width: 1920,
+                    height: 1080,
+                })
+                .collect(),
+        );
+        let key = format!("{:032x}", 2);
+        let mut search = Search::default();
+        for (query, field) in [
+            ("Panel 2 bar and menu size", format!("screen.{key}.scale")),
+            (
+                "Panel 2 taskbar on this display",
+                format!("screen.{key}.bar"),
+            ),
+            ("Panel 2 display theme Mac", format!("screen.{key}.theme")),
+            (
+                "Panel 2 screen edge Right",
+                format!("screen.{key}.position"),
+            ),
+            ("Panel 2 hide the taskbar", format!("screen.{key}.hide")),
+            ("Panel 2 alignment top", format!("screen.{key}.align")),
+            (
+                "Panel 2 pills on this display",
+                format!("displayPill.{key}.apps"),
+            ),
+        ] {
+            search.update(&d.cfg, query, SESSION);
+            assert!(search.rows.iter().any(|row| row.key == field), "{query}");
+            assert!(
+                !search
+                    .rows
+                    .iter()
+                    .any(|row| row.key.starts_with("resetDisplay:"))
+            );
+        }
+        d.open("settings");
+        d.page = PAGES.iter().position(|page| *page == "Displays").unwrap();
+        d.selected_display = Some(key.clone());
+        let area = Rect::new(0., 0., 980., 980.);
+        let mut view = View::new(area.width, area.height, (-1., -1.), false);
+        view.collect_access = true;
+        view.layer("settings", area);
+        draw_session(&mut d, &mut view, area, SESSION);
+        d.describe_controls(&mut view);
+        for (action, name) in [
+            (
+                format!("range:75:130:screen.{key}.scale"),
+                "Bar and menu size",
+            ),
+            (format!("set:screen.{key}.align:Left"), "Alignment · Top"),
+            (
+                format!("set:screen.{key}.align:Right"),
+                "Alignment · Bottom",
+            ),
+        ] {
+            let item = view
+                .accessible
+                .iter()
+                .find(|item| item.hit.action == action)
+                .unwrap();
+            assert_eq!(item.name, name);
+        }
+        d.open_accounts(Some(Account::Gmail));
+        let mut view = View::new(area.width, area.height, (-1., -1.), false);
+        view.collect_access = true;
+        view.layer("settings", area);
+        draw_session(&mut d, &mut view, area, SESSION);
+        d.describe_controls(&mut view);
+        assert!(view.accessible.iter().any(|item| item.hit.action == "toggle:plugin.gmail" && item.name == "Enable Gmail"));
     }
 
     #[test]
@@ -1876,7 +2100,7 @@ mod tests {
         let mut rows = cfg.rows(PAGES.iter().position(|page| *page == "Privacy").unwrap());
         session_status(&mut rows, false, false);
         let disclosure = rows.iter().find(|row| row.kind == Kind::Note).unwrap();
-        let line = Line::new(disclosure, None, area.width, true);
+        let line = Line::new(&cfg, disclosure, None, area.width, true);
         assert!(line.labels().len() > 1);
         assert_eq!(line.labels().join(" "), disclosure.label);
         assert!(line.height >= line.labels().len() as f32 * 18.);

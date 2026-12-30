@@ -212,6 +212,7 @@ pub(super) fn valid_extra(key: &str, value: &Value) -> bool {
                 })
                 && value.get("launcher").is_none_or(|pins| {
                     pins.is_object()
+                        && crate::panels::start::folders::valid_saved(pins)
                         && ["bar", "start", "recent", "hidden", "tray"]
                             .iter()
                             .all(|key| pins.get(*key).is_none_or(string_list))
@@ -249,7 +250,7 @@ pub(super) fn valid_setting(key: &str, value: &Value) -> bool {
 }
 
 impl Settings {
-    fn validate(&self) -> io::Result<()> {
+    pub(super) fn validate(&self) -> io::Result<()> {
         if self.rejected.is_some()
             || !self.valid_custom_pills()
             || !self.valid_profiles()
@@ -279,13 +280,37 @@ impl Settings {
 
     pub fn load() -> io::Result<Self> {
         let path = path()?;
-        if glass_platform::diagnostics::desktop_trial()
+        let mut settings = if glass_platform::diagnostics::desktop_trial()
             && let Ok(previous) = std::env::var("GLASS_PREVIOUS_TRIAL")
             && !path.try_exists()?
         {
-            return Self::carry_forward(path, &previous);
+            Self::carry_forward(path, &previous)?
+        } else {
+            Self::read(path)?
+        };
+        // Only the UI apartment decodes artwork. The writer rechecks revision
+        // numbers without allocating a second image or needing COM.
+        if let Some(value) = settings.extra("startPicture") {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            settings.start_picture = value
+                .as_str()
+                .and_then(|s| STANDARD.decode(s).ok())
+                .filter(|bytes| glass_platform::files::valid_icon_picture(bytes))
+                .map(Arc::from);
+            if settings.start_picture.is_none() {
+                glass_platform::diagnostics::record("start.picture_invalid", 1);
+            }
         }
-        Self::read(path)
+        Ok(settings)
+    }
+
+    pub(super) fn fits_next_save(&self) -> bool {
+        let doc = Document {
+            version: VERSION,
+            revision: u64::MAX,
+            settings: self,
+        };
+        serde_json::to_vec(&doc).is_ok_and(|bytes| bytes.len() <= LIMIT)
     }
 
     // A supervised reload can seed its new, private journal from one sibling.
@@ -440,6 +465,31 @@ pub(crate) fn atomic_write(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn start_picture_is_bounded_and_reversible_without_changing_the_original_file() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let picture: Arc<[u8]> = Arc::from(&include_bytes!("../../assets/gmail.png")[..]);
+        let mut cfg = Settings::default();
+        cfg.set_start_picture(picture.clone()).unwrap();
+        assert!(
+            cfg.set_start_picture(vec![0; glass_platform::files::START_PICTURE_LIMIT + 1].into())
+                .is_err()
+        );
+        let document = serde_json::to_vec(&Document {
+            version: VERSION,
+            revision: 1,
+            settings: &cfg,
+        })
+        .unwrap();
+        let mut restored = Settings::decode(&document).unwrap();
+        let saved = restored.extra("startPicture").unwrap().as_str().unwrap();
+        assert_eq!(STANDARD.decode(saved).unwrap().as_slice(), picture.as_ref());
+        cfg.set_text("startIcon", "Windows");
+        assert!(cfg.extra("startPicture").is_none() && cfg.start_picture.is_none());
+        restored.preset("reset");
+        assert!(restored.extra("startPicture").is_none());
+    }
+
     #[test]
     fn trial_reload_preserves_preferences_without_sharing_the_origin() -> io::Result<()> {
         let root = std::env::temp_dir().join(format!("glass-reload-{}", std::process::id()));
@@ -607,6 +657,66 @@ mod tests {
     }
 
     #[test]
+    fn display_presentation_round_trips_without_leaking_into_other_surfaces() {
+        use glass_platform::{Display, Monitor};
+        let monitor = |id| Monitor {
+            display: Display {
+                id,
+                primary: id == 1,
+            },
+            key: format!("{id:032x}"),
+            name: String::new(),
+            width: 1920,
+            height: 1080,
+        };
+        let mut cfg = Settings::default();
+        cfg.set_monitors(vec![monitor(1), monitor(2)]);
+        let id = monitor(2).key;
+        let field = |name| format!("screen.{id}.{name}");
+        cfg.set_text("theme", "Linux");
+        cfg.set_text("startIcon", "Windows");
+        cfg.set_text("accent", "#112233");
+        cfg.set_number("size", 69);
+        cfg.set_text("theme", "Light");
+        cfg.set_text("position", "Top");
+        cfg.set_text(&field("theme"), "Linux");
+        cfg.set_text(&field("hide"), "Always");
+        cfg.set_text(&field("bar"), "Show");
+        assert!(cfg.vertical_alignment(&field("align")));
+        assert!(!cfg.vertical_alignment("align"));
+        cfg.set_text(&field("position"), "Right");
+        let document = json!(cfg);
+        for key in ["theme", "hide", "bar", "position"] {
+            let mut bad = document.clone();
+            bad["profiles"][&id][key] = json!("unsupported");
+            assert!(decode_preferences(bad).is_err());
+        }
+        let mut cfg = decode_preferences(document.clone()).unwrap();
+        let mut replacement = monitor(2);
+        replacement.display.id = 300;
+        let screen = Some(replacement.display);
+        cfg.set_monitors(vec![monitor(1), replacement]);
+        cfg.paint_display(screen);
+        assert_eq!(cfg.text("position"), "Right");
+        assert_eq!(cfg.text("theme"), "Linux");
+        assert_eq!(cfg.text("hide"), "Always");
+        assert_eq!(cfg.text("startIcon"), "Windows");
+        assert_eq!(cfg.colour_override("accent"), Some("#112233"));
+        assert_eq!(cfg.number("size"), 69);
+        assert_eq!(json!(cfg), document);
+        cfg.paint_display(Some(monitor(1).display));
+        assert_eq!(cfg.text("position"), "Top");
+        assert_eq!(cfg.text("theme"), "Light");
+        assert_eq!(cfg.text("hide"), "Never");
+        cfg.paint_display(None);
+        cfg.set_text(&field("position"), "Default");
+        assert_eq!(cfg.display_position(screen), "Left");
+        cfg.reset_display(&id);
+        assert_eq!(cfg.display_position(screen), "Top");
+        assert_eq!(cfg.display_theme(screen), "Light");
+    }
+
+    #[test]
     fn display_profiles_follow_reconnected_monitors_without_saving_names_or_handles() {
         use glass_platform::{Display, Monitor};
         let monitor = |n: isize| Monitor {
@@ -671,6 +781,65 @@ mod tests {
         assert!(restored.pill_active("chatgpt") && restored.pill_active("ai"));
         assert_eq!(restored.text("display.chatgpt"), "Primary");
         assert_eq!(restored.text("display.ai"), "Secondary");
+    }
+
+    #[test]
+    fn shortcut_clock_start_and_window_preferences_survive_reload() -> io::Result<()> {
+        let mut cfg = Settings::default();
+        let choices = [
+            ("startView", "List"),
+            ("startSize", "Large"),
+            ("startPlace", "Start button"),
+            ("clockClick", "Calendar"),
+            ("previewMode", "Multiple windows"),
+            ("groupClick", "Show previews"),
+            ("networkUnit", "Bits/s"),
+            ("cpuDetail", "Numbers"),
+            ("memoryDetail", "Compact"),
+            ("diskDetail", "Numbers"),
+            ("networkDetail", "Compact"),
+            ("appMarker", "Lines"),
+            ("stripWhen", "Always"),
+            ("battery", "20% or less"),
+        ];
+        for (key, value) in choices {
+            cfg.set_text(key, value);
+        }
+        let toggled = [
+            "wheelWindows",
+            "switchHere",
+            "switchAtBar",
+            "separateWindows",
+            "mediaLine",
+        ];
+        for key in toggled {
+            cfg.toggle(key);
+        }
+        cfg.toggle("appBadges");
+        cfg.toggle("fileHover");
+        cfg.set_number("previewDelay", 720);
+        let shortcuts = json!([
+            "mixer",
+            "colour",
+            "clipboard",
+            "hardware",
+            "calendar",
+            "player",
+            "timer",
+            "snip"
+        ]);
+        cfg.set_extra("quickTiles", shortcuts.clone());
+        let restored = decode_preferences(cfg)?;
+        for (key, value) in choices {
+            assert_eq!(restored.text(key), value, "{key}");
+        }
+        assert!(!restored.enabled("appBadges") && !restored.enabled("fileHover"));
+        for key in toggled {
+            assert!(restored.enabled(key));
+        }
+        assert_eq!(restored.number("previewDelay"), 720);
+        assert_eq!(restored.extra("quickTiles"), Some(&shortcuts));
+        Ok(())
     }
 
     #[test]

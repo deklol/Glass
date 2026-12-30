@@ -22,7 +22,13 @@ use windows::{
         },
         UserNotificationChangedEventArgs, UserNotificationChangedKind,
     },
-    Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime,
+    Win32::{
+        Foundation::{LPARAM, WPARAM},
+        System::{
+            SystemInformation::GetSystemTimePreciseAsFileTime, Threading::GetCurrentThreadId,
+        },
+        UI::WindowsAndMessaging::PostThreadMessageW,
+    },
 };
 use windows_future::{AsyncStatus, IAsyncOperation};
 
@@ -243,12 +249,35 @@ struct Subscription {
     loading: Vec<LogoRead>,
 }
 
+fn queue_alert(send: &std::sync::mpsc::SyncSender<u32>, id: u32, wake: impl FnOnce()) {
+    // Each wake consumes one ID. If a Windows modal loop swallows a wake,
+    // the normal desktop tick still drains the bounded queue.
+    if send.try_send(id).is_ok() {
+        wake();
+    }
+}
+
+#[test]
+fn only_queued_alerts_wake_the_ui_and_preserve_arrival_order() {
+    let (tx, rx) = sync_channel(2);
+    let mut wakes = 0;
+    for id in [8, 4, 9] {
+        queue_alert(&tx, id, || wakes += 1);
+    }
+    assert_eq!(wakes, 2);
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [8, 4]);
+    drop(rx);
+    queue_alert(&tx, 1, || panic!("subscription ended"));
+}
+
 impl Subscription {
     fn start(listener: Listener) -> Result<Self, &'static str> {
         if !allowed(&listener) {
             return Err(DENIED);
         }
         let (send, added) = sync_channel(32);
+        // SAFETY: Grant completion runs on the UI thread. No handle is retained.
+        let ui = unsafe { GetCurrentThreadId() };
         let stopped = Arc::new(AtomicBool::new(false));
         let closed = stopped.clone();
         let seen = Seen::new(now());
@@ -267,7 +296,17 @@ impl Subscription {
                     && event.ChangeKind().ok() == Some(UserNotificationChangedKind::Added)
                     && let Ok(id) = event.UserNotificationId()
                 {
-                    let _ = send.try_send(id);
+                    queue_alert(&send, id, || {
+                        // SAFETY: Pure wake-up, no content or pointers cross threads.
+                        let _ = unsafe {
+                            PostThreadMessageW(
+                                ui,
+                                crate::window::ALERT_CHANGE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            )
+                        };
+                    });
                 }
                 Ok(())
             },

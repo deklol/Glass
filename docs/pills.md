@@ -49,8 +49,14 @@ Only `version`, `name` and `text` are required. A single line of plain text also
 | `detail` | Optional second line, up to 48 characters. |
 | `icon` | `network`, `clock`, `calendar`, `cpu`, `memory`, `disk`, `star`, `apps` or `settings`. Omit for text only. |
 | `colour` | Icon tint in `#RRGGBB`. Omit to follow the theme accent. Glass may adjust the displayed shade for contrast. |
-| `width` | Whole number from 64 to 280, default 116. This is the content width including any icon, before padding and display scaling. Increase it if a label is cut off. |
-| `open` | `home` (default), `quick`, `start`, `pills`, `hardware`, `cpu`, `memory`, `disk` or `network`. The last four open the relevant meter panel. |
+| `width` | Whole number from 64 to 280, default 116. Sets the horizontal content width including any icon, before padding and display scaling. Sidebars stack text upright. Long labels follow the global scrolling preference on every edge. |
+| `open` | `home` (default), `quick`, `start`, `pills`, `player`, `mixer`, `hardware`, `cpu`, `memory`, `disk` or `network`. The last four open the relevant meter panel. |
+
+## Build an interactive popout
+
+Import [At a glance](../examples/dashboard.json) to try a dashboard with hardware, network and application volume controls. The optional status row shows a dash until you [pair a local helper](plugin-feed.md).
+
+Replace the top-level `open` field with `rows`. Each of up to eight rows has a short `label` (32 characters), a `value` using the same placeholders as the pill and an optional `open` destination. You can also use `player` and `mixer` anywhere a destination is accepted. Rows without destinations are read-only. Glass requests readings used exclusively in the panel while it is open and shares existing subscriptions. Choose the gear to change the pill's settings.
 
 ## Live readings
 
@@ -62,11 +68,11 @@ Use up to four placeholders in each line. Field names and placeholders are case-
 | `{memory}` | Physical memory used in percent |
 | `{diskFree}` | Free space on the Windows volume in GB |
 | `{down}`, `{up}` | Receive and send rates in KB/s or MB/s |
-| `{time}` | Local time in your chosen Glass clock format |
-| `{date}` | Local date in day/month/year order |
+| `{time}` | Local time using the taskbar format, including seconds if selected |
+| `{date}` | Taskbar date format. Full joins both lines with a space. Hidden leaves the field empty. |
 | `{windows}` | Number of windows in Glass’s current window list |
 
-Glass uses the existing sampler. A visible pill requests only the readings its text needs. Hiding it lets the sampler drop those readings if nothing else uses them.
+Glass shares readings across displays. A visible pill requests only the readings its text needs. If gaming mode hides it or there is no room, another display, custom pill or open panel can keep the same reading active. A temporary omission leaves your display preference unchanged.
 
 ## File rules and privacy
 

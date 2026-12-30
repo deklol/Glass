@@ -24,6 +24,10 @@ pub(crate) fn beside(screen: (f32, f32), rail: Rect, center_y: f32, mut popup: R
     popup
 }
 
+// Upright labels use a 64-unit column at the default 44-unit row height.
+pub(super) const SIDE_WIDTH: f32 = 64.;
+const SIDE_INSET: f32 = SIDE_WIDTH - 44.;
+
 pub(super) fn side_layout(
     mut parts: Vec<(String, f32, f32)>,
     cfg: &Settings,
@@ -33,37 +37,42 @@ pub(super) fn side_layout(
     let gap = cfg.number("spacing") as f32;
     let edge = cfg.number("edge") as f32;
     let mut scale = cfg.display_scale(display) as f32 / 100.;
-    let thickness = (cfg.number("size") as f32).max(64.);
     let mut need = 0.;
-    for (id, length, _) in &mut parts {
-        *length = thickness / 64.
-            * match id.as_str() {
-                "apps" => *length * 64. / cfg.number("size") as f32,
-                "status" => 112.,
-                "pill" => 108.,
-                "network" => 72.,
-                "tray" => (*length - 2. * cfg.number("padding") as f32 + 26.).max(48.),
-                "discord" => 94.,
-                "chatgpt" => 80.,
-                _ => 64.,
-            };
+    let mut widest = 0_f32;
+    for (id, length, across) in &mut parts {
+        let height = *across;
+        *across += SIDE_INSET;
+        widest = widest.max(*across);
+        let units = match id.as_str() {
+            "apps" => *length * SIDE_WIDTH / height,
+            "status" => match cfg.text("taskbarDate") {
+                "Full" => 112.,
+                "Hidden" => 78.,
+                _ => 94.,
+            },
+            "pill" => *length,
+            "network" => 72.,
+            "tray" => (*length - 2. * cfg.number("padding") as f32 + 26.).max(48.),
+            _ => crate::plugins::pill(id).map_or(SIDE_WIDTH, |plugin| plugin.side_length),
+        };
+        *length = *across / SIDE_WIDTH * units;
         need += *length + gap;
     }
     need = (need - gap).max(0.);
     let height = (v.height - 16.).max(1.);
-    if let Some((_, length, _)) = parts.iter_mut().find(|(id, ..)| id == "apps") {
+    if let Some((_, length, thickness)) = parts.iter_mut().find(|(id, ..)| id == "apps") {
         let excess = (need - height / scale)
             .max(0.)
-            .min((*length - 2. * thickness).max(0.));
+            .min((*length - 2. * *thickness).max(0.));
         *length -= excess;
         need -= excess;
     }
     scale = scale.min(height / need.max(1.));
-    let width = thickness * scale;
-    let x = if cfg.text("position") == "Left" {
-        edge * scale
+    let center = (edge + widest * 0.5) * scale;
+    let center = if cfg.text("position") == "Left" {
+        center
     } else {
-        v.width - edge * scale - width
+        v.width - center
     };
     let mut y = match cfg.display_align(display) {
         "Left" => 8.,
@@ -72,12 +81,37 @@ pub(super) fn side_layout(
     };
     parts
         .into_iter()
-        .map(|(id, length, _)| {
-            let r = Rect::new(x.round(), y.round(), width, (length * scale).round());
+        .map(|(id, length, thickness)| {
+            let width = thickness * scale;
+            let x = center - width * 0.5;
+            let r = Rect::new(
+                x,
+                y.round(),
+                width,
+                (y + length * scale).round() - y.round(),
+            );
             y += (length + gap) * scale;
             (id, r)
         })
         .collect()
+}
+
+#[test]
+fn sidebars_keep_individual_sizes_centred_on_either_edge() {
+    let v = View::new(1200., 1500., (-1., -1.), false);
+    let mut cfg = Settings::default();
+    for edge in ["Left", "Right"] {
+        cfg.set_text("position", edge);
+        for size in [32., 44., 60., 72.] {
+            let measured = vec![("cpu".into(), 124., size), ("pill".into(), 150., 76.)];
+            let row = side_layout(measured, &cfg, &v, None);
+            let (a, b) = (row[0].1, row[1].1);
+            assert_eq!(a.width, size + SIDE_INSET);
+            assert_eq!(b.width, 76. + SIDE_INSET);
+            assert_eq!(a.x + a.width / 2., b.x + b.width / 2.);
+            assert!(a.y + a.height <= b.y && b.x >= 0. && b.x + b.width <= v.width);
+        }
+    }
 }
 
 // Keep text upright, use the existing commands and stay within the side rail.
@@ -88,21 +122,26 @@ pub(super) fn side_module(
     id: &str,
     meters: &mut super::metrics::Meters,
 ) {
-    v.page(rect, rect.width / 64., |v, r| {
-        let slot = |y, h| r.at(0., y, 64., h);
+    v.page(rect, rect.width / SIDE_WIDTH, |v, r| {
+        let slot = |y, h| r.at(0., y, SIDE_WIDTH, h);
         match id {
             "status" => {
-                v.icon(slot(4., 24.), '\u{e70e}', 12., v.ink);
-                v.button_hit(slot(0., 28.), "hiddenIcons", 6.);
+                let mut tray = slot(0., 28.);
+                if let Some(battery) = super::metrics::visible_battery(d) {
+                    tray.width = 24.;
+                    super::metrics::draw_battery(
+                        v,
+                        r.at(tray.width, 0., SIDE_WIDTH - tray.width, 28.),
+                        battery,
+                    );
+                }
+                v.icon(tray, '\u{e70e}', 12., v.ink);
+                v.button_hit(tray, "hiddenIcons", 6.);
                 super::metrics::draw_connection(v, r.at(9., 28., 18., 22.), d.stats.connection);
-                let muted = d
-                    .devices
-                    .volume()
-                    .or_else(|| d.media.system_volume())
-                    .is_some_and(|level| level.muted);
+                let volume = d.devices.volume().or_else(|| d.media.system_volume());
                 v.icon(
                     r.at(36., 28., 18., 22.),
-                    if muted { '\u{e74f}' } else { '\u{e767}' },
+                    crate::panels::mixer::speaker(volume),
                     15.,
                     v.ink,
                 );
@@ -114,6 +153,9 @@ pub(super) fn side_module(
                     (&date[0], 72., 10.),
                     (&date[1], 87., 10.),
                 ] {
+                    if text.is_empty() {
+                        continue;
+                    }
                     let size =
                         font * (58. / glass_platform::text_width(text, font, true).max(1.)).min(1.);
                     v.center(slot(y, 17.), text, size, v.ink, y == 52.);
@@ -134,11 +176,8 @@ pub(super) fn side_module(
                 }
             }
             "memory" | "disk" | "cpu" | "network" => meters.draw(d, v, r, id),
-            "gmail" => crate::panels::gmail::pill(d, v, r, 2.),
-            "discord" => crate::panels::discord::side_pill(d, v, r),
-            "chatgpt" => d.chatgpt.pill(v, r, d.apps.position("ChatGPT"), 4.),
             "hardware" => d.monitor.pill(v, r, 4.),
-            "ai" | "github" | "weather" => crate::insights::pill(d, v, r, id, 1.),
+            "github" | "weather" => crate::insights::pill(d, v, r, id, 1.),
             "wallpaper" => {
                 if let Some(image) = &d.wallpaper {
                     v.photo(r.inset(13.), image.clone(), 10., 1., 0.5);
@@ -275,7 +314,12 @@ pub(super) fn menu(d: &Desktop, v: &mut View, bounds: Rect) {
                 v.rect(area.inset(2.), 6., v.ink, 0.13);
             }
             if let Some(mark) = mark {
-                start_icon::draw(v, area.at(8., (r.height - 18.) * 0.5, 18., 18.), mark);
+                let rect = area.at(8., (r.height - 18.) * 0.5, 18., 18.);
+                if key == "menuStart" {
+                    start_icon::selected(v, rect, &d.cfg);
+                } else {
+                    start_icon::draw(v, rect, mark);
+                }
             }
             if !label.is_empty() {
                 v.center(
@@ -290,7 +334,7 @@ pub(super) fn menu(d: &Desktop, v: &mut View, bounds: Rect) {
             x += width;
         };
         if mac {
-            button(v, "", "menuStart", Some("Glass"), true);
+            button(v, "", "menuStart", Some(d.cfg.text("startIcon")), true);
             if let Some(window) = d.windows.iter().find(|w| w.foreground) {
                 button(
                     v,
@@ -305,7 +349,13 @@ pub(super) fn menu(d: &Desktop, v: &mut View, bounds: Rect) {
             button(v, "Window", "switch", None, false);
         } else {
             button(v, "Activities", "switch", Some("Linux"), true);
-            button(v, "Applications", "menuStart", Some("Applications"), false);
+            button(
+                v,
+                "Applications",
+                "menuStart",
+                Some(d.cfg.text("startIcon")),
+                false,
+            );
         }
         button(v, "Settings", "settings:Appearance", None, false);
         button(v, "", "menuSearch", Some("Search"), false);
@@ -341,10 +391,13 @@ pub(super) fn shelf(d: &Desktop, v: &mut View) -> bool {
         Rect::new(0., 0., v.width, (bottom / row).ceil() * row)
     } else if side {
         let end = d.bar.last().map_or(first.y, |(_, r)| r.y + r.height);
+        let (x, right) = d.bar.iter().fold((v.width, 0_f32), |(x, end), (_, r)| {
+            (x.min(r.x), end.max(r.x + r.width))
+        });
         if theme == "Modern" {
-            Rect::new(left, 0., first.width, v.height)
+            Rect::new(x, 0., right - x, v.height)
         } else {
-            Rect::new(left, first.y, first.width, end - first.y)
+            Rect::new(x, first.y, right - x, end - first.y)
         }
     } else {
         let (y, bottom) = d.bar.iter().fold((v.height, 0f32), |(y, b), (_, r)| {

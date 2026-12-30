@@ -472,11 +472,28 @@ impl Samples {
         true
     }
 
-    pub(crate) fn draw(&mut self, v: &mut View, cfg: &Settings) {
+    // The launcher counts visible samples before the desktop is painted.
+    pub(super) fn prepare(&mut self, cfg: &Settings) {
         if self.is_empty() {
             return;
         }
+        self.screen.filter = crate::bar::screen_filter(cfg);
         let second = cfg.enabled("both") && cfg.text("role") == "Second screen";
+        for w in &mut self.windows {
+            w.second.get_or_insert(second);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn draw(&mut self, v: &mut View, cfg: &Settings) {
+        self.prepare(cfg);
+        self.paint(v, cfg);
+    }
+
+    pub(super) fn paint(&mut self, v: &mut View, cfg: &Settings) {
+        if self.is_empty() {
+            return;
+        }
         let top = cfg.text("position") == "Top";
         let tools = cfg
             .enabled("showTools")
@@ -489,7 +506,7 @@ impl Samples {
         self.screen = Screen {
             width: v.width,
             height: v.height,
-            filter: crate::bar::screen_filter(cfg),
+            filter: self.screen.filter,
             header_top: if top { bar } else { 0. },
             header_bottom: if top {
                 tools.map_or(v.height, |t| t.y)
@@ -497,9 +514,6 @@ impl Samples {
                 v.height - bar
             },
         };
-        for w in &mut self.windows {
-            w.second.get_or_insert(second);
-        }
         let mut ids = [""; APPS.len()];
         let mut count = 0;
         for (id, ..) in self.icons() {

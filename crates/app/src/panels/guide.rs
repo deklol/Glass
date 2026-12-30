@@ -24,6 +24,8 @@ const ACTIONS: &[(&str, char, &str)] = &[
 
 const INTRO: &str = "Hold a widget for half a second. Drag it to move it, pull the bottom-right corner to resize it or use − to remove it. Right-click to customise. Use + on the dock to add an app.";
 const NOTES: &[&str] = &[
+    "Use the pencil in Quick Settings to swap shortcuts. In Home, the timer icon switches to a stopwatch. In Start, type timer 1h 30 or timer 45m.",
+    "Save or review a layout under Settings → General. The file carries your look and shortcuts. Connections, pins and personal files stay on this PC.",
     "Drag Start to move the launcher. Drag pinned apps or meters to reorder them. Hover over a running app for a preview. Drag its thumbnail to move the actual window.",
     "In Settings, open Pills to choose displays, change a pill’s tint and opacity or import a custom pill. Backgrounds lets you override opacity for all pills and widgets. Appearance has palettes and effect colours.",
     "The meters use readings from this PC. The installed Start menu asks for confirmation before sending a power request to Windows. Save your work first.",
@@ -41,7 +43,8 @@ fn hint(action: &str, cfg: &Settings) -> &'static str {
         "switch" => ("altKey", "Alt + Tab"),
         "quick" => ("quickKey", "Ctrl + ."),
         "clips" => ("clipsKey", "Ctrl + Shift + Y"),
-        "home" => return "Click the clock",
+        "home" if cfg.text("clockClick") == "Home" => return "Click the clock",
+        "home" => return "Open Home",
         "settings:Bar" => return "Settings → Bar",
         "settings:Pills" => return "Settings → Pills",
         _ => return "",
@@ -85,6 +88,11 @@ fn option(v: &mut View, row: Rect, action: &str, glyph: char, label: &str, hint:
 }
 
 pub(super) fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
+    if let Some(guide) = &d.account_guide {
+        d.max_scroll = guide.draw(d, v, r);
+        d.scroll = d.scroll.clamp(0., d.max_scroll);
+        return;
+    }
     d.max_scroll = guide(
         v,
         r,

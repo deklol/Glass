@@ -1,4 +1,5 @@
 mod elevated;
+use crate::catalog::PackageId;
 pub use elevated::CloseRequests;
 pub(crate) use elevated::is_elevated;
 use std::{
@@ -21,7 +22,7 @@ use windows::{
                 MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
             },
         },
-        Storage::Packaging::Appx::GetApplicationUserModelId,
+        Storage::Packaging::Appx::{GetApplicationUserModelId, GetPackageFamilyName},
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoCreateInstance,
@@ -49,7 +50,7 @@ pub struct Window {
     pub id: isize,
     pub title: String,
     pub app: String,
-    catalog_icon: isize,
+    artwork: Artwork,
     pub(crate) desktop_program: bool,
     pub maximized: bool,
     coverage: Coverage,
@@ -59,6 +60,16 @@ pub struct Window {
     /// Borrowed display identity for the current topology only.
     pub display: Option<isize>,
     owner: Owner,
+}
+
+/// Only an exact catalogue match can supply a name for saved history.
+/// A package alias can supply artwork without changing that identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Artwork {
+    Caption,
+    Process,
+    Installed(isize),
+    Alias(isize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,14 +193,14 @@ fn desktop_program(path: &Path, status: WIN32_ERROR) -> bool {
             if matches!(prefix.kind(), Prefix::Disk(_)))
 }
 
-fn process_details(id: u32) -> Option<(String, Option<String>, bool)> {
+fn process_details(id: u32) -> Option<(String, Option<PackageId>, bool)> {
     let mut path = [0u16; 1024];
     let mut len = path.len() as u32;
     let mut model = [0u16; 256];
     let mut model_len = model.len() as u32;
     // SAFETY: Only query permission is requested. Close the non-inheritable
     // handle after the bounded copy, including on a query failure.
-    let status = unsafe {
+    let (status, family) = unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id).ok()?;
         let result = QueryFullProcessImageNameW(
             process,
@@ -199,24 +210,43 @@ fn process_details(id: u32) -> Option<(String, Option<String>, bool)> {
         );
         let status =
             GetApplicationUserModelId(process, &mut model_len, Some(PWSTR(model.as_mut_ptr())));
+        let family = status == APPMODEL_ERROR_NO_APPLICATION && {
+            model_len = model.len() as u32;
+            GetPackageFamilyName(process, &mut model_len, Some(PWSTR(model.as_mut_ptr())))
+                == NO_ERROR
+        };
         let _ = CloseHandle(process);
         result.ok()?;
-        status
+        (status, family)
     };
-    let package = (status == NO_ERROR)
-        .then(|| String::from_utf16_lossy(model.split(|&c| c == 0).next().unwrap_or_default()));
+    let package = (status == NO_ERROR || family).then(|| {
+        let id = String::from_utf16_lossy(model.split(|&c| c == 0).next().unwrap_or_default());
+        if family {
+            PackageId::Family(id)
+        } else {
+            PackageId::App(id)
+        }
+    });
     let image = String::from_utf16(path.get(..len as usize)?).ok()?;
     let program = desktop_program(Path::new(&image), status);
     Some((image, package, program))
 }
 
-fn app_name(id: u32) -> Option<(String, bool, isize)> {
+fn app_name(id: u32) -> Option<(String, bool, Artwork)> {
     let (image, package, program) = process_details(id)?;
-    if let Some((label, icon)) = crate::catalog::window_app(&image, package.as_deref()) {
-        return Some((label, program, icon));
+    let installed = match &package {
+        Some(PackageId::App(id)) => crate::catalog::window_app(&image, Some(id)),
+        Some(PackageId::Family(_)) | None => crate::catalog::window_app(&image, None),
+    };
+    if let Some((label, icon)) = installed {
+        return Some((label, program, Artwork::Installed(icon)));
     }
     let label = Path::new(&image).file_stem()?.to_str()?.to_owned();
-    Some((label, program, 0))
+    let artwork = package
+        .as_ref()
+        .and_then(crate::catalog::package_icon)
+        .map_or(Artwork::Process, Artwork::Alias);
+    Some((label, program, artwork))
 }
 
 // Legacy packaged windows share a frame host. Read identity from its direct
@@ -330,15 +360,11 @@ fn process_label(
     labels: &mut HashMap<u32, usize>,
     windows: &[Window],
     pid: u32,
-    resolve: impl FnOnce(u32) -> Option<(String, bool, isize)>,
-) -> Option<(String, bool, isize)> {
+    resolve: impl FnOnce(u32) -> Option<(String, bool, Artwork)>,
+) -> Option<(String, bool, Artwork)> {
     if let Some(&index) = labels.get(&pid) {
         let window = &windows[index];
-        return Some((
-            window.app.clone(),
-            window.desktop_program,
-            window.catalog_icon,
-        ));
+        return Some((window.app.clone(), window.desktop_program, window.artwork));
     }
     let name = resolve(pid)?;
     labels.insert(pid, windows.len());
@@ -375,8 +401,8 @@ fn enumerate(
         };
         let Some(title) = caption(hwnd) else { continue };
         let pid = app_process(hwnd, owner.process);
-        let (app, desktop_program, catalog_icon) = process_label(labels, &windows, pid, app_name)
-            .unwrap_or_else(|| (title.clone(), false, 0));
+        let (app, desktop_program, artwork) = process_label(labels, &windows, pid, app_name)
+            .unwrap_or_else(|| (title.clone(), false, Artwork::Caption));
         let mut window = Window {
             id: hwnd.0 as isize,
             title,
@@ -386,7 +412,7 @@ fn enumerate(
             secondary: None,
             display: None,
             app,
-            catalog_icon,
+            artwork,
             desktop_program: desktop_program && pid == owner.process,
             owner,
         };
@@ -401,15 +427,36 @@ impl Window {
     /// Never put a title fallback into saved launch history. A verified app
     /// such as Calculator can legitimately have the same name and caption.
     pub fn has_app_name(&self) -> bool {
-        self.catalog_icon < 0 || self.app != self.title
+        matches!(self.artwork, Artwork::Installed(_))
+            || self.icon_name().is_some() && self.app != self.title
+    }
+
+    /// Only an application or process label can be matched to another window
+    /// or a catalogue entry. A document caption remains useful for display.
+    pub fn icon_name(&self) -> Option<&str> {
+        (self.artwork != Artwork::Caption).then_some(&self.app)
+    }
+
+    pub fn matches_app(&self, name: &str) -> bool {
+        self.icon_name()
+            .is_some_and(|app| app.eq_ignore_ascii_case(name))
     }
 
     /// Artwork only. Live thumbnails and actions must always use the actual HWND.
     pub fn icon_id(&self) -> isize {
-        if self.catalog_icon < 0 {
-            self.catalog_icon
-        } else {
-            self.id
+        match self.artwork {
+            Artwork::Installed(icon) | Artwork::Alias(icon) => icon,
+            Artwork::Caption | Artwork::Process => self.id,
+        }
+    }
+
+    #[cfg(any(test, feature = "offscreen-fixtures"))]
+    pub fn caption_fixture(title: &str) -> Self {
+        Self {
+            artwork: Artwork::Caption,
+            title: title.into(),
+            app: title.into(),
+            ..Self::fixture()
         }
     }
 
@@ -418,7 +465,7 @@ impl Window {
         Self {
             id: 7,
             app: "Player".into(),
-            catalog_icon: 0,
+            artwork: Artwork::Process,
             desktop_program: true,
             title: "Track 1".into(),
             maximized: false,
@@ -1017,11 +1064,21 @@ mod tests {
 
     #[test]
     fn title_only_fallback_is_excluded_from_history_until_identity_is_known() {
-        let mut window = Window::fixture();
-        assert!(window.has_app_name());
-        window.title.clone_from(&window.app);
+        assert!(Window::fixture().has_app_name());
+        let mut window = Window::caption_fixture("Player");
         assert!(!window.has_app_name());
-        window.catalog_icon = -2;
+        assert_eq!(window.icon_name(), None);
+        assert!(!window.matches_app("Player"));
+        window.title = "Different document".into();
+        assert!(!window.has_app_name() && !window.matches_app("Player"));
+        window.title.clone_from(&window.app);
+        window.artwork = Artwork::Process;
+        assert_eq!(window.icon_name(), Some("Player"));
+        assert!(window.matches_app("PLAYER"));
+        window.artwork = Artwork::Alias(-2);
+        assert_eq!(window.icon_id(), -2);
+        assert!(!window.has_app_name());
+        window.artwork = Artwork::Installed(-2);
         assert!(window.has_app_name());
     }
 
@@ -1029,11 +1086,13 @@ mod tests {
     fn process_labels_share_only_successful_results_in_one_snapshot() {
         let mut labels = HashMap::new();
         assert!(process_label(&mut labels, &[], 1, |_| None).is_none());
-        let app = process_label(&mut labels, &[], 1, |_| Some(("Player".into(), true, -4)));
-        assert_eq!(app, Some(("Player".into(), true, -4)));
+        let app = process_label(&mut labels, &[], 1, |_| {
+            Some(("Player".into(), true, Artwork::Installed(-4)))
+        });
+        assert_eq!(app, Some(("Player".into(), true, Artwork::Installed(-4))));
         let mut window = Window::fixture();
         assert_eq!(window.icon_id(), window.id);
-        window.catalog_icon = -4;
+        window.artwork = Artwork::Installed(-4);
         assert_eq!(window.icon_id(), -4);
         assert_eq!(window.id, 7);
         let windows = [window];

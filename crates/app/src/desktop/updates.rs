@@ -12,6 +12,7 @@ impl Desktop {
             (_, Status::Pending(_)) => return,
             ("checkUpdate", _) => Request::Check,
             ("stageUpdate", Status::Available(_)) => Request::Stage,
+            ("reviewUpdate", Status::ReviewRequired(version)) => Request::Review(version),
             ("applyUpdate", Status::Staged(version)) => Request::Apply {
                 version,
                 idle: false,
@@ -36,7 +37,7 @@ impl Desktop {
                         self.block_click = Some(now + Duration::from_millis(350));
                     }
                 }
-                Status::Staged(version) => {
+                Status::Staged(version) | Status::ReviewRequired(version) => {
                     self.banner(format!("Glass {version} verified. See Settings → About."))
                 }
                 _ => {}
@@ -111,6 +112,15 @@ mod tests {
     fn automatic_download_never_implies_permission_to_restart() {
         let version = updates::Version::parse("2.1.7").unwrap();
         let staged = Status::Staged(version);
+        let review = Status::ReviewRequired(version);
+        assert_eq!(
+            scheduled("Install when idle", review, false, || panic!()),
+            None
+        );
+        assert_eq!(
+            scheduled("Install when idle", review, true, || panic!()),
+            Some(Request::Stage)
+        );
         assert_eq!(scheduled("Manual", staged, true, || panic!()), None);
         assert_eq!(scheduled("Download", staged, false, || panic!()), None);
         assert_eq!(

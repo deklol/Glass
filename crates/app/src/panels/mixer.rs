@@ -174,6 +174,47 @@ pub(super) fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
     v.clip(Some(r));
 }
 
+/// Keep the output glyph and track intensity independent of the slider orientation.
+pub(crate) struct Level {
+    pub fraction: f32,
+    pub glyph: char,
+    pub opacity: f32,
+}
+
+impl Level {
+    pub fn new(fraction: f32, muted: bool) -> Self {
+        Self {
+            fraction: fraction.clamp(0., 1.),
+            glyph: if muted || fraction <= 0. {
+                '\u{e74f}'
+            } else {
+                '\u{e767}'
+            },
+            opacity: if muted { 0.45 } else { 1. },
+        }
+    }
+}
+
+impl From<Volume> for Level {
+    fn from(volume: Volume) -> Self {
+        Self::new(f32::from(volume.percent) / 100., volume.muted)
+    }
+}
+
+pub(crate) fn speaker(volume: Option<Volume>) -> char {
+    volume.map_or('\u{e767}', |level| Level::from(level).glyph)
+}
+
+#[test]
+fn mute_keeps_the_stored_level_and_zero_has_a_silent_glyph() {
+    let level = |percent, muted| Level::from(Volume { percent, muted });
+    assert_eq!(level(0, false).glyph, level(70, true).glyph);
+    assert_ne!(level(1, false).glyph, level(0, false).glyph);
+    assert_eq!(level(70, true).fraction, 0.7);
+    assert_eq!(level(70, true).opacity, 0.45);
+    assert_eq!(level(70, false).opacity, 1.);
+}
+
 pub(super) fn slider(
     v: &mut View,
     row: Rect,
@@ -181,10 +222,10 @@ pub(super) fn slider(
     mute: impl Into<String>,
     action: impl Into<String>,
 ) {
-    let icon = if volume.muted { '\u{e74f}' } else { '\u{e767}' };
-    v.tool(row.at(0., 0., 32., 32.), icon, mute);
+    let level = Level::from(volume);
+    v.tool(row.at(0., 0., 32., 32.), level.glyph, mute);
     let rail = row.at(44., row.height * 0.5 - 2., row.width - 101., 4.);
-    let fill = rail.width * f32::from(volume.percent) / 100.;
+    let fill = rail.width * level.fraction;
     v.rect(rail, 2., v.ink, 0.16);
     v.rect(
         Rect {
@@ -193,7 +234,7 @@ pub(super) fn slider(
         },
         2.,
         v.accent,
-        if volume.muted { 0.45 } else { 1. },
+        level.opacity,
     );
     v.rect(rail.at(fill - 6., -4., 12., 12.), 6., v.ink, 1.);
     v.hit(rail.at(0., -14., rail.width, 32.), action);
@@ -374,12 +415,10 @@ mod tests {
             v
         };
         let normal = render(&row, None);
-        assert!(
-            normal.layers[0]
-                .items
-                .iter()
-                .any(|item| matches!(&item.paint, Paint::AppIcon(-4, name, ..) if name == "Music"))
-        );
+        assert!(normal.layers[0].items.iter().any(
+            |item| matches!(&item.paint, Paint::AppIcon(source, name, ..)
+                    if source.primary() == -4 && name == "Music")
+        ));
         let power = normal
             .hits
             .iter()

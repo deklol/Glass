@@ -1,6 +1,8 @@
 //! First launch and Settings share the same optional account setup.
+mod guide;
 use super::{Desktop, Kind, Row, Session, Settings, action_row, startup_row};
-use crate::plugins::{DISCORD, GMAIL, Plugin, SPOTIFY};
+use crate::plugins::{self, Plugin};
+pub(crate) use guide::AccountGuide;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Account {
@@ -9,19 +11,69 @@ pub(crate) enum Account {
     Gmail,
 }
 
-impl Account {
-    const ALL: [Self; 3] = [Self::Spotify, Self::Discord, Self::Gmail];
+pub(super) type Pending = [Option<Account>; plugins::ALL.len()];
 
-    pub(crate) fn parse(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|a| a.id() == id)
+pub(super) fn pending(d: &Desktop) -> Pending {
+    plugins::ALL.map(|plugin| {
+        plugin.account.filter(|account| match account {
+            Account::Spotify => d.player.spotify.authorizing(),
+            Account::Discord => d.discord.pending(),
+            Account::Gmail => d.gmail.interactive(),
+        })
+    })
+}
+
+struct Fields {
+    client: &'static str,
+    guide: &'static str,
+    connect: &'static str,
+    disconnect: &'static str,
+}
+
+impl Account {
+    fn all() -> impl Iterator<Item = Self> {
+        plugins::ALL.into_iter().filter_map(|p| p.account)
     }
 
-    fn plugin(self) -> Plugin {
+    pub(crate) fn parse(id: &str) -> Option<Self> {
+        plugins::ALL
+            .into_iter()
+            .find(|p| p.key.strip_prefix("plugin.") == Some(id))?
+            .account
+    }
+
+    fn plugin(self) -> &'static Plugin {
+        plugins::ALL
+            .into_iter()
+            .find(|p| p.account == Some(self))
+            .expect("registered account")
+    }
+
+    fn fields(self) -> Fields {
         match self {
-            Self::Spotify => SPOTIFY,
-            Self::Discord => DISCORD,
-            Self::Gmail => GMAIL,
+            Self::Spotify => Fields {
+                client: "spotifyApp",
+                guide: "accounts:spotify",
+                connect: "accounts:library",
+                disconnect: "accounts:disconnect",
+            },
+            Self::Discord => Fields {
+                client: "discordApp",
+                guide: "accounts:discord",
+                connect: "discord:connect",
+                disconnect: "discord:unlink",
+            },
+            Self::Gmail => Fields {
+                client: "gmailApp",
+                guide: "accounts:gmail",
+                connect: "gmail:connect",
+                disconnect: "gmail:disconnect",
+            },
         }
+    }
+
+    fn needs_display(self, cfg: &Settings) -> bool {
+        self != Self::Spotify && !cfg.pill_active(self.id())
     }
 
     fn id(self) -> &'static str {
@@ -44,13 +96,18 @@ impl Account {
         }
     }
 
-    fn status(self, d: &Desktop) -> &'static str {
+    fn cancel(self) -> Row {
+        match self {
+            Self::Spotify => action_row("accounts:cancel", "Waiting for Spotify approval"),
+            Self::Discord => action_row("discord:cancel", "Waiting for Discord approval"),
+            Self::Gmail => action_row("gmail:cancel", "Waiting for Google approval"),
+        }
+    }
+
+    fn status(self, d: &Desktop, session: Session) -> &'static str {
         if self.connected(d) {
             "Connected"
-        } else if self == Self::Spotify && d.player.spotify.authorizing()
-            || self == Self::Discord && d.discord.pending()
-            || self == Self::Gmail && d.gmail.interactive()
-        {
+        } else if session.pending.contains(&Some(self)) {
             "Waiting for approval"
         } else if self.saved(&d.cfg) {
             "Sign-in saved"
@@ -76,18 +133,15 @@ impl Account {
     // A configured public client removes the registration step, never consent.
     // Disabled plugins, hidden voice pills and custom clients keep guided setup.
     fn direct_connect(self, cfg: &Settings) -> Option<&'static str> {
-        if !cfg.enabled(self.plugin().key) {
+        // Gmail needs a scope choice (counts or alerts) even with a bundled ID.
+        if self == Self::Gmail {
             return None;
         }
-        match self {
-            Self::Spotify if cfg.default_client("spotifyApp").is_some() => Some("accounts:library"),
-            Self::Discord
-                if cfg.pill_active("discord") && cfg.default_client("discordApp").is_some() =>
-            {
-                Some("discord:connect")
-            }
-            _ => None,
-        }
+        let fields = self.fields();
+        (cfg.enabled(self.plugin().key)
+            && !self.needs_display(cfg)
+            && cfg.default_client(fields.client).is_some())
+        .then_some(fields.connect)
     }
 
     fn undo(self) -> &'static str {
@@ -105,8 +159,34 @@ impl Account {
     }
 }
 
+pub(super) fn check_requests(cfg: &Settings, session: Session, rows: &mut [Row]) {
+    for account in Account::all() {
+        let Fields {
+            connect, client, ..
+        } = account.fields();
+        let Some(request) = rows.iter_mut().find(|row| row.key == connect) else {
+            continue;
+        };
+        if session.pending.contains(&Some(account)) {
+            *request = account.cancel();
+        } else if account.saved(cfg) {
+            continue;
+        } else if !session.desktop || !session.writable {
+            request.unavailable = Some("Use installed Glass with writable settings");
+        } else if request.unavailable.is_none() {
+            request.unavailable = if account.needs_display(cfg) {
+                Some("Show this pill on a display first")
+            } else if cfg.sign_in_client(client).is_empty() {
+                Some("Save the public app ID first")
+            } else {
+                None
+            };
+        }
+    }
+}
+
 pub(super) fn search_rows() -> impl Iterator<Item = Row> {
-    Account::ALL.into_iter().map(|a| {
+    Account::all().map(|a| {
         action_row(
             &format!("setupAccount:{}", a.id()),
             &format!("{} setup", a.plugin().name),
@@ -139,12 +219,10 @@ pub(super) fn rows(d: &Desktop, session: Session) -> Vec<Row> {
         rows.push(note(
             "Choose an account to connect. You can skip this and come back anytime.",
         ));
-        for account in Account::ALL {
+        for account in Account::all() {
             let name = account.plugin().name;
-            let status = account.status(d);
+            let status = account.status(d, session);
             if status.is_empty()
-                && session.desktop
-                && session.writable
                 && let Some(request) = account.direct_connect(cfg).and_then(&field)
                 && request.unavailable.is_none()
             {
@@ -183,26 +261,12 @@ pub(super) fn rows(d: &Desktop, session: Session) -> Vec<Row> {
 
     let plugin = account.plugin();
     let saved = account.saved(cfg);
-    let (client, guide, connect, disconnect) = match account {
-        Account::Spotify => (
-            "spotifyApp",
-            "accounts:spotify",
-            "accounts:library",
-            "accounts:disconnect",
-        ),
-        Account::Discord => (
-            "discordApp",
-            "accounts:discord",
-            "discord:connect",
-            "discord:unlink",
-        ),
-        Account::Gmail => (
-            "gmailApp",
-            "accounts:gmail",
-            "gmail:connect",
-            "gmail:disconnect",
-        ),
-    };
+    let Fields {
+        client,
+        guide,
+        connect,
+        disconnect,
+    } = account.fields();
     rows.push(action_row("accountBack", "All accounts"));
     rows.push(heading(plugin.name));
     rows.push(note(account.permission()));
@@ -211,7 +275,7 @@ pub(super) fn rows(d: &Desktop, session: Session) -> Vec<Row> {
         ..action_row(plugin.key, &format!("Enable {}", plugin.name))
     });
     let enabled = cfg.enabled(plugin.key);
-    let needs_display = enabled && account != Account::Spotify && !cfg.pill_active(account.id());
+    let needs_display = enabled && account.needs_display(cfg);
     if !enabled && !saved {
         rows.push(note(&format!(
             "Turn on {} above to see the setup steps. You can also choose Done and return later.",
@@ -226,28 +290,21 @@ pub(super) fn rows(d: &Desktop, session: Session) -> Vec<Row> {
             "Choose a display, then return to Accounts to continue.",
         ));
     }
-    if account == Account::Spotify && d.player.spotify.authorizing() {
-        rows.push(action_row(
-            "accounts:cancel",
-            "Waiting for Spotify approval",
-        ));
+    if session.pending.contains(&Some(account)) {
+        rows.push(account.cancel());
     } else if saved || account.connected(d) {
-        rows.push(heading(account.status(d)));
+        rows.push(heading(account.status(d, session)));
         if account == Account::Spotify && enabled {
             rows.push(action_row(connect, "Spotify library"));
         }
         rows.extend(field(disconnect));
         rows.push(note(account.undo()));
-    } else if account == Account::Discord && d.discord.pending() {
-        rows.push(action_row("discord:cancel", "Waiting for Discord approval"));
-    } else if account == Account::Gmail && d.gmail.interactive() {
-        rows.push(action_row("gmail:cancel", "Waiting for Google approval"));
     } else if enabled && !needs_display {
         let direct = account.direct_connect(cfg).is_some();
         if let Some(input) = field(client) {
             if cfg.sign_in_client(client).is_empty() {
                 rows.push(heading("1. Get your public app ID"));
-                rows.push(note("Open the illustrated guide, follow the registration steps and paste only the public ID below. Press Enter to save."));
+                rows.push(note("Open the guide, follow the registration steps and paste only the public ID below. Press Enter to save."));
             } else {
                 rows.push(heading("1. Check your public app ID"));
                 rows.push(note("An ID is already saved. Keep it or paste a different public ID and press Enter to save."));
@@ -265,14 +322,7 @@ pub(super) fn rows(d: &Desktop, session: Session) -> Vec<Row> {
         if account == Account::Gmail {
             rows.extend(field("gmailAlerts"));
         }
-        if let Some(mut request) = field(connect) {
-            if !session.desktop || !session.writable {
-                request.unavailable = Some("Use installed Glass with writable settings");
-            } else if request.unavailable.is_none() && cfg.sign_in_client(client).is_empty() {
-                request.unavailable = Some("Save the public app ID first");
-            }
-            rows.push(request);
-        }
+        rows.extend(field(connect));
         if account == Account::Discord && !d.discord.snapshot().status.is_empty() {
             rows.push(note(d.discord.snapshot().status));
         } else if account == Account::Spotify && !d.player.spotify.message().is_empty() {
@@ -287,23 +337,14 @@ pub(super) fn rows(d: &Desktop, session: Session) -> Vec<Row> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Startup, Status, Update};
+    use super::super::tests::SESSION;
     use super::*;
 
     #[test]
     fn account_overview_only_offers_connect_for_available_bundled_clients() {
         let mut d = Desktop::new();
         d.open_accounts(None);
-        let session = Session {
-            desktop: true,
-            writable: true,
-            reduced_motion: false,
-            tray: false,
-            samples: false,
-            alerts: Status::Off,
-            startup: Startup::Portable,
-            update: Update::Ready,
-        };
+        let session = SESSION;
         let home = rows(&d, session);
         let readonly = rows(
             &d,

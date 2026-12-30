@@ -1,9 +1,11 @@
-//! Ask Explorer's own notification-area chevron to show its flyout.
+//! Explorer's notification area and read-only task button indicators.
 mod artwork;
 mod buttons;
 mod entrance;
+mod status;
 use super::{Window, owner, taskbars, windows};
 pub use buttons::{TrayButton, TrayButtons};
+pub use status::{TaskButtonStatus, task_button_statuses};
 use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},

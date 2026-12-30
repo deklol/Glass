@@ -18,6 +18,10 @@ mod walls;
 use crate::desktop::Desktop;
 use glass_ui::view::{Effect, Rect, View};
 
+pub(crate) fn task_manager_button(v: &mut View, area: Rect) {
+    v.tool(area, '\u{eea1}', "taskManager");
+}
+
 pub(crate) fn tools_rect(v: &View, top: bool) -> Rect {
     Rect::new(
         (v.width - 282.).max(6.),
@@ -95,6 +99,10 @@ fn page_height(d: &Desktop, nominal: f32, margin: f32) -> f32 {
     page_size(d, nominal, margin).height
 }
 
+pub(crate) fn start_at_button(d: &Desktop) -> bool {
+    d.panel == "start" && d.cfg.text("startPlace") == "Start button"
+}
+
 pub(crate) fn placement(d: &Desktop, v: &View) -> (Rect, Effect, f32) {
     let (width, height, owner): (f32, f32, Option<&str>) = match d.panel.as_str() {
         "start" => {
@@ -108,8 +116,15 @@ pub(crate) fn placement(d: &Desktop, v: &View) -> (Rect, Effect, f32) {
         "hardware" => (478., 566., Some("hardware")),
         "gaming" => (500., 576., None),
         "player" => (456., player::height(d), Some("pill")),
-        "quick" | "quick:Tray" | "quick:Mixer" | "quick:WiFi" | "quick:Bluetooth"
-        | "quick:Sound" | "quick:Power" => (384., quick::height(d), Some("status")),
+        "quick" | "quick:Edit" | "quick:Tray" | "quick:Mixer" | "quick:WiFi"
+        | "quick:Bluetooth" | "quick:Sound" | "quick:Power" => {
+            (384., quick::height(d), Some("status"))
+        }
+        "calendar" => (
+            396.,
+            d.home.calendar_height(&d.cfg, &d.time),
+            Some("status"),
+        ),
         "home" => (
             456.,
             d.home.height(&d.cfg, d.track.as_ref(), &d.time),
@@ -123,20 +138,48 @@ pub(crate) fn placement(d: &Desktop, v: &View) -> (Rect, Effect, f32) {
         "history" => (528., 546., Some("apps")),
         "shot" => (720., 492., None),
         "guide" => (544., 468., None),
+        id if let Some(pill) = d.cfg.custom_pill(id) => (356., pill.height(), Some(id)),
         id => {
             let (w, h) = metrics::size(d);
             (w, h, id.strip_prefix("widget:"))
         }
     };
-    let owner = d.panel_source.or(owner);
+    let owner = match d.panel.as_str() {
+        "start" if d.cfg.text("startPlace") == "Screen centre" => None,
+        "switch" if d.cfg.enabled("switchAtBar") => Some("apps"),
+        _ => d.panel_source.or(owner),
+    };
     let anchor = owner.and_then(|k| d.panel_rect(k).or_else(|| d.panel_rect("apps")));
     let split = crate::bar::themes::split(d.cfg.text("theme"));
     let side = owner.is_some_and(|id| crate::bar::themes::on_side(&d.cfg, id));
+    let at_button = start_at_button(d);
     let floating = split
         || side
+        || at_button
+        || d.panel == "switch"
         || d.cfg.enabled("floating")
-        || d.panel.starts_with("widget:")
-        || matches!(d.panel.as_str(), "discord" | "gmail");
+        || d.panel.starts_with("widget:");
+    let start_button = if at_button {
+        let action = if owner == Some("menubar") {
+            "menuStart"
+        } else {
+            "start"
+        };
+        v.hits
+            .iter()
+            .find(|hit| {
+                hit.action == action
+                    && anchor.is_some_and(|r| {
+                        r.contains(
+                            hit.rect.x + hit.rect.width * 0.5,
+                            hit.rect.y + hit.rect.height * 0.5,
+                        )
+                    })
+            })
+            .map(|hit| hit.rect)
+    } else {
+        None
+    };
     let margin = match anchor {
         None => 90.,
         Some(_) if side => 36.,
@@ -149,7 +192,9 @@ pub(crate) fn placement(d: &Desktop, v: &View) -> (Rect, Effect, f32) {
     let (x, y, effect) = if let Some(a) = anchor
         && side
     {
-        let center = if owner == Some("apps") && d.cfg.text("theme") == "Linux" {
+        let center = if let Some(button) = start_button {
+            button.y + button.height * 0.5
+        } else if owner == Some("apps") && d.cfg.text("theme") == "Linux" {
             a.y + a.height - height * 0.5
         } else if owner == Some("apps") {
             a.y + height * 0.5
@@ -176,7 +221,9 @@ pub(crate) fn placement(d: &Desktop, v: &View) -> (Rect, Effect, f32) {
         } else {
             d.top()
         };
-        let x = if owner == Some("status") && !floating {
+        let x = if let Some(button) = start_button {
+            button.x + (button.width - width) * 0.5
+        } else if owner == Some("status") && !floating {
             a.x + a.width - width
         } else {
             a.x + (a.width - width) / 2.
@@ -288,9 +335,13 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
                 "quick:Mixer" => mixer::draw(d, v, r),
                 "switch" => switcher::draw(d, v, r),
                 "start" => start::draw(d, v, r),
-                "quick" | "quick:Tray" | "quick:WiFi" | "quick:Bluetooth" | "quick:Sound"
-                | "quick:Power" => quick::draw(d, v, r),
+                "quick" | "quick:Edit" | "quick:Tray" | "quick:WiFi" | "quick:Bluetooth"
+                | "quick:Sound" | "quick:Power" => quick::draw(d, v, r),
                 "guide" => guide::draw(d, v, r),
+                "calendar" => {
+                    d.max_scroll =
+                        (d.home.calendar_panel(v, body, &d.cfg, &d.time) - r.height).max(0.);
+                }
                 "home" => {
                     let mut body = body;
                     if d.pending_focus
@@ -319,6 +370,7 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
                     }
                 }
                 "shot" => d.home.sketch(v, r),
+                id if let Some(pill) = d.cfg.custom_pill(id) => d.max_scroll = pill.panel(d, v, r),
                 _ => metrics::draw(d, v, r),
             }
             v.clip(None);
@@ -351,15 +403,17 @@ fn player_volume(d: &Desktop, speaker: Rect, v: &mut View) {
     let Some(pill) = d.panel_rect("pill") else {
         return;
     };
+    let zoom = page_zoom(d, 51.).min(((v.height - pill.height - 32.) / 201.).max(0.1));
+    let (width, height) = (51. * zoom, 201. * zoom);
     let r = Rect::new(
-        (speaker.x + speaker.width * 0.5 - 25.5).clamp(7., (v.width - 58.).max(7.)),
+        (speaker.x + (speaker.width - width) * 0.5).clamp(7., (v.width - width - 7.).max(7.)),
         if d.top() {
             pill.y + pill.height + 10.
         } else {
-            pill.y - 211.
+            pill.y - height - 10.
         },
-        51.,
-        201.,
+        width,
+        height,
     );
     let side = crate::bar::themes::on_side(&d.cfg, "pill");
     let r = if side {
@@ -376,7 +430,7 @@ fn player_volume(d: &Desktop, speaker: Rect, v: &mut View) {
     v.effect(Effect::Companion {
         pivot: if d.top() { 0. } else { 1. },
     });
-    v.glass(r, 22., 0.96, d.shadow());
+    v.glass(r, 22. * zoom, 0.96, d.shadow());
     // The bar and slider must share a continuous pointer path.
     let bridge = if d.top() { r.y - 10. } else { r.y };
     let hit = if side {
@@ -390,6 +444,10 @@ fn player_volume(d: &Desktop, speaker: Rect, v: &mut View) {
         Rect::new(r.x, bridge, r.width, r.height + 10.)
     };
     v.hit(hit, "volumeInside");
+    v.page(r, zoom, |v, r| draw_volume(d, v, r));
+}
+
+fn draw_volume(d: &Desktop, v: &mut View, r: Rect) {
     let Some(volume) = d.player_volume() else {
         v.center(r.at(0., 77., r.width, 20.), "No app", 11., v.dim, false);
         v.center(r.at(0., 99., r.width, 20.), "audio", 11., v.dim, false);
@@ -402,20 +460,18 @@ fn player_volume(d: &Desktop, speaker: Rect, v: &mut View) {
         v.ink,
         false,
     );
-    let y = 118. * (1. - volume.percent as f32 / 100.);
+    let level = mixer::Level::from(volume);
+    let y = 118. * (1. - level.fraction);
     v.rect(r.at(23., 38., 5., 118.), 2.5, v.ink, 0.2);
-    v.rect(r.at(23., 38. + y, 5., 118. - y), 2.5, v.accent, 1.);
+    v.rect(
+        r.at(23., 38. + y, 5., 118. - y),
+        2.5,
+        v.accent,
+        level.opacity,
+    );
     v.rect(r.at(18., 31. + y, 15., 15.), 7.5, v.ink, 1.);
     v.hit(r.at(4., 38., 43., 118.), "playerVolume");
-    v.tool(
-        r.at(9., 163., 33., 30.),
-        if volume.muted || volume.percent == 0 {
-            '\u{E74F}'
-        } else {
-            '\u{E767}'
-        },
-        "playerMute",
-    );
+    v.tool(r.at(9., 163., 33., 30.), level.glyph, "playerMute");
 }
 
 #[cfg(test)]

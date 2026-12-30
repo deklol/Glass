@@ -18,6 +18,11 @@ function Assert-Blocked([scriptblock]$Call, [string]$Reason) {
     throw "Expected refusal for $Reason"
 }
 
+Assert-GlassPublishProfile ([pscustomobject]@{Version='0.1.37.0'})
+foreach ($profile in 'SDG','SD-') { Assert-GlassPublishProfile ([pscustomobject]@{ProviderProfile=$profile}) }
+foreach ($profile in '---','S-G','-D-','bad') {
+    Assert-Blocked { Assert-GlassPublishProfile ([pscustomobject]@{ProviderProfile=$profile}) } 'registrations'
+}
 $sha = 'a' * 40
 $hash = 'B' * 64
 $tag = 'v2.10.3'
@@ -78,7 +83,10 @@ function Invoke-GlassGitHub {
             return ($revision | ConvertTo-Json -Depth 4)
         }
         "repos/$repo/git/ref/tags/$tag" { return (@{object=@{sha=$sha}} | ConvertTo-Json) }
-        "repos/$repo/releases/latest" { return ($revision | ConvertTo-Json -Depth 4) }
+        "repos/$repo/releases/latest" {
+            if (!$mock.Duplicate -and !$mock.Published) { throw 'No release' }
+            return ($revision | ConvertTo-Json -Depth 4)
+        }
         "repos/$repo/releases/tags/$tag" { return ($revision | ConvertTo-Json -Depth 4) }
         default { throw "Unexpected request $route" }
     }
@@ -131,7 +139,7 @@ function Start-GlassSetup([string]$Launcher) {
     if ($Launcher -cne (Join-Path $stage 'GlassSetup.exe') -or $args.Count) { throw 'Unexpected setup invocation.' }
     $mock.Managed++
 }
-function Assert-GlassNoHelper { if ($mock.Helper) { throw 'registered' } }
+function Test-GlassCloseInstalled { $mock.Helper }
 function Assert-GlassDetached { if (!$mock.Detached) { throw 'packaged' } }
 function Assert-GlassRegistration($Package, $Kit) {
     if ([version]$Kit.Data.Version -ne $Package.Version -or $Kit.Data.Signer -ne $ExpectedSigner) { throw 'registration mismatch' }
@@ -269,10 +277,25 @@ try {
         Assert-Blocked { Invoke-GlassAppUpdate 'AppApply' $version $cache } 'checksum'
         $asset.digest = "sha256:$hash"
         $mock.Helper = $true
+        if ((Invoke-GlassAppUpdate 'AppStage' '' $cache) -cne "REVIEW $version" -or $mock.Managed) {
+            throw 'Administrator helper must require an explicit Setup review.'
+        }
         Assert-Blocked { Invoke-GlassAppUpdate 'AppApply' $version $cache } 'HELPER'
+        Assert-Blocked { Invoke-GlassAppUpdate 'AppReview' '0.0.0' $cache } 'CHANGED'
+        Assert-Blocked { Invoke-GlassAppUpdate 'AppReview' $version $cache } 'RECOVERY'
+        & {
+            function Open-GlassRecovery { @{Hash='C'*64;Folder='old'} }
+            $extra = Join-Path $stage 'GlassSetup.exe.config'
+            [IO.File]::WriteAllText($extra,'fixture')
+            try { Assert-Blocked { Invoke-GlassAppUpdate 'AppReview' $version $cache } 'VERIFY' }
+            finally { [IO.File]::Delete($extra) }
+            if ((Invoke-GlassAppUpdate 'AppReview' $version $cache) -cne "OPENED $version" -or $mock.Managed -ne 1 -or
+                $mock.Applied -or $mock.Downloads -ne 1) { throw 'Expected only a verified update Setup review.' }
+            $mock.Managed = 0
+        }
         $mock.Helper = $false
         $mock.Detached = $false
-        Assert-Blocked { Invoke-GlassAppUpdate 'AppApply' $version $cache } 'RECOVERY'
+        Assert-Blocked { Invoke-GlassAppUpdate 'AppApply' $version $cache } 'ATTACHED'
         $mock.Detached = $true
         Assert-Blocked { Invoke-GlassAppUpdate 'AppApply' $version $cache } 'RECOVERY'
         if ($mock.Applied) { throw 'Applied without a verified recovery kit.' }

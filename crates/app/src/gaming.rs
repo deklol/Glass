@@ -58,6 +58,10 @@ impl Gaming {
     }
 
     /// Selection only. The caller gates the filter on the switch and detector.
+    pub(crate) fn during(&self, cfg: &Settings, active: bool) -> Option<&Self> {
+        (active && cfg.enabled("game")).then_some(self)
+    }
+
     pub fn hides(&self, id: &str) -> bool {
         self.hidden.contains(id)
     }

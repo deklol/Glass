@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 
 mod access;
 mod fields;
+mod file_hover;
+pub(crate) use file_hover::FileHover;
 
 fn confirmed_power(menu: Option<&str>, label: &str) -> Option<session::Action> {
     let pending = menu?.strip_prefix("reviewPower:")?;
@@ -168,8 +170,10 @@ impl Desktop {
             self.toast.take_if(|(title, ..)| *title == "Gmail");
         }
         self.review_removal = false;
+        self.layout_review = None;
         self.welcome_open = false;
         self.selected_account = None;
+        self.account_guide = None;
         self.selected_pill = None;
         self.selected_display = None;
         if !cfg!(test) && panel == "settings" && self.panel != panel {
@@ -227,14 +231,20 @@ impl Desktop {
             .then(|| Box::new(crate::panels::history::History::open(&self.cfg)));
         self.settings_search = Default::default();
         self.start_search = Default::default();
+        self.start_page = Default::default();
         self.switch_filter = Default::default();
-        self.chatgpt
-            .sync(&self.cfg, panel, false, self.codex_running);
+        self.chatgpt.sync(
+            &self.cfg,
+            panel,
+            false,
+            self.codex_running,
+            self.gaming.during(&self.cfg, self.game_active || self.game),
+        );
         if panel == "clips" {
             self.home.command("home:find")
         }
         self.query.clear();
-        self.selected = if panel == "switch" && self.windows.len() > 1 {
+        self.selected = if panel == "switch" && switcher::count(self) > 1 {
             1
         } else {
             0
@@ -491,12 +501,7 @@ impl Desktop {
     }
 
     fn custom_icon(&mut self, name: &str) -> Result<(), String> {
-        if self.apps.position(name).is_none()
-            && !self
-                .windows
-                .iter()
-                .any(|w| w.app.eq_ignore_ascii_case(name))
-        {
+        if self.apps.position(name).is_none() && !self.windows.iter().any(|w| w.matches_app(name)) {
             return Err("That app is no longer available.".into());
         }
         let Some(path) = files::choose(FileKind::Picture)? else {
@@ -541,6 +546,13 @@ impl Desktop {
     }
 
     fn file(&mut self, cmd: &str) -> Result<(), String> {
+        if cmd == "exportLayout" {
+            if let Some(folder) = files::choose_layout_folder()? {
+                let name = crate::settings::PortableLayout::export(&self.cfg, &folder)?;
+                self.banner(format!("Saved {name}"));
+            }
+            return Ok(());
+        }
         if cmd == "loadAudio" {
             let paths = files::choose_audio()?;
             if paths.is_empty() {
@@ -560,6 +572,7 @@ impl Desktop {
                 return Err("The app list is still loading".into());
             }
             "browseExe" => FileKind::App,
+            "importLayout" => FileKind::Layout,
             "importPill" => FileKind::Pill,
             "loadEdition" => FileKind::Edition,
             _ => FileKind::Picture,
@@ -568,6 +581,11 @@ impl Desktop {
             return Ok(());
         };
         match cmd {
+            "importLayout" => {
+                let layout = crate::settings::PortableLayout::read(&path)?;
+                self.command("settings:General");
+                self.layout_review = Some(Box::new(layout));
+            }
             "browseExe" => {
                 let mut saved = self
                     .cfg
@@ -675,8 +693,9 @@ impl Desktop {
         }
     }
 
-    fn command(&mut self, action: &str) {
+    pub(crate) fn command(&mut self, action: &str) {
         let reviewed = std::mem::take(&mut self.review_removal);
+        let layout = self.layout_review.take();
         if self.panel == "settings" {
             self.settings_search = Default::default();
         }
@@ -690,6 +709,9 @@ impl Desktop {
         let (key, arg) = action.split_once(':').unwrap_or((action, ""));
         let index = arg.parse::<usize>().ok();
         match key {
+            "startFolder" | "startPin" if self.panel == "start" => {
+                start::folders::command(self, key, arg);
+            }
             "menuStart" | "menuSearch" | "menuClips" => {
                 self.open(if key == "menuClips" { "clips" } else { "start" });
                 self.panel_source = Some("menubar");
@@ -731,10 +753,33 @@ impl Desktop {
                     self.banner("Could not start the Windows hidden icons request.");
                 }
             }
-            "customPill" if self.cfg.pill_active(arg) => {
-                if let Some(pill) = self.cfg.custom_pill(arg) {
-                    let target = pill.action();
-                    let source = self.cfg.pill_id(arg);
+            "customPill" | "pillRow" => {
+                let (id, row) = arg.split_once(':').unzip();
+                let id = id.unwrap_or(arg);
+                if let Some(pill) = self.cfg.custom_pill(id)
+                    && let Some(slot) = self.cfg.pill_id(id)
+                    && self.cfg.pill_active(id)
+                {
+                    let target = match key {
+                        "pillRow" if self.panel == slot && self.panel_source == Some(slot) => {
+                            let Some(dest) = row
+                                .and_then(|s| s.parse().ok())
+                                .and_then(|i| pill.destination(i))
+                            else {
+                                return;
+                            };
+                            dest
+                        }
+                        "customPill" if row.is_none() => {
+                            if pill.has_panel() {
+                                slot
+                            } else {
+                                pill.action()
+                            }
+                        }
+                        _ => return,
+                    };
+                    let source = Some(slot);
                     let panel = if target == "settings:Pills" {
                         "settings"
                     } else {
@@ -754,7 +799,12 @@ impl Desktop {
             }
             "clockHome" | "trayQuick" => {
                 let (page, source) = if key == "clockHome" {
-                    ("home", "status")
+                    let panel = match self.cfg.text("clockClick") {
+                        "Calendar" => "calendar",
+                        "Quick settings" => "quick",
+                        _ => "home",
+                    };
+                    (panel, "status")
                 } else {
                     ("quick:Tray", "tray")
                 };
@@ -849,7 +899,14 @@ impl Desktop {
                 self.open(if self.panel == key { "" } else { key });
             }
             "gaming" => self.changed |= self.gaming.command(arg, &self.cfg),
-            "setupAccount" | "manageAccount" if self.panel == "settings" => {
+            "guideBack" if self.panel == "guide" => {
+                if let Some(guide) = self.account_guide.take() {
+                    guide.back(self);
+                }
+            }
+            "setupAccount" | "manageAccount"
+                if self.panel == "settings" || self.account_guide.is_some() =>
+            {
                 if let Some(account) = preferences::Account::parse(arg) {
                     self.open_accounts(Some(account));
                 }
@@ -883,10 +940,8 @@ impl Desktop {
             }
             "accounts" if matches!(self.panel.as_str(), "settings" | "player" | "guide") => {
                 match arg {
-                    "spotify" | "discord" | "gmail" | "codex"
-                        if !glass_platform::player::open_guide(arg) =>
-                    {
-                        self.banner("Open docs/accounts.html from the Glass release.");
+                    "spotify" | "discord" | "gmail" | "codex" => {
+                        preferences::AccountGuide::open(self, arg)
                     }
                     "cancel" if self.panel == "settings" && self.player.spotify.authorizing() => {
                         if let Err(reason) = self.player.spotify.cancel_sign_in() {
@@ -1015,7 +1070,7 @@ impl Desktop {
                     self.banner(message);
                 }
             }
-            "switch" | "start" | "home" | "quick" | "clips" | "guide" | "widget"
+            "switch" | "start" | "home" | "calendar" | "quick" | "clips" | "guide" | "widget"
                 if key != "home" || arg.is_empty() =>
             {
                 if self.panel == action {
@@ -1025,6 +1080,23 @@ impl Desktop {
                 }
             }
             "device" => self.device_command(arg),
+            "tileSlot" | "tilePick" | "tileReset" => self.edit_shortcuts(key, index),
+            "pickColor" if self.panel == "quick" && arg.is_empty() => {
+                let initial =
+                    crate::settings::colours::preview(&self.cfg, "accent", self.light_mode);
+                match files::pick_color(initial) {
+                    Ok(Some(rgb)) => {
+                        let value = format!("#{rgb:06X}");
+                        if glass_platform::clipboard::copy_selection(&value) {
+                            self.banner(format!("Copied {value}"));
+                        } else {
+                            self.banner("Could not copy the colour");
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(message) => self.banner(message),
+                }
+            }
             "pickColor" | "pickStripColor" if self.panel == "settings" => {
                 let field = match (key, arg) {
                     ("pickStripColor", _) => "stripColor",
@@ -1052,7 +1124,9 @@ impl Desktop {
                 crate::settings::colours::clear(&mut self.cfg);
                 self.changed = true;
             }
-            "checkUpdate" | "stageUpdate" | "applyUpdate" if self.panel == "settings" => {
+            "checkUpdate" | "stageUpdate" | "reviewUpdate" | "applyUpdate"
+                if self.panel == "settings" =>
+            {
                 self.request_update(key);
             }
             "author" if self.panel == "settings" => {
@@ -1081,7 +1155,19 @@ impl Desktop {
                     self.banner("Clipboard busy. Try copying the template again.");
                 }
             }
-            "importPill" if self.panel == "settings" => {
+            "cancelLayout" => {}
+            "applyLayout" if self.panel == "settings" => {
+                if let Some(layout) = layout {
+                    match layout.apply(&mut self.cfg) {
+                        Ok(()) => {
+                            self.changed = true;
+                            self.banner("Layout applied");
+                        }
+                        Err(reason) => self.banner(reason),
+                    }
+                }
+            }
+            "importPill" | "exportLayout" | "importLayout" if self.panel == "settings" => {
                 if let Err(message) = self.file(action) {
                     self.banner(message);
                 }
@@ -1146,6 +1232,13 @@ impl Desktop {
             }
             "home" => {
                 self.home.command(action);
+                if matches!(arg, "extendTimer" | "pause" | "stop") {
+                    self.changed |= self.cfg.enabled("resumeTimer");
+                    return;
+                }
+                if matches!(arg, "clockMode" | "watch" | "split" | "resetWatch") {
+                    return;
+                }
                 if arg.starts_with("clip:") {
                     self.open("clips")
                 }
@@ -1185,6 +1278,22 @@ impl Desktop {
             "picture" if self.panel == "widget:wallpaper" => {
                 self.choose_wallpaper(arg);
                 self.open("");
+            }
+            "pickStartPicture" if self.panel == "settings" => {
+                let picture = files::choose(FileKind::Picture)
+                    .and_then(|path| path.as_deref().map(files::checked_picture).transpose());
+                match picture {
+                    Ok(Some(image)) => match self.cfg.set_start_picture(image) {
+                        Ok(()) => self.changed = true,
+                        Err(reason) => self.banner(reason),
+                    },
+                    Ok(None) => {}
+                    Err(reason) => self.banner(reason),
+                }
+            }
+            "clearStartPicture" if self.panel == "settings" => {
+                self.cfg.clear_start_picture();
+                self.changed = true;
             }
             "set" => {
                 if let Some((k, s)) = arg.split_once(':') {
@@ -1241,6 +1350,7 @@ impl Desktop {
             {
                 self.open("chatgpt")
             }
+            "forecast" if self.panel == "widget:weather" => self.insights.select_forecast(arg),
             "refreshPublic" if self.panel.strip_prefix("widget:") == Some(arg) => {
                 if let Err(message) = self.insights.refresh(&self.cfg, arg) {
                     self.banner(message);
@@ -1306,6 +1416,20 @@ impl Desktop {
                 }
             }
             "answer" => self.banner(format!("Result · {arg}")),
+            "copyAnswer"
+                if self.panel == "start"
+                    && self
+                        .start_search
+                        .command(self.selected)
+                        .as_deref()
+                        .is_some_and(|s| s.strip_prefix("answer:") == Some(arg)) =>
+            {
+                self.banner(if glass_platform::clipboard::copy_selection(arg) {
+                    "Result copied"
+                } else {
+                    "Could not copy the result"
+                });
+            }
             "reveal" => {
                 self.open("");
                 if self.cfg.enabled("animate") {
@@ -1396,6 +1520,10 @@ impl Desktop {
                     return;
                 };
                 if key == "hide" {
+                    if window.icon_name().is_none() {
+                        self.banner("Windows could not identify the app to hide");
+                        return;
+                    }
                     if !self.pins.hidden.contains(&window.app) {
                         self.pins.hidden.push(window.app.clone());
                     }
@@ -1472,7 +1600,13 @@ impl Desktop {
                 let name = &self.apps[i];
                 match key {
                     "pin" => self.pins.toggle_bar(name),
-                    "pinStart" => toggle(&mut self.pins.start, name),
+                    "pinStart" => {
+                        self.pins.toggle_start(name);
+                        self.start_search.pin_slots = None;
+                        if !self.start_page.root() {
+                            start::folders::go(self, Default::default());
+                        }
+                    }
                     "tray" => {
                         toggle(&mut self.pins.tray, name);
                         self.cfg
@@ -1500,7 +1634,7 @@ impl Desktop {
             }
             "power" => self.menu = Some(("power".into(), self.pointer.0, self.pointer.1)),
             "reviewPower"
-                if menu_key == Some("power")
+                if matches!(menu_key, Some("power" | "startTools"))
                     && session::available()
                     && session::Action::parse(arg).is_some() =>
             {
@@ -1546,7 +1680,8 @@ impl Desktop {
                 if key == "pinName" {
                     self.pins.toggle_bar(arg)
                 } else {
-                    toggle(&mut self.pins.start, arg)
+                    self.pins.toggle_start(arg);
+                    self.start_search.pin_slots = None;
                 }
                 self.changed = true;
             }
@@ -1594,12 +1729,30 @@ impl Desktop {
         }
     }
 
+    pub(crate) fn bar_edges(
+        &self,
+        screen: Option<glass_platform::Display>,
+    ) -> glass_ui::view::RevealEdges {
+        let position = self.cfg.display_position(screen);
+        let top = position == "Top" || crate::bar::themes::split(self.cfg.display_theme(screen));
+        glass_ui::view::RevealEdges::new(position, top)
+    }
+
+    pub(crate) fn should_hide_bar(&self, screen: Option<glass_platform::Display>) -> bool {
+        let mode = self.cfg.display_hide(screen);
+        let covered = mode == "When in the way"
+            && match screen {
+                Some(display) => self
+                    .windows
+                    .iter()
+                    .any(|w| w.display == Some(display.id) && w.maximized),
+                None => self.samples.maximized() || self.windows.iter().any(|w| w.maximized),
+            };
+        auto_hide(mode, covered)
+    }
+
     fn at_edge(&self, x: f32, y: f32) -> bool {
-        glass_ui::view::RevealEdges::new(self.cfg.text("position"), self.top()).contains(
-            self.size,
-            (x, y),
-            6.,
-        )
+        self.bar_edges(self.display).contains(self.size, (x, y), 6.)
     }
 
     fn over_bar(&self, x: f32, y: f32) -> bool {
@@ -1615,7 +1768,7 @@ impl Desktop {
                 self.windows
                     .iter()
                     .find(|w| w.id == window)
-                    .map(|w| w.app.as_str())
+                    .and_then(|w| w.icon_name())
             }
             _ => None,
         }
@@ -1685,6 +1838,9 @@ impl Desktop {
             self.last_seen = Instant::now();
         }
         let Some(mut p) = self.pressed.take() else {
+            if changed && hover.starts_with("activate:") && self.cfg.number("previewDelay") == 0 {
+                self.check_deadlines();
+            }
             return resumed
                 || changed
                 || self.volume != volume_was_visible
@@ -1732,7 +1888,11 @@ impl Desktop {
 
     pub fn check_deadlines(&mut self) -> bool {
         if self.game || self.suspended {
+            self.file_hover.reset();
             return false;
+        }
+        if self.advance_file_hover(Instant::now(), sources::activate) {
+            return true;
         }
         let mut dirty = self.hint_due && self.hover_at.elapsed().as_millis() >= 550;
         self.hint_due &= !dirty;
@@ -1764,10 +1924,7 @@ impl Desktop {
             && self.pressed.is_none()
             && !self.widgets.active()
         {
-            let hide = auto_hide(
-                self.cfg.text("hide"),
-                self.samples.maximized() || self.windows.iter().any(|w| w.maximized),
-            );
+            let hide = self.should_hide_bar(self.display);
             if !hide && self.hidden {
                 self.hidden = false;
                 dirty = true;
@@ -1788,7 +1945,13 @@ impl Desktop {
             }
             let delay = self.hover_at.elapsed().as_millis();
             let id = if let Some(id) = self.hover.strip_prefix("activate:") {
-                id.parse().ok()
+                id.parse()
+                    .ok()
+                    .filter(|&id| match self.cfg.text("previewMode") {
+                        "Off" => self.tooltip == Some(id),
+                        "Multiple windows" => self.group_neighbour(id, false).is_some(),
+                        _ => true,
+                    })
             } else if let Some(name) = self.hover.strip_prefix("sample:toggle:") {
                 crate::desktop::samples::hop_id(name)
             } else if !self.cfg.enabled("labels") {
@@ -1804,16 +1967,15 @@ impl Desktop {
             let over_launcher = self
                 .panel_rect("apps")
                 .is_some_and(|r| r.contains(self.pointer.0, self.pointer.1));
-            if id.is_some()
-                && over_launcher
-                && self.tooltip != id
-                && delay
-                    >= if id != Some(0) && self.tooltip.is_some() {
-                        60
-                    } else {
-                        450
-                    }
-            {
+            let mut wait = if id.is_some_and(|id| id > 0) {
+                self.cfg.number("previewDelay") as u128
+            } else {
+                450
+            };
+            if id != Some(0) && self.tooltip.is_some() {
+                wait = wait.min(60);
+            }
+            if id.is_some() && over_launcher && self.tooltip != id && delay >= wait {
                 self.tooltip = id;
                 self.tip_page = 0;
                 dirty = true
@@ -1832,7 +1994,61 @@ impl Desktop {
         dirty
     }
 
+    // Foreground changes reorder the Windows list. Walk a stable order so a
+    // three-window group cannot get stuck alternating between the first two.
+    fn group_neighbour(&self, id: isize, reverse: bool) -> Option<isize> {
+        let source = self.windows.iter().find(|w| w.id == id)?;
+        crate::bar::preview_group(self, &self.windows, source)
+            .map(|w| w.id)
+            .filter(|&other| other != id)
+            .min_by_key(|&other| {
+                if reverse {
+                    id.wrapping_sub(other) as usize
+                } else {
+                    other.wrapping_sub(id) as usize
+                }
+            })
+    }
+
+    fn grouped_click(&mut self, action: &str, x: f32, y: f32) -> bool {
+        if !self.panel.is_empty() || !self.panel_rect("apps").is_some_and(|r| r.contains(x, y)) {
+            return false;
+        }
+        let mode = self.cfg.text("groupClick");
+        if mode == "Activate" {
+            return false;
+        }
+        let Some(id) = action
+            .strip_prefix("activate:")
+            .and_then(|s| s.parse().ok())
+        else {
+            return false;
+        };
+        let Some(next) = self.group_neighbour(id, false) else {
+            return false;
+        };
+        if mode == "Show previews" {
+            self.tooltip = Some(id);
+            self.tip_page = 0;
+        } else {
+            self.command(&format!("activate:{next}"));
+        }
+        true
+    }
+
+    fn step_quick_slider(&mut self, delta: i32, brightness: bool) {
+        if brightness {
+            // The preview brightness is local to the window.
+            self.brightness = (i32::from(self.brightness) + delta).clamp(10, 100) as u8;
+        } else if let Some(level) = self.devices.volume().or_else(|| self.media.system_volume()) {
+            self.volume_level(false, f32::from(level.percent) + delta as f32);
+        }
+    }
+
     fn wheel(&mut self, delta: f32) {
+        if !delta.is_finite() || delta == 0. {
+            return;
+        }
         if let Some(history) = &mut self.clip_history {
             history.cancel();
         }
@@ -1846,7 +2062,7 @@ impl Desktop {
             self.nav_scroll = (self.nav_scroll - delta * 38.).clamp(0., limit);
             return;
         }
-        if matches!(self.panel.as_str(), "home" | "clips")
+        if matches!(self.panel.as_str(), "home" | "calendar" | "clips")
             && let Some(r) = self.panel_bounds
             && self.home.scroll(
                 delta,
@@ -1863,6 +2079,18 @@ impl Desktop {
                 self.pointer.1,
                 self.size.0,
                 self.size.1,
+            );
+            return;
+        }
+        if matches!(self.panel.as_str(), "quick" | "quick:Mixer" | "quick:Sound")
+            && matches!(
+                self.hover.as_str(),
+                "master" | "exampleLevel" | "brightness"
+            )
+        {
+            self.step_quick_slider(
+                (delta * 2.).round().clamp(-100., 100.) as i32,
+                self.hover == "brightness",
             );
             return;
         }
@@ -1886,6 +2114,18 @@ impl Desktop {
                     .panel_rect(id)
                     .is_some_and(|r| r.contains(self.pointer.0, self.pointer.1))
         };
+        if over("apps")
+            && self.cfg.enabled("wheelWindows")
+            && self.menu.is_none()
+            && let Some(id) = self
+                .hover
+                .strip_prefix("activate:")
+                .and_then(|s| s.parse().ok())
+            && let Some(next) = self.group_neighbour(id, delta > 0.)
+        {
+            self.command(&format!("activate:{next}"));
+            return;
+        }
         let player_slider =
             self.panel == "player" && matches!(self.hover.as_str(), "appLevel" | "playerMute");
         if let Some(target) =
@@ -1965,6 +2205,10 @@ impl Desktop {
                 self.focus = None;
             } else if self.review_removal {
                 self.command("cancelRemoval")
+            } else if self.layout_review.is_some() {
+                self.command("cancelLayout")
+            } else if self.panel == "start" && !self.start_page.root() {
+                self.command("startFolder:back")
             } else if !self.query.is_empty()
                 && (self.panel == "settings"
                     || self.panel == "player"
@@ -1974,6 +2218,8 @@ impl Desktop {
                 self.command("clear")
             } else if self.panel == "player" && self.player.browsing_tracks() {
                 self.command("music:library")
+            } else if self.panel == "guide" && self.account_guide.is_some() {
+                self.command("guideBack")
             } else if self.panel == "settings" && self.selected_display.is_some() {
                 self.command("settings:Displays");
             } else if self.panel == "settings" && self.selected_account.is_some() {
@@ -2031,6 +2277,31 @@ impl Desktop {
             }
             return;
         }
+        if self.panel == "start" && ctrl && !shift && start::folders::reorder(self, k) {
+            return;
+        }
+        if self.panel == "start"
+            && self.menu.is_none()
+            && !ctrl
+            && !shift
+            && !self.command_focused()
+            && start::navigate_list(self, k)
+        {
+            return;
+        }
+        if k == Key::Right
+            && !ctrl
+            && !shift
+            && self.panel == "start"
+            && self.start_page.root()
+            && self.field == "query"
+            && !self.command_focused()
+            && self.draft.at_end()
+            && !self.query.trim().is_empty()
+            && start::app_menu(self)
+        {
+            return;
+        }
         if self.field_key(k, ctrl, shift) {
             return;
         }
@@ -2039,6 +2310,14 @@ impl Desktop {
         }
         if ctrl {
             match k {
+                Key::Other(87) if self.panel == "switch" && self.menu.is_none() && !shift => {
+                    let selected = switcher::filtered(self)
+                        .nth(self.selected)
+                        .map(|window| window.id);
+                    if let Some(id) = selected {
+                        self.command(&format!("closeApp:{id}"));
+                    }
+                }
                 Key::Other(70) if self.panel == "settings" => {
                     self.focus_field("query");
                     self.text_command("all");
@@ -2145,6 +2424,7 @@ impl Desktop {
         }
         if self.panel == "start"
             && matches!(k, Key::Up | Key::Down | Key::Enter)
+            && self.start_page.root()
             && !self.query.trim().is_empty()
             && self.menu.is_none()
             && !self.command_focused()
@@ -2247,25 +2527,12 @@ impl Desktop {
                             self.seek(seconds);
                         }
                     }
-                    "brightness" => {
-                        self.brightness =
-                            (i32::from(self.brightness) + direction).clamp(10, 100) as u8
+                    "master" | "exampleLevel" | "brightness" => {
+                        self.step_quick_slider(direction, cmd == "brightness");
                     }
-                    "exampleLevel" => {
-                        if let Some(v) = self.devices.volume() {
-                            self.devices
-                                .set_volume((i32::from(v.percent) + direction).clamp(0, 100) as u8);
-                        }
-                    }
-                    "master" | "playerVolume" | "appLevel" => {
-                        let player = cmd != "master";
-                        let volume = if player {
-                            self.player_volume()
-                        } else {
-                            self.media.system_volume()
-                        };
-                        if let Some(v) = volume {
-                            self.volume_level(player, f32::from(v.percent) + direction as f32);
+                    "playerVolume" | "appLevel" => {
+                        if let Some(v) = self.player_volume() {
+                            self.volume_level(true, f32::from(v.percent) + direction as f32);
                         }
                     }
                     _ => {}
@@ -2285,11 +2552,18 @@ impl Desktop {
     }
 
     pub fn input(&mut self, event: Event) -> bool {
+        if matches!(
+            event,
+            Event::Cancel | Event::FileDrag(None) | Event::Down(..)
+        ) {
+            self.file_hover.reset();
+        }
         // First use may be dismissed by Setup only until the user takes over.
         if self.welcome_open
             && !matches!(
                 event,
                 Event::Move(..)
+                    | Event::FileDrag(_)
                     | Event::Cancel
                     | Event::Tick
                     | Event::FullscreenUnavailable
@@ -2335,6 +2609,7 @@ impl Desktop {
         match event {
             Event::Access(hit, action) => return self.access(&hit, action),
             Event::Move(x, y) => return self.move_pointer(x, y),
+            Event::FileDrag(point) => return self.file_drag(point),
             Event::Down(hit, x, y, previous) => {
                 self.pointer = (x, y);
                 if self.block_click.is_some_and(|until| Instant::now() < until) {
@@ -2378,10 +2653,20 @@ impl Desktop {
                     .get(..self.widget_hits)
                     .is_some_and(|hits| hits.contains(&hit));
                 let drag = Drag::begin(self, &hit, x, y);
-                let minimize = drag.as_ref().is_some_and(|drag| {
-                    matches!(drag.source, Source::Launcher(id) if id > 0 && (previous == Some(id)
-                    || self.windows.iter().any(|w| w.id == id && sources::is_foreground(w))))
-                });
+                // Locking the layout disables dragging only, never click-to-minimise.
+                let minimize = self.panel.is_empty()
+                    && self.panel_rect("apps").is_some_and(|r| r.contains(x, y))
+                    && hit
+                        .action
+                        .strip_prefix("activate:")
+                        .and_then(|s| s.parse().ok())
+                        .is_some_and(|id| {
+                            previous == Some(id)
+                                || self
+                                    .windows
+                                    .iter()
+                                    .any(|w| w.id == id && sources::is_foreground(w))
+                        });
                 self.pressed = Some(Press {
                     minimize,
                     drag,
@@ -2411,6 +2696,9 @@ impl Desktop {
                         );
                         if let Some(drag) = &p.drag {
                             self.dropped = drag.key(self);
+                            if let Source::StartPin(from) = drag.source {
+                                start::folders::drop_pin(self, from, hit.as_ref(), x);
+                            }
                             if let Source::Preview(id) = drag.source {
                                 self.tooltip = None;
                                 self.command(&format!("dropWindow:{id}"));
@@ -2441,6 +2729,8 @@ impl Desktop {
                     {
                         if let Some(arg) = p.hit.action.strip_prefix("mixForce:") {
                             self.confirm_mixer_close(arg);
+                        } else if self.grouped_click(&p.hit.action, x, y) {
+                            return true;
                         } else if p.minimize
                             && let Some(id) = p.hit.action.strip_prefix("activate:")
                         {
@@ -2494,7 +2784,14 @@ impl Desktop {
                     self.command(&format!("wd:settings:{id}"))
                 } else {
                     let key = match hit.map(|h| h.action).as_deref() {
-                        Some("start" | "power") => "power".into(),
+                        Some(s) if s.starts_with("startPin:") && self.panel == "start" => {
+                            let Some(key) = start::folders::context(self, s) else {
+                                return false;
+                            };
+                            key
+                        }
+                        Some("start" | "menuStart") => "startTools".into(),
+                        Some("power") => "power".into(),
                         Some(s) if s.starts_with("activate:") => {
                             let Some(key) = menu::window_key(s, &self.windows) else {
                                 return false;
@@ -2614,6 +2911,156 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "synthetic window order and display selection"]
+    fn trial_group_cycle_and_switcher_follow_windows_across_displays() {
+        use glass_platform::{Display, Host, sources::Window};
+        let mut d = Desktop::new();
+        d.cfg = crate::settings::Settings::default();
+        d.windows = [3, 1, 2]
+            .map(|id| {
+                let mut w = Window::fixture();
+                w.id = id;
+                w.app = "Firefox".into();
+                w.display = Some(if id == 1 { 1 } else { 2 });
+                w
+            })
+            .into();
+        assert_eq!(d.group_neighbour(1, false), Some(2));
+        d.windows.reverse();
+        assert_eq!(d.group_neighbour(2, false), Some(3));
+        assert_eq!(d.group_neighbour(3, false), Some(1));
+        assert_eq!(d.group_neighbour(1, true), Some(3));
+        if !d.cfg.enabled("switchHere") {
+            d.cfg.toggle("switchHere");
+        }
+        d.query = "fire".into();
+        for (id, count) in [(1, 1), (2, 2), (3, 0), (1, 1)] {
+            d.display = Some(Display {
+                id,
+                primary: id == 1,
+            });
+            assert_eq!(switcher::count(&d), count);
+            if count == 0 {
+                assert!(!d.alt_tab_enabled());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "offscreen keyboard and dashboard controls with synthetic data"]
+    fn trial_start_shortcuts_and_custom_popout_use_native_actions() {
+        use glass_ui::view::{Application, View};
+        let mut d = Desktop::new();
+        d.cfg = crate::settings::Settings::default();
+        d.set_apps(vec!["Text Editor".into()]);
+        let draw = |d: &mut Desktop| {
+            let mut v = View::new(1920., 1080., (-1., -1.), false);
+            v.collect_access = true;
+            d.draw(&mut v);
+            v
+        };
+        d.open("start");
+        d.focus_field("query");
+        for ch in "editor".chars() {
+            d.input(Event::Text(ch));
+        }
+        draw(&mut d);
+        d.input(Event::Key(Key::Left, false, false));
+        d.input(Event::Key(Key::Right, false, false));
+        assert!(d.menu.is_none());
+        d.input(Event::Key(Key::Right, false, false));
+        assert_eq!(d.menu.as_ref().map(|m| m.0.as_str()), Some("launch:0"));
+        draw(&mut d);
+        d.input(Event::Key(Key::Escape, false, false));
+        assert_eq!(d.query, "editor");
+        d.open("");
+        let (id, _) = d
+            .cfg
+            .import_pill(include_bytes!("../../../examples/dashboard.json"))
+            .unwrap();
+        let open = format!("customPill:{id}");
+        let route = format!("pillRow:{id}:2");
+        d.command(&route);
+        assert!(d.panel.is_empty());
+        d.command(&open);
+        assert_eq!(d.panel, id);
+        let v = draw(&mut d);
+        assert!(d.actions.iter().any(|h| h.action == route));
+        assert!(
+            v.accessible
+                .iter()
+                .any(|item| item.hit.action == route && item.name.contains("Audio"))
+        );
+        assert!(
+            !d.actions
+                .iter()
+                .any(|h| h.action == format!("pillRow:{id}:3"))
+        );
+        d.command(&format!("pillRow:{id}:999"));
+        assert_eq!(d.panel, id);
+        d.command(&route);
+        assert_eq!(d.panel, "quick:Mixer");
+        assert_eq!(d.panel_source, Some(id));
+    }
+
+    #[test]
+    fn account_guides_stay_local_and_restore_the_caller_without_consent() {
+        use glass_ui::view::{Rect, View};
+        let mut d = Desktop::new();
+        d.cfg = crate::settings::Settings::default();
+        d.cfg.toggle("manualClients");
+        for (name, destination, text) in [
+            (
+                "spotify",
+                "setupAccount:spotify",
+                glass_platform::spotify::REDIRECT_URI,
+            ),
+            (
+                "discord",
+                "setupAccount:discord",
+                "http://127.0.0.1/callback",
+            ),
+            ("gmail", "setupAccount:gmail", "gmail.metadata"),
+            ("codex", "settings:Codex", "UserPromptSubmit"),
+        ] {
+            d.open("guide");
+            d.command(&format!("accounts:{name}"));
+            let area = Rect::new(0., 0., 460., 2000.);
+            let mut v = View::new(area.width, area.height, (-1., -1.), false);
+            v.collect_access = true;
+            v.layer("guide", area);
+            v.clip(Some(area));
+            d.account_guide.as_ref().unwrap().draw(&d, &mut v, area);
+            assert_eq!(v.current_clip(), Some(area));
+            assert!(
+                v.accessible.iter().any(|item| item.name.contains(text)),
+                "{name}"
+            );
+            assert!(v.hits.iter().any(|hit| hit.action == "guideBack"));
+            assert!(v.hits.iter().any(|hit| hit.action == destination));
+            d.command(destination);
+            assert!(d.account_guide.is_none());
+            assert_eq!(d.panel, "settings");
+            assert_eq!(d.selected_account, preferences::Account::parse(name));
+            d.query = "setup guide".into();
+            d.command(&format!("accounts:{name}"));
+            d.input(Event::Key(Key::Escape, false, false));
+            assert!(d.account_guide.is_none());
+            assert_eq!(d.query, "setup guide");
+            assert_eq!(d.selected_account, preferences::Account::parse(name));
+        }
+        d.open("player");
+        d.command("music:setup");
+        d.query = "partial".into();
+        d.command("accounts:spotify");
+        d.command("guideBack");
+        assert_eq!(d.panel, "player");
+        assert_eq!(d.player.submit(), Some("connect"));
+        assert_eq!(d.query, "partial");
+        assert!(!d.discord.pending() && !d.player.spotify.busy() && !d.gmail.busy());
+    }
 
     #[test]
     fn installed_setup_routes_existing_accounts_without_starting_authorisation() {

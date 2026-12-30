@@ -16,7 +16,9 @@ The idle option waits while Glass detects a game, voice call, playing media, tim
 
 Glass keeps downloaded kits under `%LOCALAPPDATA%\Glass.Updates\Glass-<version>`. On restart it checks the stable tag, digest, publisher, signed setup and installed version again. The matching previous kit must be in this cache, the command-line tool's default folder or an accessible release with that exact tag. Recovery receipts are in `%LOCALAPPDATA%\Glass.Recovery`. Keep the original kits and your independently recorded digests for rollback.
 
-If the previous kit is unavailable, Windows keeps the updater inside the package being replaced, or the optional administrator close task is installed, use the reviewed manual setup below. Background updates cannot change that permission, change certificate trust or request elevation. A different signer requires a separate migration.
+When the optional administrator close task is installed, Glass downloads and verifies the update, then shows **Open Setup** instead of restarting automatically. Selecting it checks the release, signature, cached files and recovery kit again before opening the signed update wizard. Keep Glass running to review your choices. Setup may ask for separate Windows approval to remove the old permission and register the new one. Neither background mode opens Setup or changes permissions.
+
+If the previous kit is unavailable or Windows keeps the updater inside the package being replaced, use the reviewed manual setup below. Background updates cannot change certificate trust or request elevation. A different signer requires a separate migration.
 
 ## Manual setup
 

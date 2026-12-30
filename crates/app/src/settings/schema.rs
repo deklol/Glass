@@ -48,6 +48,8 @@ pub(crate) const WIDGETS: [(&str, &str, i32); 4] = [
 ];
 pub const WALLPAPERS: &[&str] = &["Ronda", "Dawn", "Glow", "Bloom"];
 pub(super) const PILL_DISPLAYS: &[&str] = &["All", "Primary", "Secondary", "None"];
+pub(super) const EDGES: &[&str] = &["Top", "Bottom", "Left", "Right"];
+pub(super) const HIDE_MODES: &[&str] = &["Never", "When in the way", "Always"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Control {
@@ -65,6 +67,16 @@ pub(super) enum Control {
 
 type Field = (&'static str, &'static str, Control);
 const TASKBAR_CLOCK: &[Field] = &[
+    (
+        "battery",
+        "Battery percentage",
+        Choice(&["Hidden", "Always", "20% or less"], 0),
+    ),
+    (
+        "clockClick",
+        "Click the clock to open",
+        Choice(&["Home", "Calendar", "Quick settings"], 0),
+    ),
     (
         "taskbarDate",
         "Taskbar date format",
@@ -106,6 +118,11 @@ const NOW_PLAYING: &[Field] = &[
         "mediaProgress",
         "Playback progress on play button",
         Toggle(true),
+    ),
+    (
+        "mediaLine",
+        "Thin progress line in Now Playing",
+        Toggle(false),
     ),
     ("spotify", "Playback buttons in Now Playing", Toggle(true)),
     ("", "Audio glow", Heading),
@@ -156,6 +173,11 @@ const FORMS: [&[Field]; PAGES.len()] = [
             Action("Set up"),
         ),
         ("name", "Display name in Start and greetings", Text("")),
+        (
+            "quick:Edit",
+            "Quick settings shortcuts",
+            Action("Customise"),
+        ),
         ("scale", "Taskbar and menu size", Range(75, 130, 100)),
         ("clock", "Clock", Choice(&["12 h", "24 h"], 0)),
         ("monday", "Week starts on Monday", Toggle(true)),
@@ -171,6 +193,16 @@ const FORMS: [&[Field]; PAGES.len()] = [
             Action("Pause preview"),
         ),
         ("", "Layout", Heading),
+        (
+            "exportLayout",
+            "Save a personal layout",
+            Action("Export to folder"),
+        ),
+        (
+            "importLayout",
+            "Review a saved layout",
+            Action("Import layout"),
+        ),
         ("reset", "Restore default layout", Action("Reset layout")),
     ],
     &[
@@ -288,15 +320,26 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ("preset:equal", "Style presets", Action("Equal heights")),
         ("preset:original", "Style presets", Action("Original")),
         (
+            "lockLayout",
+            "Lock pill and app positions against dragging",
+            Toggle(false),
+        ),
+        (
             "startIcon",
             "Start icon",
             Choice(crate::bar::start_icon::NAMES, 0),
         ),
         (
-            "position",
-            "Screen edge",
-            Choice(&["Top", "Bottom", "Left", "Right"], 1),
+            "pickStartPicture",
+            "Use a picture for Start",
+            Action("Choose picture"),
         ),
+        (
+            "clearStartPicture",
+            "Restore the theme's Start icon",
+            Action("Remove picture"),
+        ),
+        ("position", "Screen edge", Choice(EDGES, 1)),
         (
             "align",
             "Alignment",
@@ -307,11 +350,7 @@ const FORMS: [&[Field]; PAGES.len()] = [
             "Open panels with a gap from the bar",
             Toggle(false),
         ),
-        (
-            "hide",
-            "Hide the taskbar",
-            Choice(&["Never", "When in the way", "Always"], 0),
-        ),
+        ("hide", "Hide the taskbar", Choice(HIDE_MODES, 0)),
         (
             "reserve",
             "Centre pills in the Windows taskbar space",
@@ -324,6 +363,11 @@ const FORMS: [&[Field]; PAGES.len()] = [
             Toggle(true),
         ),
         ("stripBlur", "Taskbar blur intensity", Range(0, 100, 48)),
+        (
+            "stripWhen",
+            "Frost the reserved strip",
+            Choice(&["When maximised", "Always"], 0),
+        ),
         ("stripTint", "Taskbar tint strength", Range(0, 100, 24)),
         (
             "stripColor",
@@ -345,6 +389,42 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ("iconSize", "App icon size", Range(16, 44, 26)),
         ("slot", "Icon spacing", Range(26, 72, 42)),
         ("mono", "Monochrome app icons until hovered", Toggle(false)),
+        (
+            "fileHover",
+            "Bring windows forward while dragging files over apps",
+            Toggle(true),
+        ),
+        (
+            "appBadges",
+            "Show Windows badges and progress on app icons",
+            Toggle(true),
+        ),
+        (
+            "separateWindows",
+            "Show each window as a separate app icon",
+            Toggle(false),
+        ),
+        (
+            "appMarker",
+            "Running app indicator",
+            Choice(&["Theme", "Dots", "Lines", "Hidden"], 0),
+        ),
+        (
+            "previewMode",
+            "Window previews on hover",
+            Choice(&["All", "Multiple windows", "Off"], 0),
+        ),
+        ("previewDelay", "Preview delay (ms)", Range(0, 900, 450)),
+        (
+            "groupClick",
+            "Click apps with several windows",
+            Choice(&["Activate", "Show previews", "Cycle windows"], 0),
+        ),
+        (
+            "wheelWindows",
+            "Scroll over an app to cycle its windows",
+            Toggle(false),
+        ),
         ("magnify", "Magnify icons", Toggle(true)),
         ("zoom", "Magnification", Range(105, 170, 140)),
         (
@@ -395,6 +475,11 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ("", "Shown in Home", Heading),
         ("media", "Show media in Home and Now Playing", Toggle(true)),
         ("timer", "Show focus timer", Toggle(true)),
+        (
+            "resumeTimer",
+            "Resume countdown after restarting Glass",
+            Toggle(false),
+        ),
         ("focus", "Default focus time", Range(1, 120, 25)),
         ("stash", "Stash", Toggle(true)),
         ("tasks", "To-do", Toggle(true)),
@@ -412,6 +497,18 @@ const FORMS: [&[Field]; PAGES.len()] = [
     ],
     &[
         ("", "Search", Heading),
+        (
+            "startSize",
+            "Start menu size",
+            Choice(&["Compact", "Standard", "Large"], 1),
+        ),
+        (
+            "startPlace",
+            "Open Start at",
+            Choice(&["Launcher", "Start button", "Screen centre"], 0),
+        ),
+        ("startView", "All apps layout", Choice(&["Grid", "List"], 0)),
+        ("showPinned", "Pinned apps", Toggle(true)),
         ("files", "Search files", Toggle(true)),
         ("recent", "Recent apps", Toggle(true)),
         ("allApps", "All apps", Toggle(true)),
@@ -431,6 +528,16 @@ const FORMS: [&[Field]; PAGES.len()] = [
     &[
         ("", "While Glass is running", Heading),
         ("altKey", "Use Glass for Alt + Tab", Toggle(true)),
+        (
+            "switchHere",
+            "Only show windows on this display in Alt + Tab",
+            Toggle(false),
+        ),
+        (
+            "switchAtBar",
+            "Open Alt + Tab beside the taskbar",
+            Toggle(false),
+        ),
         ("", "While Glass has focus", Heading),
         ("startKey", "Open Start and search", Toggle(true)),
         ("quickKey", "Quick settings", Toggle(true)),
@@ -671,6 +778,10 @@ pub(super) fn control(key: &str) -> Option<Control> {
     }
     match key {
         "disk" => Some(Choice(&["Free space", "Used"], 0)),
+        "networkUnit" => Some(Choice(NETWORK_UNITS, 0)),
+        "memoryDetail" | "cpuDetail" | "diskDetail" | "networkDetail" => {
+            Some(Choice(METER_DETAILS, 0))
+        }
         "discordLink" | "spotifyLink" | "gmailLink" => Some(Toggle(false)),
         "playerVolume" => Some(Range(0, 100, 76)),
         "codes" | "updates" => Some(Toggle(false)),
@@ -680,6 +791,9 @@ pub(super) fn control(key: &str) -> Option<Control> {
             .map(|i| INDEX[i].2),
     }
 }
+
+pub(super) const NETWORK_UNITS: &[&str] = &["Bytes/s", "Bits/s"];
+pub(super) const METER_DETAILS: &[&str] = &["Full", "Compact", "Numbers"];
 
 #[test]
 fn indexed_defaults_match_the_first_declared_field() {
@@ -703,6 +817,7 @@ impl Row {
             "system:startup" => return "Open Windows",
             "stageUpdate" => return "Download",
             "applyUpdate" => return "Restart Glass",
+            "reviewUpdate" => return "Open Setup",
             key if key.starts_with("configurePill:") => return "Customise",
             key if key.starts_with("removePill:") => return "Remove",
             key if key.starts_with("pairFeed:") => return "Pair and copy path",
@@ -715,6 +830,8 @@ impl Row {
             "uninstall" => return "Review",
             "manageSetup" => return "Open setup",
             "cancelRemoval" => return "Cancel",
+            "cancelLayout" => return "Cancel",
+            "applyLayout" => return "Apply layout",
             "confirmRemoval" => return "Exit and open",
             "exitForSetup" => return "Exit Glass",
             _ => {}
@@ -755,10 +872,10 @@ impl Settings {
                         unavailable: None,
                     });
                 }
-                if plugin.key == crate::plugins::CODEX.key {
+                if let Some((key, label)) = plugin.settings_link {
                     rows.push(Row {
-                        key: "settings:Codex".into(),
-                        label: "Codex setup and usage".into(),
+                        key: key.into(),
+                        label: label.into(),
                         kind: Kind::Action,
                         unavailable: None,
                     });
@@ -806,6 +923,7 @@ impl Settings {
                 }
                 "discord:unlink" if !self.enabled("discordLink") => continue,
                 "discord:connect" if self.enabled("discordLink") => continue,
+                "gmail:connect" if self.enabled("gmailLink") => continue,
                 "mediaPulseStrength" | "mediaBands" if !self.enabled("mediaPulse") => continue,
                 "afterglowLayout" if !self.afterglow() => continue,
                 "seconds" if !self.enabled("inPill") => continue,
@@ -815,14 +933,30 @@ impl Settings {
                     continue;
                 }
                 "scrollSpeed" if !self.enabled("scrollTitle") => continue,
+                "clearStartPicture" if self.extra("startPicture").is_none() => continue,
                 "sharedOpacity" if !self.enabled("unifiedOpacity") => continue,
                 "reserve" if self.text("hide") != "Never" => continue,
+                "size" if crate::bar::themes::vertical(self) => label = "Sidebar size",
                 "size" if !self.enabled("equal") => label = "Bar height",
-                "pillHeight" if self.enabled("equal") => continue,
+                "pillHeight"
+                    if self.enabled("equal") || crate::bar::themes::split(self.text("theme")) =>
+                {
+                    continue;
+                }
+                "pillHeight" if crate::bar::themes::vertical(self) => {
+                    label = "Now Playing thickness"
+                }
+                "pillWidth" if crate::bar::themes::on_side(self, "pill") => {
+                    label = "Now Playing length"
+                }
                 "units" if !self.enabled("uniform") => continue,
                 "zoom" if !self.enabled("magnify") => continue,
+                "previewDelay" if self.text("previewMode") == "Off" => continue,
+                "groupClick" | "wheelWindows" if self.enabled("separateWindows") => continue,
+                "stripWhen" if !self.enabled("stripEnabled") => continue,
+                "startView" if !self.enabled("allApps") => continue,
                 "restoreApps" if !self.has_items("hidden") => continue,
-                "role" | "screenMode" if !self.enabled("both") => continue,
+                "role" | "screenMode" if !self.multiple_bars() => continue,
                 _ => {}
             }
             let kind = match field {

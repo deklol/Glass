@@ -527,18 +527,21 @@ impl Scene {
         Ok(())
     }
 
+    pub(super) fn companion_duration(&self) -> TimeSpan {
+        span(150., self.curves.speed)
+    }
+
     pub(super) fn companion(&self, v: &SpriteVisual, open: bool) -> Result<()> {
-        // The companion uses fixed CSS durations, independent of motion speed.
         let c = &self.renderer.compositor;
         let ease =
             c.CreateCubicBezierEasingFunction(Vector2::new(0.25, 0.1), Vector2::new(0.25, 1.))?;
         let smooth =
             c.CreateCubicBezierEasingFunction(Vector2::new(0.16, 0.8), Vector2::new(0.2, 1.))?;
         let fade = c.CreateScalarKeyFrameAnimation()?;
-        fade.SetDuration(millis(140))?;
+        fade.SetDuration(span(140., self.curves.speed))?;
         fade.InsertKeyFrameWithEasingFunction(1., f32::from(open), &ease)?;
         let scale = c.CreateVector3KeyFrameAnimation()?;
-        scale.SetDuration(millis(150))?;
+        scale.SetDuration(self.companion_duration())?;
         scale.InsertKeyFrameWithEasingFunction(1., zoom(if open { 1. } else { 0.95 }), &smooth)?;
         v.StartAnimation(h!("Opacity"), &fade)?;
         v.StartAnimation(h!("Scale"), &scale)

@@ -1,23 +1,57 @@
 //! Built-ins own their integrations. A user template can only consume an
 //! explicitly paired, bounded local snapshot. It cannot register a provider.
-use crate::{desktop::Desktop, extensions::SLOTS, settings::Settings};
+use crate::{
+    desktop::Desktop, extensions::SLOTS, panels::preferences::Account, settings::Settings,
+};
 use glass_platform::{
     clipboard, gmail,
     pill_feed::{self, Key, Snapshot},
 };
+use glass_ui::view::{Rect, View};
 
-#[derive(Clone, Copy)]
 pub(crate) struct Plugin {
     pub key: &'static str,
     pub name: &'static str,
     pub description: &'static str,
     pub default_on: bool,
-    pills: &'static [&'static str],
+    pub account: Option<Account>,
+    pub settings_link: Option<(&'static str, &'static str)>,
+    pills: &'static [Pill],
+    sync: Option<fn(&mut Desktop, bool) -> bool>,
+    stop: fn(&mut Desktop),
+}
+
+/// The bar owns scale, colour, hit testing and animation on both axes.
+pub(crate) struct Pill {
+    pub id: &'static str,
+    pub action: &'static str,
+    pub side_length: f32,
+    pub width: fn(&Desktop, f32, f32) -> f32,
+    pub draw: fn(&Desktop, &mut View, Rect, f32, bool),
+}
+
+pub(crate) fn pill(id: &str) -> Option<&'static Pill> {
+    registration(id).map(|(_, pill)| pill)
+}
+
+fn registration(id: &str) -> Option<(&'static Plugin, &'static Pill)> {
+    ALL.into_iter().find_map(|plugin| {
+        plugin
+            .pills
+            .iter()
+            .find(|pill| pill.id == id)
+            .map(|pill| (plugin, pill))
+    })
 }
 
 pub const SPOTIFY: Plugin = Plugin {
     key: "plugin.spotify",
     name: "Spotify",
+    // Now Playing remains available through Windows without Spotify access.
+    sync: Some(|d, _| d.cfg.enabled(SPOTIFY.key) && d.poll_spotify()),
+    stop: Desktop::stop_spotify,
+    account: Some(Account::Spotify),
+    settings_link: None,
     default_on: true,
     pills: &[],
     description: "Browse and play playlists in Now Playing. Windows media controls work independently.",
@@ -25,35 +59,92 @@ pub const SPOTIFY: Plugin = Plugin {
 pub const DISCORD: Plugin = Plugin {
     key: "plugin.discord",
     name: "Discord",
+    account: Some(Account::Discord),
+    settings_link: None,
     default_on: true,
-    pills: &["discord"],
+    sync: Some(Desktop::sync_discord),
+    stop: |d| d.discord = Default::default(),
+    pills: &[Pill {
+        id: "discord",
+        action: "openDiscord",
+        side_length: 94.,
+        width: crate::panels::discord::pill_width,
+        draw: |d, v, r, pad, side| {
+            if side {
+                crate::panels::discord::side_pill(d, v, r)
+            } else {
+                crate::panels::discord::pill(d, v, r, pad)
+            }
+        },
+    }],
     description: "See your voice channel, participants and who is speaking. Requires Discord desktop.",
 };
 pub const GMAIL: Plugin = Plugin {
     key: "plugin.gmail",
     name: "Gmail",
+    account: Some(Account::Gmail),
+    settings_link: None,
     default_on: false,
-    pills: &["gmail"],
+    sync: Some(Desktop::sync_gmail),
+    stop: Desktop::stop_gmail,
+    pills: &[Pill {
+        id: "gmail",
+        action: "openGmail",
+        side_length: 64.,
+        width: |_, _, pad| 72. + 2. * pad,
+        draw: |d, v, r, pad, side| crate::panels::gmail::pill(d, v, r, if side { 2. } else { pad }),
+    }],
     description: "See unread mail and optionally get new email alerts. Connect in Accounts.",
 };
 pub const CODEX: Plugin = Plugin {
     key: "plugin.codex",
     name: "Codex",
+    account: None,
+    settings_link: Some(("settings:Codex", "Codex setup and usage")),
     default_on: true,
-    pills: &["chatgpt", "ai"],
+    sync: Some(Desktop::sync_codex),
+    stop: Desktop::stop_codex,
+    pills: &[
+        Pill {
+            id: "chatgpt",
+            action: "openChatGPT",
+            side_length: 80.,
+            width: |d, height, pad| d.chatgpt.pill_width(height, pad),
+            draw: |d, v, r, pad, side| {
+                d.chatgpt.pill(
+                    v,
+                    r,
+                    d.apps.position("ChatGPT"),
+                    if side { 4. } else { pad },
+                )
+            },
+        },
+        Pill {
+            id: "ai",
+            action: "widget:ai",
+            side_length: 64.,
+            width: |d, _, _| crate::insights::pill_width(&d.cfg, "ai"),
+            draw: |d, v, r, _, _| crate::insights::pill(d, v, r, "ai", 1.),
+        },
+    ],
     description: "Use the local Codex app for session status and AI limits. No second login. Live activity needs optional hooks.",
 };
 pub const LOCAL: Plugin = Plugin {
     key: "plugin.local",
     name: "Local pill data",
+    settings_link: None,
+    // Read only the paired files requested by the shared sampler.
+    sync: None,
+    stop: |d| d.feeds.clear(),
+    account: None,
     default_on: false,
     pills: &[],
     description: "Display text from a local helper. Pair a compatible custom pill under Pills → Customise. Glass never starts helpers.",
 };
 
-pub const ALL: [Plugin; 5] = [SPOTIFY, DISCORD, GMAIL, CODEX, LOCAL];
+pub const ALL: [&Plugin; 5] = [&SPOTIFY, &DISCORD, &GMAIL, &CODEX, &LOCAL];
 
-pub fn find(key: &str) -> Option<Plugin> {
+pub fn find(key: &str) -> Option<&'static Plugin> {
     key.starts_with("plugin.")
         .then(|| ALL.into_iter().find(|p| p.key == key))
         .flatten()
@@ -64,9 +155,7 @@ pub type Feeds = Vec<(Key, Snapshot)>;
 
 impl Settings {
     pub fn provider_enabled(&self, id: &str) -> bool {
-        ALL.iter()
-            .find(|p| p.pills.contains(&id))
-            .is_none_or(|p| self.enabled(p.key))
+        registration(id).is_none_or(|(plugin, _)| self.enabled(plugin.key))
     }
 
     fn finish_discord_consent(&mut self, connected: bool) -> bool {
@@ -81,14 +170,36 @@ impl Settings {
 
 impl Desktop {
     pub fn sync_plugins(&mut self) -> bool {
-        let mut changed = self.cfg.enabled(SPOTIFY.key) && self.poll_spotify();
         let running = self.overlay && self.writable && !cfg!(test);
-        changed |= self.sync_discord(running);
+        let mut changed = false;
+        for sync in ALL.iter().filter_map(|plugin| plugin.sync) {
+            // Every provider must advance even if another one requested a redraw.
+            changed |= sync(self, running);
+        }
+        changed
+    }
 
-        let wanted = running
-            && self.cfg.enabled(GMAIL.key)
-            && (self.gmail.interactive()
-                || self.cfg.pill_active("gmail") && !self.suppressed("gmail"));
+    fn sync_codex(&mut self, _: bool) -> bool {
+        self.chatgpt.sync(
+            &self.cfg,
+            &self.panel,
+            !self.game_active && !self.suspended,
+            self.codex_running,
+            self.gaming.during(&self.cfg, self.game_active || self.game),
+        )
+    }
+
+    fn sync_gmail(&mut self, running: bool) -> bool {
+        let mut changed = false;
+        let available = running && self.cfg.enabled(GMAIL.key);
+        let visible = self.needs_pill("gmail");
+        let configured = self.cfg.pill_active("gmail");
+        // Finish in-flight requests, then suspend refresh without losing session-only grants.
+        if available && !visible && configured && !self.gmail.busy() {
+            return false;
+        }
+        let wanted =
+            available && (visible || self.gmail.interactive() || self.gmail.busy() && configured);
         if wanted {
             let busy = self.gmail.busy();
             if !self.gmail.active() && self.cfg.enabled("gmailLink") {
@@ -111,8 +222,7 @@ impl Desktop {
             changed |=
                 busy != self.gmail.busy() && matches!(self.panel.as_str(), "gmail" | "settings");
         } else if self.gmail.active() {
-            self.gmail.pause();
-            self.clear_gmail_alerts();
+            self.stop_gmail();
             changed = true;
         }
         changed
@@ -122,10 +232,7 @@ impl Desktop {
         let pending = self.discord.pending();
         let active = running
             && self.cfg.enabled(DISCORD.key)
-            && (pending
-                || self.cfg.enabled("discordLink")
-                    && self.cfg.pill_active("discord")
-                    && !self.suppressed("discord"));
+            && (pending || self.cfg.enabled("discordLink") && self.needs_pill("discord"));
         let id = if pending {
             self.cfg.sign_in_client("discordApp")
         } else {
@@ -160,26 +267,25 @@ impl Desktop {
     }
 
     pub fn stop_plugin(&mut self, key: &str) {
-        if self.cfg.enabled(key) {
-            return;
+        if let Some(plugin) = find(key)
+            && !self.cfg.enabled(plugin.key)
+        {
+            (plugin.stop)(self);
         }
-        if key == SPOTIFY.key {
-            self.player.leave();
-            self.player.spotify = Default::default();
-            if self.media.spotify_only() {
-                self.media.select_spotify(false);
-                self.track = self.media.current();
-            }
-        } else if key == DISCORD.key {
-            self.discord = Default::default();
-        } else if key == CODEX.key {
-            self.stop_codex();
-        } else if key == GMAIL.key {
-            self.gmail.pause();
-            self.clear_gmail_alerts();
-        } else if key == LOCAL.key {
-            self.feeds.clear();
+    }
+
+    fn stop_spotify(&mut self) {
+        self.player.leave();
+        self.player.spotify = Default::default();
+        if self.media.spotify_only() {
+            self.media.select_spotify(false);
+            self.track = self.media.current();
         }
+    }
+
+    fn stop_gmail(&mut self) {
+        self.gmail.pause();
+        self.clear_gmail_alerts();
     }
 
     fn remember_gmail(&mut self, remembered: bool) {
@@ -277,6 +383,29 @@ impl Desktop {
             .find(|(key, _)| *key == pair)
             .map(|(_, value)| value)
     }
+}
+
+#[test]
+fn each_provider_and_pill_has_one_registration() {
+    let mut keys = std::collections::BTreeSet::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for provider in ALL {
+        assert!(keys.insert(provider.key));
+        for item in provider.pills {
+            assert!(ids.insert(item.id));
+            assert_eq!(pill(item.id).unwrap().action, item.action);
+            assert!(!item.action.is_empty() && item.side_length > 0.);
+            let mut cfg = Settings::default();
+            assert_eq!(cfg.provider_enabled(item.id), provider.default_on);
+            cfg.toggle(provider.key);
+            assert_ne!(cfg.provider_enabled(item.id), provider.default_on);
+        }
+    }
+    assert!(SLOTS.into_iter().all(|id| pill(id).is_none()));
+    assert!(
+        pill("pill").is_none(),
+        "Windows media is independent of Spotify"
+    );
 }
 
 #[test]

@@ -138,8 +138,9 @@ impl Desktop {
             || self.panel == "settings" && PAGES.get(self.page) == Some(&"Appearance")
             || !self.overlay && self.panel == "start" && self.cfg.enabled("files") && searching();
         let active = preset(self.cfg.text("wallpaper"));
+        let needed =
+            !self.overlay || gallery || self.needs_pill("wallpaper") || self.wallpapers.shot;
         let loader = &mut self.wallpapers;
-        let needed = !self.overlay || gallery || self.cfg.pill_active("wallpaper") || loader.shot;
         loader.request_once(self.cfg.text("wallpaper"), !self.custom_picture && needed);
         if !needed && !self.custom_picture && !loader.busy() {
             self.wallpaper = None;

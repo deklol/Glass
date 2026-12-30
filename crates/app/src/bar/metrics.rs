@@ -1,8 +1,9 @@
 //! All geometry is in the bar's unscaled coordinates, including the hit targets.
-use super::{clock, memory, rate, status_date};
+use super::{clock, memory, network_rate, status_date};
 use crate::desktop::Desktop;
+use crate::settings::Settings;
 use glass_platform::{
-    sources::{Connection, LocalTime},
+    sources::{Battery, Connection, LocalTime},
     text_width,
 };
 use glass_ui::style::mix;
@@ -10,6 +11,7 @@ use glass_ui::view::{Rect, View};
 
 #[derive(Default)]
 pub(super) struct Status {
+    battery: Option<Battery>,
     date: [String; 2],
     time: String,
     date_width: f32,
@@ -20,6 +22,7 @@ pub(super) struct Status {
 }
 
 impl Status {
+    const BATTERY: f32 = 58.;
     const HIDDEN: f32 = 24.;
     const DATE_SIZE: f32 = 11.5;
     const QUICK: f32 = 9. + 14. + 8. + 15. + 9.;
@@ -56,6 +59,7 @@ impl Status {
                 text_width(sample, 13., true).ceil()
             },
             compact_layout,
+            battery: None,
             wireless: false,
             date: status_date(t, date_format),
             time: clock(t, time_format),
@@ -67,8 +71,9 @@ impl Status {
         }
     }
 
-    pub(super) fn with_connection(mut self, connection: Connection) -> Self {
+    pub(super) fn with_devices(mut self, connection: Connection, battery: Option<Battery>) -> Self {
         self.wireless = matches!(connection, Connection::Wifi(_));
+        self.battery = battery;
         self
     }
 
@@ -84,6 +89,9 @@ impl Status {
         let mut width = 2. * self.inset + self.time_width;
         if !compact {
             width += self.date_space();
+            if self.battery.is_some() {
+                width += Self::BATTERY;
+            }
         }
         if self.compact_layout {
             width += if self.wireless { 46. } else { 20. };
@@ -125,6 +133,20 @@ impl Status {
 
     pub(super) fn draw(&self, d: &Desktop, v: &mut View, r: Rect) {
         let compact = r.width < self.width(false) - 0.5;
+        let mut r = r;
+        if let Some(battery) = self.battery.filter(|_| !compact) {
+            r.width -= Self::BATTERY;
+            draw_battery(
+                v,
+                r.at(
+                    r.width - (self.inset - 5.).max(0.),
+                    0.,
+                    Self::BATTERY,
+                    r.height,
+                ),
+                battery,
+            );
+        }
         if self.compact_layout {
             let offset = if self.wireless { 26. } else { 0. };
             let quick = r.at(16., 0., self.inset + 4. + offset, r.height);
@@ -132,17 +154,8 @@ impl Status {
             if self.wireless {
                 draw_connection(v, quick.at(1., 0., 15., r.height), d.stats.connection);
             }
-            let muted = d
-                .devices
-                .volume()
-                .or_else(|| d.media.system_volume())
-                .is_some_and(|volume| volume.muted);
-            v.icon(
-                speaker,
-                if muted { '\u{e74f}' } else { '\u{e767}' },
-                16.,
-                v.ink,
-            );
+            let volume = d.devices.volume().or_else(|| d.media.system_volume());
+            v.icon(speaker, crate::panels::mixer::speaker(volume), 16., v.ink);
             v.hit(quick, "quick");
             let x = speaker.x - r.x + 27.;
             self.draw_clock(
@@ -187,16 +200,63 @@ impl Status {
         draw_connection(v, quick.at(edge, 0., 14., quick.height), d.stats.connection);
         v.icon(
             quick.at(edge + 22., 0., 15., quick.height),
-            if volume.is_some_and(|vol| vol.muted) {
-                '\u{E74F}'
-            } else {
-                '\u{E767}'
-            },
+            crate::panels::mixer::speaker(volume),
             15.,
             v.ink,
         );
         v.hit(quick, "quick");
         self.draw_clock(v, home.at(9., 0., home.width - 9., home.height), false, 13.);
+    }
+}
+
+pub(super) fn visible_battery(d: &Desktop) -> Option<Battery> {
+    d.stats.battery.filter(|b| match d.cfg.text("battery") {
+        "Always" => true,
+        "20% or less" => b.percent <= 20,
+        _ => false,
+    })
+}
+
+pub(super) fn draw_battery(v: &mut View, r: Rect, battery: Battery) {
+    let ink = if battery.charging {
+        mix(v.ink, 0x42D887, 0.72)
+    } else if battery.percent <= 10 {
+        mix(v.ink, 0xff5353, 0.8)
+    } else if battery.saver || battery.percent <= 20 {
+        mix(v.ink, 0xf7a339, 0.75)
+    } else {
+        v.ink
+    };
+    let label = format!("{}%", battery.percent);
+    let icon = if r.width >= 52. { 20. } else { 0. };
+    if icon > 0. {
+        // Both Fluent MobBattery families contain eleven consecutive glyphs.
+        let first = if battery.charging { 0xEBAB } else { 0xEBA0 };
+        let point = first + u32::from(battery.percent / 10);
+        if let Some(glyph) = char::from_u32(point) {
+            v.icon(r.at(0., 0., icon, r.height), glyph, 15., ink);
+        }
+    }
+    v.center(
+        r.at(icon, 0., r.width - icon, r.height),
+        &label,
+        11.5,
+        ink,
+        true,
+    );
+    v.button_hit(r, "system:power", 6.);
+    if v.collect_access {
+        let state = if battery.charging {
+            "Charging"
+        } else if battery.saver {
+            "Battery saver"
+        } else {
+            "Battery"
+        };
+        v.labels.insert(
+            "system:power".into(),
+            format!("{state} {label} · Power settings"),
+        );
     }
 }
 
@@ -368,15 +428,75 @@ impl Reading {
                 Self::Cpu { text, value }
             }
             "network" => {
+                let bits = d.cfg.text("networkUnit") == "Bits/s";
                 let rates = d.stats.network.map_or_else(
                     || ["—".into(), "—".into()],
-                    |(down, up)| [rate(down), rate(up)],
+                    |(down, up)| [network_rate(down, bits), network_rate(up, bits)],
                 );
-                let widths = [text_width("99 KB/s", 12., false); 2];
+                let widths =
+                    [text_width(if bits { "99.9 Mbps" } else { "99 KB/s" }, 12., false); 2];
                 Self::Network { rates, widths }
             }
             _ => unreachable!(),
         }
+    }
+
+    fn condensed_width(&self, numbers: bool, inset: f32) -> f32 {
+        let (width, symbol) = match self {
+            Self::Ring { first, .. } => (*first, 24.),
+            Self::Cpu { value, .. } => (*value, 22.),
+            Self::Network { widths, .. } => (widths[0].max(widths[1]) + 10., 16.),
+        };
+        (width + if numbers { 0. } else { symbol } + 2. * inset).round()
+    }
+
+    fn draw_condensed(&self, v: &mut View, r: Rect, numbers: bool) {
+        let (text, glyph, width) = match self {
+            Self::Ring {
+                primary,
+                glyph,
+                first,
+                ..
+            } => (primary, *glyph, *first),
+            Self::Cpu { text, value } => (text, '\u{eea1}', *value),
+            Self::Network { rates, widths } => {
+                let h = 15_f32.min(r.height * 0.5);
+                let x = if numbers { 0. } else { 16. };
+                let width = r.width.min(widths[0].max(widths[1]) + 10. + x);
+                let left = (r.width - width) * 0.5;
+                for (i, (text, glyph)) in rates.iter().zip(['\u{e74b}', '\u{e74a}']).enumerate() {
+                    let row = r.at(left, r.height * 0.5 + (i as f32 - 1.) * h, width, h);
+                    if !numbers {
+                        v.icon(row.at(2., 0., 12., h), glyph, 11., v.accent_text());
+                    }
+                    let w = (row.width - x).max(1.);
+                    let size =
+                        11. * ((w - 2.).max(1.) / text_width(text, 11., false).max(1.)).min(1.);
+                    v.center(
+                        row.at(x, 0., w, h),
+                        text,
+                        size,
+                        if i == 0 { v.ink } else { v.dim },
+                        false,
+                    );
+                }
+                return;
+            }
+        };
+        let symbol = if numbers { 0. } else { 20. };
+        let width = (width + 2.).min((r.width - symbol).max(1.));
+        let x = (r.width - width - symbol) * 0.5;
+        if !numbers {
+            v.icon(r.at(x, 0., 15., r.height), glyph, 14., v.accent_text());
+        }
+        let size = 13. * ((width - 2.).max(1.) / text_width(text, 13., true).max(1.)).min(1.);
+        v.center(
+            r.at(x + symbol, 0., width, r.height),
+            text,
+            size,
+            v.ink,
+            true,
+        );
     }
 
     fn width(&self, inset: f32) -> f32 {
@@ -405,12 +525,15 @@ impl Meters {
     }
 
     pub(super) fn width(&mut self, d: &Desktop, name: &str, inset: f32) -> f32 {
-        if d.cfg.text("theme") == "Drive" && matches!(name, "cpu" | "memory") {
+        let detail = d.cfg.text(Settings::meter_detail_key(name));
+        if detail == "Full" && d.cfg.text("theme") == "Drive" && matches!(name, "cpu" | "memory") {
             return 76.;
         }
         let reading = self.slot(name).insert(Reading::measure(d, name));
         if d.cfg.enabled("uniform") {
             d.cfg.number("units") as f32
+        } else if detail != "Full" {
+            reading.condensed_width(detail == "Numbers", inset)
         } else if d.cfg.compact_layout() && name == "cpu" {
             80. + 2. * inset
         } else {
@@ -419,6 +542,14 @@ impl Meters {
     }
 
     pub(super) fn draw(&mut self, d: &Desktop, v: &mut View, r: Rect, name: &str) {
+        let detail = d.cfg.text(Settings::meter_detail_key(name));
+        if detail != "Full" {
+            self.slot(name)
+                .take()
+                .unwrap_or_else(|| Reading::measure(d, name))
+                .draw_condensed(v, r, detail == "Numbers");
+            return;
+        }
         if d.cfg.text("theme") == "Drive" && matches!(name, "cpu" | "memory") {
             let (label, value) = if name == "cpu" {
                 ("CPU", d.stats.cpu.map(|p| p / 100.))
@@ -685,7 +816,7 @@ mod tests {
     fn compact_wifi_width_tracks_adapter_and_stays_stable_across_signal_changes() {
         let status = |connection| {
             Status::new(&LocalTime::default(), "24 h", "Hidden", 13., true)
-                .with_connection(connection)
+                .with_devices(connection, None)
                 .width(false)
         };
         let base = status(Connection::Wired);
@@ -717,6 +848,52 @@ mod tests {
                 width,
                 Status::new(&LocalTime::default(), format, "Hidden", 13., true).width(false)
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "offscreen status layout with synthetic battery readings"]
+    fn trial_battery_preserves_clock_width_and_never_overlaps_other_buttons() {
+        let mut d = Desktop::new();
+        d.cfg = crate::settings::Settings::default();
+        for compact in [false, true] {
+            let status = |battery| {
+                Status::new(&LocalTime::default(), "24 h", "Full", 13., compact)
+                    .with_devices(Connection::Wifi(Some(3)), battery)
+            };
+            let base = status(None);
+            for percent in [0, 9, 20, 21, 99, 100] {
+                d.stats.battery = Some(Battery {
+                    percent,
+                    charging: percent == 100,
+                    saver: percent < 20,
+                });
+                d.cfg.set_text("battery", "20% or less");
+                assert_eq!(visible_battery(&d).is_some(), percent <= 20);
+                d.cfg.set_text("battery", "Always");
+                let with = status(visible_battery(&d));
+                assert_eq!(with.width(true), base.width(true));
+                assert_eq!(with.width(false), base.width(false) + Status::BATTERY);
+                let r = Rect::new(0., 0., with.width(false), 44.);
+                let mut view = View::new(r.width, r.height, (-1., -1.), true);
+                view.layer("bar:status", r);
+                with.draw(&d, &mut view, r);
+                let button = view
+                    .hits
+                    .iter()
+                    .find(|h| h.action == "system:power")
+                    .unwrap()
+                    .rect;
+                assert!(button.x + button.width <= r.width);
+                assert!(
+                    view.hits
+                        .iter()
+                        .filter(|h| h.action != "system:power")
+                        .all(|h| h.rect.x + h.rect.width <= button.x)
+                );
+                d.cfg.set_text("battery", "Hidden");
+                assert!(visible_battery(&d).is_none());
+            }
         }
     }
 
@@ -754,6 +931,56 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "offscreen condensed meters with synthetic readings and Windows text metrics"]
+    fn trial_condensed_meter_labels_fit_side_and_horizontal_bars() {
+        use glass_ui::view::Paint;
+        let mut d = Desktop::new();
+        d.cfg = Settings::default();
+        d.stats.network = Some((123_456_789, 1_234_567));
+        d.stats.disk = Some((512 << 30, 1024 << 30));
+        d.stats.cpu = Some(100.);
+        d.stats.memory = Some((32 << 30, 12 << 30));
+        for detail in ["Numbers", "Compact"] {
+            for unit in ["Bits/s", "Bytes/s"] {
+                d.cfg.set_text("networkUnit", unit);
+                for id in ["cpu", "memory", "disk", "network"] {
+                    d.cfg.set_text(Settings::meter_detail_key(id), detail);
+                    let mut meters = Meters::default();
+                    let full = meters.width(&d, id, 20.);
+                    for width in [64., full] {
+                        let bounds = Rect::new(0., 0., width, 44.);
+                        let mut v = View::new(width, 44., (-1., -1.), false);
+                        v.layer(id, bounds);
+                        meters.draw(&d, &mut v, bounds, id);
+                        let mut labels = 0;
+                        for item in &v.layers[0].items {
+                            if let Paint::Text {
+                                value,
+                                size,
+                                bold,
+                                icon: false,
+                                ..
+                            } = &item.paint
+                            {
+                                labels += 1;
+                                assert!(
+                                    text_width(value, *size, *bold) <= item.rect.width,
+                                    "{id} {value} {detail} {width}"
+                                );
+                                assert!(
+                                    item.rect.x >= 0.
+                                        && item.rect.x + item.rect.width <= width + 0.01
+                                );
+                            }
+                        }
+                        assert_eq!(labels, if id == "network" { 2 } else { 1 });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn automatic_meter_widths_fit_content_with_the_same_inset() {
         let network = |down, up| Reading::Network {
             rates: Default::default(),
@@ -771,6 +998,10 @@ mod tests {
             text: String::new(),
             value: 20.,
         };
+        assert_eq!(cpu.condensed_width(true, 8.), 36.);
+        assert_eq!(cpu.condensed_width(false, 8.), 58.);
+        assert_eq!(disk.condensed_width(false, 8.), 77.);
+        assert_eq!(network(45., 46.).condensed_width(false, 8.), 88.);
         for (reading, content) in [
             (network(32., 32.), 103.),
             (network(57., 40.), 136.),

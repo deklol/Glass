@@ -56,6 +56,40 @@ impl Rect {
     }
 }
 
+/// An artwork lookup never supplies the target of a launcher or window command.
+/// Catalogue keys are negative. A live class icon is the last usable source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IconSource {
+    primary: isize,
+    fallback: Option<std::num::NonZeroIsize>,
+}
+
+impl From<isize> for IconSource {
+    fn from(primary: isize) -> Self {
+        Self {
+            primary,
+            fallback: None,
+        }
+    }
+}
+
+impl IconSource {
+    pub fn for_window(primary: isize, window: isize) -> Self {
+        Self {
+            primary,
+            fallback: std::num::NonZeroIsize::new(window).filter(|_| primary < 0 && window > 0),
+        }
+    }
+
+    pub fn primary(self) -> isize {
+        self.primary
+    }
+
+    pub fn resolve<T>(self, mut read: impl FnMut(isize) -> Option<T>) -> Option<T> {
+        read(self.primary).or_else(|| read(self.fallback?.get()))
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub enum Paint {
     Fill(f32, u32, f32),
@@ -81,10 +115,11 @@ pub enum Paint {
     Graph(Vec<Option<(f32, f32)>>, u32, bool),
     Line(f32, f32, f32, u32),
     Clock(String, f32, u32, u8),
-    AppIcon(isize, String, bool, u32),
+    AppIcon(IconSource, String, bool, u32),
     WindowsMark,
     GlassMark(u32),
     ActivitiesMark(u32),
+    CustomIcon(String, std::sync::Arc<[u8]>),
     Image(std::sync::Arc<[u8]>),
     Wallpaper(std::sync::Arc<[u8]>, f32, f32, bool),
     Photo {
@@ -117,6 +152,7 @@ impl Paint {
             | Self::WindowsMark
             | Self::GlassMark(_)
             | Self::ActivitiesMark(_)
+            | Self::CustomIcon(..)
             | Self::Image(_)
             | Self::Wallpaper(..)
             | Self::Graph(..)
@@ -1073,13 +1109,18 @@ impl View {
         })
     }
 
-    pub fn app_icon(&mut self, r: Rect, id: isize, fallback: impl Into<String>) {
+    pub fn app_icon(
+        &mut self,
+        r: Rect,
+        source: impl Into<IconSource>,
+        fallback: impl Into<String>,
+    ) {
         let light = self.light_surface();
         let ink = self.ink;
         self.push_with(r, || {
             let name = fallback.into();
             let invert = light && name.eq_ignore_ascii_case("ChatGPT");
-            Paint::AppIcon(id, name, invert, ink)
+            Paint::AppIcon(source.into(), name, invert, ink)
         })
     }
 
@@ -1504,6 +1545,8 @@ pub enum Event {
     Access(Hit, AccessAction),
     Tick,
     Move(f32, f32),
+    /// A shell file drag over a Glass surface, in local DIPs. No file contents or paths.
+    FileDrag(Option<(f32, f32)>),
     Down(Option<Hit>, f32, f32, Option<isize>),
     Up(Option<Hit>, f32, f32),
     Context(Option<Hit>, f32, f32),
@@ -1731,13 +1774,33 @@ mod tests {
     }
 
     #[test]
+    fn missing_catalogue_art_tries_only_the_original_live_window() {
+        let mut reads = vec![];
+        for (source, available, expected, calls) in [
+            (IconSource::for_window(-4, 71), -4, Some(-4), vec![-4]),
+            (IconSource::for_window(-4, 71), 71, Some(71), vec![-4, 71]),
+            (IconSource::for_window(-4, 72), 71, None, vec![-4, 72]),
+            (IconSource::for_window(71, 71), -4, None, vec![71]),
+            (IconSource::from(-4), 71, None, vec![-4]),
+        ] {
+            reads.clear();
+            let result = source.resolve(|id| {
+                reads.push(id);
+                (id == available).then_some(id)
+            });
+            assert_eq!(result, expected);
+            assert_eq!(reads, calls);
+        }
+    }
+
+    #[test]
     fn absent_app_artwork_keeps_the_widget_ink() {
         let mut view = View::new(600., 300., (-1., -1.), true);
         view.ink = 0x182735;
         view.app_icon(Rect::new(0., 0., 26., 26.), 23, "Browser");
         assert!(matches!(
             view.layers[0].items[0].paint,
-            Paint::AppIcon(23, _, false, 0x182735)
+            Paint::AppIcon(source, _, false, 0x182735) if source.primary() == 23
         ));
     }
 

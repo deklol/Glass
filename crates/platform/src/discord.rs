@@ -5,6 +5,7 @@ mod roster;
 mod session;
 
 pub use roster::{Member, Snapshot};
+pub const REDIRECT_URI: &str = "http://127.0.0.1/callback";
 use std::{
     collections::VecDeque,
     sync::{

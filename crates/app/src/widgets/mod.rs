@@ -131,17 +131,22 @@ impl Item {
         self.theme == 0 && view.effects.rim.is_some()
     }
 
-    fn radius(&self, kind: Kind, view: &View) -> f32 {
-        if kind != Kind::Quick {
-            return if self.afterglow(view) { 24. } else { 26. };
-        }
-        if self.style == 0 && self.afterglow(view) {
-            return 27.;
-        }
-        match self.style {
-            1 => 18.,
-            2 => 4.,
-            _ => 80.,
+    fn radius(&self, kind: Kind, theme: &str) -> f32 {
+        // Only the dock offers a shape choice. The other styles change content.
+        let inherited = if self.theme == 0 { theme } else { "" };
+        match (kind, self.style, inherited) {
+            (Kind::Quick, 1, _) => 18.,
+            (Kind::Quick, 2, _) => 4.,
+            (_, _, "Mac") => 25.,
+            (_, _, "Linux") => 16.,
+            (_, _, "Drive") => 23.,
+            (_, _, "Minimalist") => 7.,
+            (_, _, "Clean") => 21.,
+            (_, _, "Modern") => 14.,
+            (Kind::Quick, _, "Afterglow") => 27.,
+            (_, _, "Afterglow") => 24.,
+            (Kind::Quick, _, _) => 80.,
+            _ => 26.,
         }
     }
 }
@@ -236,6 +241,7 @@ enum Panel {
     Article(usize, usize),
     Markets,
     Scores,
+    Club,
     Header,
     Colour(Kind, bool),
     Source(usize),
@@ -258,8 +264,12 @@ pub struct Widgets {
     panel: Panel,
     input: String,
     month: Option<Date>,
+    calendar_today: Option<Date>,
+    calendar_wheel: f32,
     selected: Option<Date>,
     holiday_dates: [BTreeMap<String, String>; 3],
+    viewport: Option<Rect>,
+    viewport_size: (f32, f32),
     stack_scroll: f32,
     pan_remainder: (f32, f32),
     panel_scroll: usize,
@@ -335,7 +345,12 @@ impl Widgets {
     pub fn typing(&self) -> bool {
         matches!(
             self.panel,
-            Panel::Events(_) | Panel::Choose | Panel::Header | Panel::Colour(..) | Panel::Source(_)
+            Panel::Events(_)
+                | Panel::Choose
+                | Panel::Header
+                | Panel::Club
+                | Panel::Colour(..)
+                | Panel::Source(_)
         )
     }
 
@@ -360,6 +375,7 @@ impl Widgets {
         now: &LocalTime,
         windows: &[Window],
     ) {
+        self.viewport_size = (view.width, view.height);
         let layout = Layout::new(self, view.width, view.height, self.stack_scroll);
         let before_widgets = view.hits.len();
         self.agenda_view = None;
@@ -367,6 +383,7 @@ impl Widgets {
             self.toolbar_view = None;
         }
         self.stack_scroll = self.stack_scroll.clamp(0., layout.scroll_limit);
+        let theme = settings.text("theme");
         for kind in self.draw_order(view.width) {
             let item = self.prefs.item(kind);
             let bounds = layout.bounds[kind as usize];
@@ -397,6 +414,7 @@ impl Widgets {
             }
             view.accent = item.accent.unwrap_or(view.accent) & 0xffffff;
             let opacity = item.opacity(settings, kind);
+            let radius = item.radius(kind, theme);
             let shadow = item
                 .shadow
                 .map(i32::from)
@@ -404,19 +422,7 @@ impl Widgets {
             if opacity > 0. {
                 view.widget_glass(
                     bounds,
-                    if item.theme == 0 && item.style == 0 {
-                        match settings.text("theme") {
-                            "Mac" => 25.,
-                            "Linux" => 16.,
-                            "Drive" => 23.,
-                            "Minimalist" => 7.,
-                            "Clean" => 21.,
-                            "Modern" => 14.,
-                            _ => item.radius(kind, view),
-                        }
-                    } else {
-                        item.radius(kind, view)
-                    },
+                    radius,
                     opacity,
                     shadow.clamp(0, 140) as f32 / 100.,
                     item.theme != 0,
@@ -438,7 +444,7 @@ impl Widgets {
             if self.edit {
                 view.hits.truncate(hit_start);
                 view.hit(bounds, format!("wd:move:{id}"));
-                self.edit_handles(view, kind, bounds, previous.2);
+                self.edit_handles(view, kind, bounds, radius, previous.2);
             }
             (view.ink, view.dim, view.accent, view.base) = previous;
         }
@@ -486,6 +492,7 @@ impl Widgets {
         if panel == Panel::Header {
             self.input.clone_from(&self.prefs.news.header);
         }
+        self.calendar_wheel = 0.;
     }
 
     pub fn command(&mut self, action: &str) {
@@ -517,6 +524,8 @@ impl Widgets {
                 let Some(kind) = Kind::parse(arg) else { return };
                 if kind == Kind::Paper && matches!(verb, "remove" | "reset") {
                     self.cancel_edition();
+                    self.cancel_refresh();
+                } else if kind == Kind::Calendar && verb == "remove" {
                     self.cancel_refresh();
                 }
                 match verb {
@@ -594,6 +603,7 @@ impl Widgets {
                 self.reset_dock_scroll();
             }
             "today" => {
+                self.calendar_wheel = 0.;
                 self.selected = None;
                 self.month = None;
                 self.agenda_scroll = 0;
@@ -602,6 +612,7 @@ impl Widgets {
                 let Some(date) = Date::parse(arg) else { return };
                 match verb {
                     "month" => {
+                        self.calendar_wheel = 0.;
                         self.month = Some(date);
                         self.agenda_scroll = 0;
                     }
@@ -649,6 +660,7 @@ impl Widgets {
                     items.push(self.input.trim().to_owned());
                     self.input.clear();
                 }
+                Panel::Club => self.save_club(),
                 Panel::Header => {
                     self.prefs.news.header = self.input.trim().to_owned();
                     self.open(Panel::Settings(Kind::Paper));
@@ -756,7 +768,7 @@ impl Widgets {
             r.x = align(r.x + *x);
             r.y = align(r.y + *y);
         }
-        let mut rect = layout::constrain(kind, r, width, height);
+        let mut rect = layout::constrain(kind, r, Rect::new(0., 0., width, height));
         if kind == Kind::Paper && !stacked {
             let visible = self.sheet(rect).height;
             rect.y = r.y.clamp(EDGE, (height - visible - EDGE).max(EDGE));
@@ -765,7 +777,7 @@ impl Widgets {
             rect,
             width,
             height,
-            width <= 960. && !stacked,
+            self.narrow(width) && !stacked,
         ));
     }
 
@@ -791,6 +803,11 @@ impl Widgets {
             let consumed = match hit {
                 Some("quick") => self.scroll_dock(layout.bounds[Kind::Quick as usize], -delta),
                 Some("paper") => self.news.scroll(delta, x, y),
+                Some("calendar") if self.prefs.calendar.style == 0 => {
+                    // Leave a route to scroll a narrow stack even if a large calendar fills it.
+                    let calendar = layout.bounds[Kind::Calendar as usize];
+                    (!self.narrow(width) || y < calendar.y + 52.) && self.scroll_month(delta)
+                }
                 Some("calendar") => self.scroll_agenda(step, x, y),
                 _ => false,
             };
@@ -798,7 +815,7 @@ impl Widgets {
                 return;
             }
         }
-        if width <= 960. {
+        if self.narrow(width) {
             self.stack_scroll = (self.stack_scroll - delta * 55.).clamp(0., layout.scroll_limit);
         }
     }
@@ -901,6 +918,37 @@ mod tests {
     }
 
     #[test]
+    fn wheel_uses_the_visible_month_and_accumulates_partial_notches() {
+        let mut w = Widgets::default();
+        let now = LocalTime {
+            year: 2026,
+            month: 12,
+            day: 29,
+            ..Default::default()
+        };
+        let mut view = View::new(1920., 1080., (-1., -1.), false);
+        w.draw(&mut view, &Settings::default(), &now, &[]);
+        let header = view
+            .hits
+            .iter()
+            .find(|h| h.action == "wd:today")
+            .unwrap()
+            .rect;
+        let wheel =
+            |w: &mut Widgets, delta| w.scroll(delta, header.x + 4., header.y + 4., 1920., 1080.);
+        wheel(&mut w, -0.5);
+        assert!(w.month.is_none());
+        wheel(&mut w, -0.5);
+        assert_eq!(w.month, Date::parse("2027-01-01"));
+        wheel(&mut w, 2.);
+        assert_eq!(w.month, Date::parse("2026-11-01"));
+        w.command("wd:today");
+        w.command("wd:edit");
+        wheel(&mut w, -1.);
+        assert!(w.month.is_none());
+    }
+
+    #[test]
     fn narrow_agenda_scrolls_marked_days_before_the_desktop() {
         let mut widgets = Widgets::default();
         widgets.prefs.calendar.style = 1;
@@ -929,6 +977,17 @@ mod tests {
     }
 
     #[test]
+    fn edit_toolbar_moves_clear_of_upper_right_widget_controls() {
+        let mut app = Widgets::default();
+        let mut view = View::new(1280., 800., (-1., -1.), false);
+        view.hit(Rect::new(1230., 16., 30., 30.), "wd:settings:paper");
+        app.edit_toolbar(&mut view);
+        let toolbar = app.toolbar_view.unwrap().0;
+        assert!(!toolbar.contains(1245., 31.));
+        assert!(view.hits.iter().any(|hit| hit.action == "wd:done"));
+    }
+
+    #[test]
     fn grid_toggle_is_accessible_persistent_and_off_for_existing_layouts() {
         let mut w = Widgets::default();
         w.command("wd:edit");
@@ -948,6 +1007,28 @@ mod tests {
             w.command("wd:snap");
         }
         assert!(!w.prefs.snap_to_grid);
+    }
+
+    #[test]
+    fn calendar_and_news_layouts_keep_the_same_theme_corners_in_edit_mode() {
+        let mut w = Widgets::default();
+        let mut cfg = Settings::default();
+        cfg.set_text("theme", "Minimalist");
+        for (calendar, news) in [(0, 0), (1, 1), (1, 2)] {
+            w.prefs.calendar.style = calendar;
+            w.prefs.paper.style = news;
+            w.command("wd:edit");
+            let mut view = View::new(1920., 1080., (-1., -1.), false);
+            w.draw(&mut view, &cfg, &LocalTime::default(), &[]);
+            for key in ["widget:edit:calendar", "widget:edit:paper"] {
+                let layer = view.layers.iter().find(|l| l.key == key).unwrap();
+                assert_eq!(layer.radius, 7., "{key}");
+            }
+        }
+        w.prefs.paper.theme = 1;
+        assert_eq!(w.prefs.paper.radius(Kind::Paper, "Minimalist"), 26.);
+        w.prefs.quick.style = 2;
+        assert_eq!(w.prefs.quick.radius(Kind::Quick, "Minimalist"), 4.);
     }
 
     #[test]
@@ -975,7 +1056,7 @@ mod tests {
         ] {
             let mut view = View::new(1920., 1080., (-1., -1.), true);
             view.layer("widget:edit:paper", expand(body, WIDGET_PADDING));
-            w.edit_handles(&mut view, Kind::Paper, body, 0);
+            w.edit_handles(&mut view, Kind::Paper, body, 26., 0);
             assert_eq!(view.hits.len(), 3);
             let cx = body.x + body.width * 0.5;
             let cy = body.y + body.height * 0.5;

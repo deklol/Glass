@@ -2,6 +2,7 @@
 //! volume and tray pins. The mixer follows the selected mode.
 use super::mixer;
 mod devices;
+mod shortcuts;
 use crate::desktop::Desktop;
 pub(crate) use devices::Devices;
 use glass_platform::sources::Volume;
@@ -9,6 +10,7 @@ use glass_ui::{
     style::mix,
     view::{Rect, View},
 };
+pub(crate) use shortcuts::valid_shortcuts;
 
 const TRAY_COLUMNS: usize = 8;
 const PIN_HEIGHT: f32 = 38.;
@@ -78,11 +80,7 @@ fn primary(v: &mut View, area: Rect, volume: Option<Volume>, devices: &Devices, 
         Some(level) => format!("{}%", level.percent),
         None => "Unavailable".to_owned(),
     };
-    let speaker = if volume.is_some_and(|vol| vol.muted) {
-        '\u{E74F}'
-    } else {
-        '\u{E767}'
-    };
+    let speaker = super::mixer::speaker(volume);
     let width = (area.width - GAP) * 0.5;
     let height = if desktop { TILE } else { 58. };
     let preview = !desktop && devices.preview;
@@ -108,7 +106,7 @@ fn primary(v: &mut View, area: Rect, volume: Option<Volume>, devices: &Devices, 
             (hint, settings, None, false)
         };
         let split = toggle.is_some() || audio && volume.is_some();
-        let on = selected || audio && volume.is_some_and(|vol| !vol.muted);
+        let on = selected || audio && volume.is_some_and(|vol| !vol.muted && vol.percent > 0);
         let fg = tile_fill(v, tile, 15., settings, on);
         let mute = if preview { "device:mute" } else { "mute" };
         let action = toggle.unwrap_or(if split { mute } else { settings });
@@ -218,53 +216,39 @@ fn volume_row(v: &mut View, area: Rect, volume: Option<Volume>, preview: bool) {
     );
 }
 
-fn shortcuts(v: &mut View, area: Rect, night: bool, focus: bool, devices: &Devices, desktop: bool) {
+fn shortcuts(
+    v: &mut View,
+    area: Rect,
+    night: bool,
+    focus: bool,
+    devices: &Devices,
+    desktop: bool,
+    order: shortcuts::Order,
+) {
     let (gap, height) = if desktop { (GAP, SHORTCUT) } else { (6., 58.) };
     let preview = !desktop && devices.preview;
     let width = (area.width - 3. * gap) / 4.;
-    for (i, (label, glyph, cmd, selected)) in [
-        (
-            "Night light",
-            '\u{E708}',
-            if desktop { "system:night" } else { "night" },
-            !desktop && night,
-        ),
-        ("Focus", '\u{E916}', "home:focus", focus),
-        ("Pick colour", '\u{EF3C}', "pickColor", false),
-        ("Mixer", '\u{E9E9}', "quick:Mixer", false),
-        (
-            "Airplane",
-            '\u{E709}',
-            if preview { "device:air" } else { "system:air" },
-            preview && devices.air,
-        ),
-        (
-            "Snip",
-            '\u{E722}',
-            if desktop { "system:snip" } else { "sampleShot" },
-            false,
-        ),
-        ("Timer", '\u{E823}', "home", false),
-        (
-            "Power",
-            '\u{E7E8}',
-            if desktop { "system:power" } else { "power" },
-            false,
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (i, index) in order.into_iter().enumerate() {
+        let tile = shortcuts::TILES[index];
+        let cmd = match tile.action {
+            "system:night" if !desktop => "night",
+            "system:air" if preview => "device:air",
+            "system:snip" if !desktop => "sampleShot",
+            "system:power" if !desktop => "power",
+            action => action,
+        };
+        let selected = match cmd {
+            "home:focus" => focus,
+            "night" => night,
+            "device:air" => devices.air,
+            _ => false,
+        };
         let button = area.at(
             (i % 4) as f32 * (width + gap),
             (i / 4) as f32 * (height + gap),
             width,
             height,
         );
-        let r = v.press_rect(button, cmd, 0.968);
-        let color = tile_fill(v, r, 13., cmd, selected);
-        let hover = v.fade(&format!("shortcut:{cmd}"), v.over(button));
-        v.rect(r, 13., 0xffffff, if selected { 0. } else { hover * 0.06 });
         let hint = match cmd {
             "night" => Some("Preview"),
             "system:air" if !desktop => Some("Windows"),
@@ -272,28 +256,8 @@ fn shortcuts(v: &mut View, area: Rect, night: bool, focus: bool, devices: &Devic
             "quick:Mixer" if preview => Some("Preview"),
             _ => None,
         };
-        let top = if hint.is_some() {
-            4.
-        } else {
-            (height - 40.) / 2.
-        };
-        v.icon(r.at(0., top, r.width, 18.), glyph, 18., color);
-        v.center(
-            r.at(1., top + 22., r.width - 2., 16.),
-            label,
-            11.8,
-            color,
-            false,
-        );
-        if let Some(hint) = hint {
-            v.center(
-                r.at(1., top + 37., r.width - 2., 13.),
-                hint,
-                10.5,
-                color,
-                false,
-            );
-        }
+        tile.draw(v, button, cmd, selected, hint);
+        let label = tile.label;
         if v.collect_access {
             v.labels.insert(
                 cmd.into(),
@@ -303,7 +267,6 @@ fn shortcuts(v: &mut View, area: Rect, night: bool, focus: bool, devices: &Devic
                 v.checked.insert(cmd.into(), selected);
             }
         }
-        v.button_hit(button, cmd, 13.);
     }
 }
 
@@ -416,6 +379,10 @@ fn open_apps<'a>(
     entries
 }
 
+fn running_apps(d: &Desktop) -> Vec<usize> {
+    open_apps(&d.apps, d.windows.iter().filter_map(|w| w.icon_name()))
+}
+
 fn tray_height(count: usize) -> f32 {
     count.div_ceil(TRAY_COLUMNS).max(1) as f32 * 39. - 3.
 }
@@ -425,13 +392,16 @@ fn desktop_height(count: usize) -> f32 {
 }
 
 pub(super) fn height(d: &Desktop) -> f32 {
+    if d.panel == "quick:Edit" {
+        return shortcuts::HEIGHT + 2. * INSET;
+    }
     if !d.overlay {
         return 468.;
     }
     match d.panel.as_str() {
         "quick:Tray" => 2. * INSET + 40. + PIN_HEIGHT * d.apps.len().clamp(1, 12) as f32,
         "quick:Mixer" => mixer::height(d.media.mixer_rows().as_deref()),
-        _ => desktop_height(open_apps(&d.apps, d.windows.iter().map(|w| w.app.as_str())).len()),
+        _ => desktop_height(running_apps(d).len()),
     }
 }
 
@@ -529,10 +499,11 @@ fn footer(v: &mut View, r: Rect, preview: bool) {
         false,
     );
     v.button_hit(guide, "guide", 10.);
+    shortcuts::edit_button(v, r.at(r.width - 72., 6., 32., 32.));
     if !preview {
         v.button(
-            r.at(94., 6., r.width - 136., 32.),
-            "Windows night light",
+            r.at(91., 6., r.width - 168., 32.),
+            "Night light settings",
             "system:night",
             false,
         );
@@ -550,6 +521,7 @@ fn desktop_controls(
     volume: Option<Volume>,
     focus: bool,
     devices: &Devices,
+    order: shortcuts::Order,
 ) {
     primary(v, body, volume, devices, true);
     volume_row(
@@ -565,6 +537,7 @@ fn desktop_controls(
         focus,
         devices,
         true,
+        order,
     );
 }
 
@@ -581,6 +554,7 @@ fn desktop_footer(v: &mut View, r: Rect) {
         false,
     );
     v.button_hit(display, "system:display", 10.);
+    shortcuts::edit_button(v, r.at(r.width - 70., 4., 32., 32.));
     v.tool(
         r.at(r.width - 32., 4., 32., 32.),
         '\u{E713}',
@@ -590,13 +564,22 @@ fn desktop_footer(v: &mut View, r: Rect) {
 
 pub(super) fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
     let viewport = r.inset(INSET);
-    if d.panel == "quick:Tray" {
+    if d.panel == "quick:Edit" {
+        shortcuts::editor(d, v, viewport);
+    } else if d.panel == "quick:Tray" {
         tray(d, v, viewport);
     } else if d.overlay {
-        let apps = open_apps(&d.apps, d.windows.iter().map(|w| w.app.as_str()));
+        let apps = running_apps(d);
         let height = desktop_height(apps.len()) - 2. * INSET;
         let body = scroll_area(d, v, viewport, height);
-        desktop_controls(v, body, d.media.system_volume(), d.home.focus(), &d.devices);
+        desktop_controls(
+            v,
+            body,
+            d.media.system_volume(),
+            d.home.focus(),
+            &d.devices,
+            shortcuts::order(&d.cfg),
+        );
         background(d, v, body, &apps);
         desktop_footer(v, body.at(0., height - FOOTER, body.width, FOOTER));
     } else if d.panel != "quick" {
@@ -608,7 +591,7 @@ pub(super) fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
         let apps: &[usize] = if preview {
             &examples
         } else {
-            open = open_apps(&d.apps, d.windows.iter().map(|w| w.app.as_str()));
+            open = running_apps(d);
             &open
         };
         let foot = PREVIEW_TRAY + tray_height(apps.len()) + 12.;
@@ -646,6 +629,7 @@ pub(super) fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
             d.home.focus(),
             &d.devices,
             false,
+            shortcuts::order(&d.cfg),
         );
         background(d, v, body, apps);
         footer(v, body.at(0., foot, body.width, 38.), preview);
@@ -684,6 +668,7 @@ mod tests {
             true,
             &Devices::default(),
             false,
+            shortcuts::DEFAULT,
         );
         v
     }
@@ -703,7 +688,7 @@ mod tests {
             let body = Rect::new(0., 0., 384., h).inset(INSET);
             let mut v = View::new(384., h, (-1., -1.), false);
             v.layer("panel:quick", body);
-            desktop_controls(&mut v, body, volume, false, &devices);
+            desktop_controls(&mut v, body, volume, false, &devices, shortcuts::DEFAULT);
             desktop_footer(
                 &mut v,
                 body.at(0., body.height - FOOTER, body.width, FOOTER),
@@ -816,6 +801,7 @@ mod tests {
             false,
             &devices,
             false,
+            shortcuts::DEFAULT,
         );
         let count = |key: &str| v.hits.iter().filter(|h| h.action == key).count();
         assert_eq!(count("device:mute"), 2);
