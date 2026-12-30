@@ -245,11 +245,12 @@ impl Surface {
         Ok(())
     }
 
-    pub fn update_glow(&mut self, level: f32) -> Result<()> {
-        if let Some(style) = self.view.media_glow
-            && let Some(scene) = &mut self.scene
+    pub fn update_glow(&self, levels: crate::sources::GlowLevels) -> Result<()> {
+        if (levels.media.is_some() && self.view.media_glow.is_some()
+            || levels.discord.is_some() && self.view.discord_glow.is_some())
+            && let Some(scene) = &self.scene
         {
-            scene.update_glow(style.response(level))?;
+            scene.update_glow(levels)?;
         }
         Ok(())
     }

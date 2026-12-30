@@ -3,6 +3,8 @@ use serde_json::Value;
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
+    /// Process owning the authenticated local IPC connection.
+    pub(crate) desktop_pid: Option<u32>,
     pub profile: Option<Arc<Profile>>,
     pub presence: Option<super::Presence>,
     pub channel: String,
@@ -161,6 +163,16 @@ impl Member {
 }
 
 impl Snapshot {
+    pub fn receiving_speech(&self) -> bool {
+        self.connected
+            && self.in_voice
+            && !self.deafened
+            && self
+                .members
+                .iter()
+                .any(|m| m.speaking && !m.me && !m.muted && !m.local_mute && m.volume > 0)
+    }
+
     pub(super) fn status(status: &'static str) -> Self {
         Self {
             status,

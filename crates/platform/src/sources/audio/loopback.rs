@@ -1,21 +1,19 @@
-//! Either the default render mix or one process tree. WASAPI owns every
+//! Follow a player or exclude the Discord process tree. WASAPI owns every
 //! packet, and only a level and timestamp leave the worker that acquired it.
 mod process;
-use super::{bands::Bands, endpoint};
-use std::{mem::size_of, ptr, slice};
+use super::bands::Bands;
+use crate::GlowSource;
+use std::{ptr, slice};
 use windows::{
     Win32::{
         Foundation::HANDLE,
         Media::Audio::{
             AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
-            AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_E_BUFFER_ERROR, AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_E_BUFFER_ERROR,
             AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient,
-            IAudioClient, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+            IAudioClient, WAVE_FORMAT_PCM, WAVEFORMATEX,
         },
-        System::{
-            Com::{CLSCTX_INPROC_SERVER, CoTaskMemFree},
-            Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
-        },
+        System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
     },
     core::{GUID, Owned, Result},
 };
@@ -104,15 +102,10 @@ impl Format {
     }
 }
 
-enum Source {
-    Endpoint(String),
-    Process(Owned<HANDLE>),
-}
-
 pub(in crate::sources) struct Loopback {
     reader: IAudioCaptureClient,
     client: IAudioClient,
-    source: Source,
+    source: Owned<HANDLE>,
     format: Format,
     analyzer: Bands,
     clock_scale: f64,
@@ -120,34 +113,9 @@ pub(in crate::sources) struct Loopback {
 }
 
 impl Loopback {
-    fn default_output() -> Option<(IAudioClient, Format, Source)> {
-        let (device, output) = endpoint()?;
-        // SAFETY: The worker owns the MTA and uses this render endpoint and
-        // its services on that thread. Free the COM format after Initialize,
-        // including on an unsupported format or a failed initialization.
-        unsafe {
-            let client: IAudioClient = output.Activate(CLSCTX_INPROC_SERVER, None).ok()?;
-            let raw = client.GetMixFormat().ok()?;
-            let wave = *raw.as_ref()?;
-            let extra = size_of::<WAVEFORMATEXTENSIBLE>() - size_of::<WAVEFORMATEX>();
-            let subtype = (wave.wFormatTag == 0xfffe && usize::from(wave.cbSize) >= extra)
-                .then(|| (*raw.cast::<WAVEFORMATEXTENSIBLE>()).SubFormat);
-            let format = Format::parse(wave, subtype).filter(|_| {
-                client
-                    .Initialize(AUDCLNT_SHAREMODE_SHARED, FLAGS, BUFFER_40_MS, 0, raw, None)
-                    .is_ok()
-            });
-            CoTaskMemFree(Some(raw.cast()));
-            Some((client, format?, Source::Endpoint(device)))
-        }
-    }
-
-    /// A failed targeted activation never opens the mixed endpoint.
-    pub(in crate::sources) fn open(ready: HANDLE, process: Option<u32>) -> Option<Self> {
-        let (client, format, source) = match process {
-            Some(pid) => process::open(pid)?,
-            None => Self::default_output()?,
-        };
+    /// A failed activation never opens an unfiltered render endpoint.
+    pub(in crate::sources) fn open(ready: HANDLE, target: GlowSource) -> Option<Self> {
+        let (client, format, source) = process::open(target)?;
         // SAFETY: All interfaces stay on the worker's MTA. Its auto-reset
         // event remains live until after this stream has stopped and dropped.
         unsafe {
@@ -170,10 +138,7 @@ impl Loopback {
     }
 
     pub(in crate::sources) fn current(&self) -> bool {
-        match &self.source {
-            Source::Endpoint(device) => endpoint().is_some_and(|(id, _)| *device == id),
-            Source::Process(handle) => process::running(handle),
-        }
+        process::running(&self.source)
     }
 
     pub(in crate::sources) fn drain(&mut self) -> Result<Option<(f32, u32)>> {

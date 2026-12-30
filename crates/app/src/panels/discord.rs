@@ -20,7 +20,7 @@ const GUTTER: f32 = 7.;
 const MIC: char = '\u{e720}';
 const HEADPHONES: char = '\u{e7f6}';
 
-fn green(v: &View) -> u32 {
+pub(crate) fn green(v: &View) -> u32 {
     if v.light_surface() {
         0x087443
     } else {

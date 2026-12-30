@@ -1,6 +1,6 @@
 //! The virtual loopback interface is activated on the audio worker's MTA.
 //! It has no mix format. Request shared PCM and let WASAPI convert the tree.
-use super::{BUFFER_40_MS, FLAGS, Format, Source};
+use super::{BUFFER_40_MS, FLAGS, Format, GlowSource};
 use std::{
     mem::ManuallyDrop,
     sync::mpsc::{SyncSender, sync_channel},
@@ -16,6 +16,7 @@ use windows::{
             ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
             IActivateAudioInterfaceCompletionHandler,
             IActivateAudioInterfaceCompletionHandler_Impl, IAudioClient,
+            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
             PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX,
         },
@@ -26,7 +27,10 @@ use windows::{
                     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
                 },
             },
-            Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+            Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                WaitForSingleObject,
+            },
             Variant::VT_BLOB,
         },
     },
@@ -53,13 +57,17 @@ struct Completion {
 }
 
 impl Completion {
-    fn new(pid: u32, done: SyncSender<()>) -> Self {
+    fn new(pid: u32, exclude: bool, done: SyncSender<()>) -> Self {
         let params = Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                 ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
                     TargetProcessId: pid,
-                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                    ProcessLoopbackMode: if exclude {
+                        PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+                    } else {
+                        PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+                    },
                 },
             },
         });
@@ -99,17 +107,32 @@ pub(super) fn running(process: &Owned<HANDLE>) -> bool {
     unsafe { WaitForSingleObject(**process, 0) == WAIT_TIMEOUT }
 }
 
-pub(super) fn open(pid: u32) -> Option<(IAudioClient, Format, Source)> {
+pub(super) fn open(target: GlowSource) -> Option<(IAudioClient, Format, Owned<HANDLE>)> {
+    let (pid, exclude) = match target {
+        GlowSource::Process(pid) => (pid, false),
+        GlowSource::ExceptDiscord(pid) => (pid, true),
+        GlowSource::Meter | GlowSource::Unresolved => return None,
+    };
     if pid == 0 {
         return None;
     }
-    // SAFETY: Non-inheritable wait-only process handle, owned on all paths.
-    let process = unsafe { Owned::new(OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok()?) };
-    if !running(&process) {
+    // SAFETY: Non-inheritable read-only handle. Keep it until stream teardown.
+    let process = unsafe {
+        Owned::new(
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            )
+            .ok()?,
+        )
+    };
+    let image = super::super::image(*process)?;
+    if !running(&process) || super::super::discord_executable(&image)? != exclude {
         return None;
     }
     let (send, receive) = sync_channel(1);
-    let callback = ComObject::new(Completion::new(pid, send));
+    let callback = ComObject::new(Completion::new(pid, exclude, send));
     let handler = callback.to_interface::<IActivateAudioInterfaceCompletionHandler>();
     // SAFETY: COM retains the agile callback and its input until completion.
     // The device path and IID are fixed. No worker stack address escapes.
@@ -143,11 +166,7 @@ pub(super) fn open(pid: u32) -> Option<(IAudioClient, Format, Source)> {
                 None,
             )
             .ok()?;
-        running(&process).then_some((
-            client,
-            Format::parse(STEREO, None)?,
-            Source::Process(process),
-        ))
+        running(&process).then_some((client, Format::parse(STEREO, None)?, process))
     }
 }
 
@@ -159,7 +178,7 @@ mod tests {
     #[test]
     fn process_activation_is_tree_only_and_late_completion_does_not_block() {
         let (send, receive) = sync_channel(1);
-        let callback = ComObject::new(Completion::new(37, send));
+        let callback = ComObject::new(Completion::new(37, false, send));
         // SAFETY: Completion constructs this read-only VT_BLOB with the
         // process-loopback variant. Its storage is owned by callback.
         unsafe {
@@ -188,7 +207,18 @@ mod tests {
         // SAFETY: This synthetic callback only signals the channel. It never
         // reads the null operation argument or invokes a Windows audio API.
         unsafe { handler.ActivateCompleted(None).unwrap() };
-        assert!(open(0).is_none());
+        assert!(open(GlowSource::Process(0)).is_none());
+        assert!(open(GlowSource::ExceptDiscord(0)).is_none());
+        assert!(open(GlowSource::Meter).is_none());
+        let (send, _) = sync_channel(1);
+        let excluded = Completion::new(37, true, send);
+        // SAFETY: Inspect only the initialized process-loopback field.
+        let params = unsafe { excluded._params.Anonymous.ProcessLoopbackParams };
+        assert_eq!(params.TargetProcessId, 37);
+        assert_eq!(
+            params.ProcessLoopbackMode,
+            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+        );
     }
 
     #[test]
@@ -203,14 +233,14 @@ mod tests {
         let opened = unsafe {
             let event = Owned::new(CreateEventW(None, false, false, None)?);
             RoInitialize(RO_INIT_MULTITHREADED)?;
-            let opened = Loopback::open(*event, Some(std::process::id())).is_some_and(|stream| {
-                matches!(&stream.source, Source::Process(_))
-                    && stream.current()
-                    && stream.format.rate == 44_100
-                    && stream.format.channels == 2
-                    && stream.format.bytes == 2
-                    && !stream.format.float
-            });
+            let opened = Loopback::open(*event, GlowSource::Process(std::process::id()))
+                .is_some_and(|stream| {
+                    stream.current()
+                        && stream.format.rate == 44_100
+                        && stream.format.channels == 2
+                        && stream.format.bytes == 2
+                        && !stream.format.float
+                });
             RoUninitialize();
             opened
         };

@@ -202,6 +202,29 @@ impl Feather {
     }
 }
 
+impl crate::sources::GlowLevels {
+    fn for_layer(self, key: &str) -> Option<f32> {
+        match key {
+            "bar:pill" => self.media,
+            "bar:discord" => self.discord,
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn glow_destination_is_independent_of_order_and_missing_layers() {
+    use crate::sources::GlowLevels;
+    for media in [None, Some(0.24)] {
+        for discord in [None, Some(0.81)] {
+            let signals = GlowLevels { media, discord };
+            assert_eq!(signals.for_layer("bar:discord"), discord);
+            assert_eq!(signals.for_layer("bar:pill"), media);
+            assert_eq!(signals.for_layer("panel:discord"), None);
+        }
+    }
+}
+
 struct Glow {
     edge: Feather,
     wash: Feather,
@@ -759,14 +782,16 @@ pub struct Scene {
 impl Scene {
     // Changing the level never rebuilds either display's layout, text, icons
     // or Direct2D surfaces. Both feathers inherit the pill's clip and motion.
-    pub fn update_glow(&mut self, opacity: f32) -> Result<()> {
-        if let Some(glow) = self
-            .cache
-            .iter()
-            .filter(|entry| entry.retiring.is_none())
-            .find_map(|entry| entry.layer.glow.as_ref())
-        {
-            glow.update(opacity)?;
+    pub fn update_glow(&self, levels: crate::sources::GlowLevels) -> Result<()> {
+        for entry in &self.cache {
+            if entry.retiring.is_some() {
+                continue;
+            }
+            if let Some(glow) = &entry.layer.glow
+                && let Some(level) = levels.for_layer(&entry.model.key)
+            {
+                glow.update(glow.style.response(level))?;
+            }
         }
         Ok(())
     }
@@ -1293,15 +1318,13 @@ impl Scene {
                 layer.title_travel = longest;
             }
             self.longest_title = self.longest_title.max(layer.title_travel);
-            if model.key == "bar:pill" {
-                layer.sync_glow(
-                    c,
-                    &self.renderer.painter,
-                    view.media_glow,
-                    r,
-                    scale,
-                    resized,
-                )?;
+            if matches!(model.key.as_str(), "bar:pill" | "bar:discord") {
+                let style = if model.key == "bar:discord" {
+                    view.discord_glow
+                } else {
+                    view.media_glow
+                };
+                layer.sync_glow(c, &self.renderer.painter, style, r, scale, resized)?;
             }
             if bind_rim
                 || resized

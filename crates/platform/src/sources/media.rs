@@ -1,7 +1,9 @@
 //! The UI only sees snapshots and queues commands. All Windows media and
 //! audio objects stay in a single worker apartment.
 
-use super::audio::{Audio, Change, Mixer, MixerRow, PeakMeter, PlaybackProcess, Volume};
+use super::audio::{
+    Audio, Change, GlowLevels, Mixer, MixerRow, PeakMeter, PlaybackProcess, Volume,
+};
 use std::{
     sync::{
         Arc, Mutex, OnceLock, Weak,
@@ -225,7 +227,7 @@ impl TrackGap {
 struct Peak {
     requested: Option<Instant>,
     pending: bool,
-    level: Option<f32>,
+    levels: Option<GlowLevels>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,7 +309,7 @@ impl Snapshot {
 
 enum Request {
     Refresh,
-    Peak(Instant),
+    Peak(Instant, bool),
     CloseApp(u64, u64, Instant),
     Control(u64, Transport, Instant),
     Seek(u64, u32, Instant),
@@ -589,9 +591,13 @@ impl Media {
         state.player
     }
 
-    /// Return the previous default-output sample without waiting for COM.
-    /// No polling thread runs when the pill stops requesting updates.
+    /// The previous non-Discord peak, without waiting for COM.
     pub fn sample_peak(&self) -> Option<f32> {
+        self.sample_levels(true)?.media
+    }
+
+    /// Both bars share one bounded request to the existing audio worker.
+    pub fn sample_levels(&self, include_media: bool) -> Option<GlowLevels> {
         let mut state = self.snapshot.try_lock().ok()?;
         let sample = &mut state.peak;
         let now = Instant::now();
@@ -599,16 +605,20 @@ impl Media {
             .requested
             .map_or(Duration::MAX, |time| now.duration_since(time));
         if age > Duration::from_millis(400) {
-            sample.level = None;
+            sample.levels = None;
         }
         if !sample.pending
             && age >= PEAK_PERIOD
-            && self.queue.send.try_send(Request::Peak(now)).is_ok()
+            && self
+                .queue
+                .send
+                .try_send(Request::Peak(now, include_media))
+                .is_ok()
         {
             sample.pending = true;
             sample.requested = Some(now);
         }
-        sample.level
+        sample.levels
     }
 
     pub fn show_mixer(&self, open: bool) {
@@ -1061,8 +1071,8 @@ fn run(receive: Receiver<Request>, queue: Weak<Queue>, updates: &Mutex<Snapshot>
     let mut gap = TrackGap::default();
     while let Some(request) = gap.receive(&receive) {
         let Some(active) = queue.upgrade() else { break };
-        if let Request::Peak(sent) = request {
-            let mut level = None;
+        if let Request::Peak(sent, include_media) = request {
+            let mut levels = None;
             if sent.elapsed() <= PEAK_PERIOD * 2 {
                 if meter
                     .as_ref()
@@ -1070,16 +1080,25 @@ fn run(receive: Receiver<Request>, queue: Weak<Queue>, updates: &Mutex<Snapshot>
                 {
                     meter = Some((sent, PeakMeter::open()));
                 }
-                level = meter.as_ref().and_then(|(_, m)| m.as_ref()?.level());
+                if let Some((_, Some(meter))) = &meter {
+                    levels = Some(meter.levels(include_media));
+                }
             }
             let Ok(mut snapshot) = updates.lock() else {
                 break;
             };
             if snapshot.peak.requested == Some(sent) {
                 snapshot.peak.pending = false;
-                snapshot.peak.level = level;
+                snapshot.peak.levels = levels;
             }
             continue;
+        }
+        // Do not retain a session list after a switch to process analysis or hidden bars.
+        if meter
+            .as_ref()
+            .is_some_and(|(opened, _)| opened.elapsed() >= Duration::from_secs(1))
+        {
+            meter = None;
         }
         if let Request::Cover(image, slot) = request {
             if slot.strong_count() > 0
@@ -1618,7 +1637,7 @@ mod tests {
             capture: None,
         };
         assert_eq!(media.sample_peak(), None);
-        assert!(matches!(receive.try_recv(), Ok(Request::Peak(_))));
+        assert!(matches!(receive.try_recv(), Ok(Request::Peak(_, true))));
         for _ in 0..10 {
             assert_eq!(media.sample_peak(), None);
         }
@@ -1626,14 +1645,18 @@ mod tests {
         {
             let mut state = media.snapshot.lock().unwrap();
             state.peak.pending = false;
-            state.peak.level = Some(0.65);
+            state.peak.levels = Some(GlowLevels {
+                media: Some(0.65),
+                discord: Some(0.2),
+            });
             state.peak.requested = Some(Instant::now());
         }
         assert_eq!(media.sample_peak(), Some(0.65));
+        assert_eq!(media.sample_levels(true).unwrap().discord, Some(0.2));
         media.snapshot.lock().unwrap().peak.requested =
             Some(Instant::now() - Duration::from_secs(1));
-        assert_eq!(media.sample_peak(), None);
-        assert!(matches!(receive.try_recv(), Ok(Request::Peak(_))));
+        assert_eq!(media.sample_levels(false), None);
+        assert!(matches!(receive.try_recv(), Ok(Request::Peak(_, false))));
         assert!(!media.set_player_volume(10));
     }
 

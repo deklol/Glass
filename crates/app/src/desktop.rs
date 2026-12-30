@@ -468,7 +468,9 @@ pub struct Desktop {
     pub tip_bounds: Option<Rect>,
     pub track: Option<Track>,
     pub pulse_visible: bool,
+    voice_glow_visible: bool,
     pub media_pulse: bar::AudioPulse,
+    pub discord_pulse: bar::AudioPulse,
     pub panel: String,
     pub page: usize,
     pub scroll: f32,
@@ -656,7 +658,9 @@ impl Desktop {
             media: Media::disconnected(),
             track: None,
             pulse_visible: false,
+            voice_glow_visible: false,
             media_pulse: bar::AudioPulse::default(),
+            discord_pulse: bar::AudioPulse::default(),
             panel: String::new(),
             page: 0,
             scroll: 0.,
@@ -1211,7 +1215,10 @@ impl Application for Desktop {
         {
             return 16;
         }
-        if self.speaking_animation() || (self.pulse_visible && self.media_pulse.active()) {
+        if self.speaking_animation()
+            || (self.pulse_visible && self.media_pulse.active())
+            || (self.voice_glow_visible && self.discord.snapshot().receiving_speech())
+        {
             return 34;
         }
         let waiting_for_preview = self.tooltip.is_none()

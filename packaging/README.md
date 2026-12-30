@@ -6,7 +6,7 @@
 
 Get the signed Windows x64 installer from a trusted publisher. Check its SHA-256 against the value supplied independently and verify the executable’s publisher under **Properties → Digital Signatures**. Stop if either check fails. Use a local folder without links, cloud redirection or square brackets.
 
-Double-click **Glass-Setup-0.1.50.exe** from your ordinary Windows account. If you received a ZIP, verify it and extract the entire archive to a new folder. Keep the eight setup files and any bundled `Recovery` folder together. Verify and open **GlassSetup.exe**.
+Double-click **Glass-Setup-0.1.51.exe** from your ordinary Windows account. If you received a ZIP, verify it and extract the entire archive to a new folder. Keep the eight setup files and any bundled `Recovery` folder together. Verify and open **GlassSetup.exe**.
 
 1. **Welcome** — Choose **Get started**. Both fresh installs and manual upgrades follow these five steps.
 2. **Preferences** — Choose whether Glass starts at sign-in. This defaults to on for new installations. Upgrades preserve the current choice. Review the optional [administrator close permission](#closing-administrator-windows). Keep **Windows restore point** selected for an automatic request, use a point you created in the last hour or clear the option to skip it.
@@ -130,7 +130,7 @@ Add `-Standalone` to the standard staging or publisher build. It requires Window
 For a separate read-only check, set `$kit` to the full build output folder. Supply the independently recorded SHA-256 hashes for `GlassSetup.exe`, `Release.json` and the standalone EXE respectively. The verifier checks the signatures and all eight embedded files without launching Setup.
 
 ```powershell
-$single = Join-Path $kit 'Glass-Setup-0.1.50.exe'
+$single = Join-Path $kit 'Glass-Setup-0.1.51.exe'
 .\packaging\Test-GlassStandalone.ps1 -Kit $kit -Standalone $single `
     -SetupHash $setupHash -ReleaseHash $releaseHash -StandaloneHash $standaloneHash `
     -Thumbprint $certificateThumbprint

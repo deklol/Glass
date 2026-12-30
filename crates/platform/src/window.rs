@@ -1232,10 +1232,14 @@ fn pump(
                     continue;
                 }
             }
-            let glow_visible = !hidden
+            let media_visible = !hidden
                 && (active.view.media_glow.is_some()
                     || peers.iter().any(|p| p.view.media_glow.is_some()));
-            let requested = if glow_visible {
+            let discord_visible = !hidden
+                && (active.view.discord_glow.is_some()
+                    || peers.iter().any(|p| p.view.discord_glow.is_some()));
+            let glow_visible = media_visible || discord_visible;
+            let requested = if media_visible {
                 app.glow_source()
             } else {
                 GlowSource::Meter
@@ -1249,16 +1253,14 @@ fn pump(
                 bands = None;
                 diagnostics::record("glow.disconnected_worker", 1);
             }
-            if matches!(source, GlowSource::Output | GlowSource::Process(_))
-                && bands.is_none()
+            if matches!(
+                source,
+                GlowSource::ExceptDiscord(_) | GlowSource::Process(_)
+            ) && bands.is_none()
                 && retry_audio.ready(Instant::now())
             {
                 let ui = windows::Win32::System::Threading::GetCurrentThreadId();
-                let process = match source {
-                    GlowSource::Process(id) => Some(id),
-                    _ => None,
-                };
-                bands = crate::sources::PulseStream::start(process, move || {
+                bands = crate::sources::PulseStream::start(source, move || {
                     // Wake only the Glass message pump. No audio data in messages.
                     PostThreadMessageW(ui, AUDIO_PULSE, WPARAM(0), LPARAM(0)).is_ok()
                 });
@@ -1350,8 +1352,12 @@ fn pump(
             if msg.message == AUDIO_PULSE && msg.hwnd.is_invalid() {
                 if let Some(level) = bands.as_ref().and_then(|s| s.take()) {
                     retry_audio = AudioRetry::default();
+                    let levels = crate::sources::GlowLevels {
+                        media: Some(level),
+                        discord: None,
+                    };
                     for surface in peers.iter_mut().chain([&mut *active]) {
-                        surface.update_glow(level)?;
+                        surface.update_glow(levels)?;
                     }
                 }
                 continue;
@@ -1428,9 +1434,10 @@ fn pump(
                     // capture to unrelated calls or desktop audio.
                     let use_stream = bands.is_some()
                         || matches!(source, GlowSource::Process(_) | GlowSource::Unresolved);
-                    if let Some(level) = app.sample_glow(glow_visible, use_stream) {
+                    let levels = app.sample_glow(media_visible && !use_stream, discord_visible);
+                    if levels.media.is_some() || levels.discord.is_some() {
                         for surface in peers.iter_mut().chain([&mut *active]) {
-                            surface.update_glow(level)?;
+                            surface.update_glow(levels)?;
                         }
                     }
                     dirty |= refresh;

@@ -1,7 +1,7 @@
 //! One event-driven render stream for all visible bars. The scalar mailbox
 //! never holds samples or queues old beats behind a busy UI.
 use super::loopback::{FRESH_MS, Loopback};
-use crate::diagnostics;
+use crate::{GlowSource, diagnostics};
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
@@ -78,7 +78,7 @@ pub(crate) struct PulseStream {
 
 impl PulseStream {
     pub(crate) fn start(
-        process: Option<u32>,
+        process: GlowSource,
         wake: impl Fn() -> bool + Send + 'static,
     ) -> Option<Self> {
         let shared = Arc::new(Signals {
@@ -120,7 +120,7 @@ impl Drop for PulseStream {
     }
 }
 
-fn listen(signals: &Signals, process: Option<u32>, wake: impl Fn() -> bool) {
+fn listen(signals: &Signals, process: GlowSource, wake: impl Fn() -> bool) {
     let Some(ready) = event() else { return };
     let handles = [
         HANDLE(signals.stop.as_raw_handle()),

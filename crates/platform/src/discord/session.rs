@@ -251,6 +251,7 @@ impl Session<'_> {
                 }
             }
         }
+        state.desktop_pid = Some(self.pipe.server_pid);
         self.current = Arc::new(state);
         self.pictures.pending = true;
         self.shared.publish(&self.current, None);

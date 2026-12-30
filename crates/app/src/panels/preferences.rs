@@ -642,14 +642,14 @@ fn hint(row: &Row) -> Option<&'static str> {
         "equal" => "Keep every group at the same height",
         "pillWidth" => "Zero fits the screen and keeps controls still between songs",
         "mediaPulse" => {
-            "Requires media, animations and a visible background. Calm motion turns off the glow."
+            "Now Playing follows media. Discord voice lights its own pill green. Both need motion and a visible background."
         }
-        "mediaPulseStrength" => "Beat response on the Now Playing pill. Zero turns off the glow.",
+        "mediaPulseStrength" => "Adjust both audio glows. Zero turns them off.",
         "mediaBands" => {
-            "Local playback analysis while visible. No microphone or saved audio. Off uses the output meter."
+            "Analyse playback locally while visible. Off uses separate app levels. No microphone or saved audio."
         }
         "mediaFollowPlayer" => {
-            "Band analysis follows the playing app, including its tabs. When idle or off, all output counts, including calls."
+            "Follow the playing app, including its tabs. When idle or off, use other playback. Discord stays separate."
         }
         "stripEnabled" => {
             "Frost the space behind a horizontal bar. Full-screen video hides the bar."

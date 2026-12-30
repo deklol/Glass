@@ -210,6 +210,36 @@ fn launcher_items<'a>(
     items
 }
 
+fn audio_glow(
+    d: &Desktop,
+    v: &mut View,
+    name: &str,
+    radius: f32,
+    voice: &glass_platform::discord::Snapshot,
+) {
+    if !v.motion || v.calm || !d.cfg.enabled("mediaPulse") {
+        return;
+    }
+    let intensity = d.cfg.number("mediaPulseStrength") as f32 * 0.01;
+    if intensity <= 0. {
+        return;
+    }
+    let style = |color| {
+        Some(glass_ui::view::MediaGlow {
+            color,
+            radius,
+            intensity,
+        })
+    };
+    match name {
+        "pill" if media_visible(d) => v.media_glow = style(v.effects.glow.unwrap_or(v.accent)),
+        "discord" if voice.connected && voice.in_voice && !voice.deafened => {
+            v.discord_glow = style(crate::panels::discord::green(v));
+        }
+        _ => {}
+    }
+}
+
 fn media_visible(d: &Desktop) -> bool {
     d.cfg.enabled("media") && !transient_pill(d)
 }
@@ -860,19 +890,8 @@ pub(crate) fn draw(d: &Desktop, v: &mut View, mut frame: Frame<'_>) -> usize {
         let radius = cfg.number("radius") as f32 * scale;
         let opacity = cfg.opacity(name) as f32 / 100.;
         themes::surface(d, v, name, r, radius, shared);
-        if name == "pill"
-            && v.motion
-            && !v.calm
-            && opacity > 0.
-            && cfg.enabled("mediaPulse")
-            && cfg.number("mediaPulseStrength") > 0
-            && media_visible(d)
-        {
-            v.media_glow = Some(glass_ui::view::MediaGlow {
-                color: v.effects.glow.unwrap_or(v.accent),
-                radius,
-                intensity: cfg.number("mediaPulseStrength") as f32 * 0.01,
-            });
+        if matches!(name.as_str(), "pill" | "discord") && opacity > 0. {
+            audio_glow(d, v, name, radius, d.discord.snapshot());
         }
         v.blur = saved_blur;
         v.hit(r, action);
@@ -952,6 +971,62 @@ pub(crate) fn draw(d: &Desktop, v: &mut View, mut frame: Frame<'_>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discord_speech_uses_its_own_green_glow_and_shared_motion_rules() {
+        use glass_platform::discord::{Member, Snapshot};
+        let mut d = Desktop::new();
+        d.cfg = Default::default();
+        let mut voice = Snapshot::default();
+        voice.connected = true;
+        voice.in_voice = true;
+        let mut speaker = Member::default();
+        speaker.volume = 100;
+        speaker.speaking = true;
+        voice.members.push(speaker);
+        assert!(voice.receiving_speech());
+        voice.members[0].me = true;
+        assert!(!voice.receiving_speech());
+        voice.members[0].me = false;
+        voice.members[0].local_mute = true;
+        assert!(!voice.receiving_speech());
+        voice.members[0].local_mute = false;
+        voice.members[0].volume = 0;
+        assert!(!voice.receiving_speech());
+        voice.members[0].volume = 100;
+        let render = |d: &Desktop, voice: &Snapshot, motion, calm| {
+            let mut view = View::new(1366., 768., (-1., -1.), motion);
+            view.effects.glow = Some(0xff9900);
+            view.calm = calm;
+            audio_glow(d, &mut view, "discord", 22., voice);
+            audio_glow(d, &mut view, "pill", 22., voice);
+            view
+        };
+        let v = render(&d, &voice, true, false);
+        let media = v.media_glow.unwrap();
+        let chat = v.discord_glow.unwrap();
+        assert_eq!(media.color, 0xff9900);
+        assert_eq!(chat.color, crate::panels::discord::green(&v));
+        assert_eq!(media.intensity, chat.intensity);
+        assert_eq!(media.radius, chat.radius);
+        for v in [
+            render(&d, &voice, false, false),
+            render(&d, &voice, true, true),
+        ] {
+            assert!(v.media_glow.is_none() && v.discord_glow.is_none());
+        }
+        voice.deafened = true;
+        assert!(!voice.receiving_speech());
+        let v = render(&d, &voice, true, false);
+        assert!(v.media_glow.is_some() && v.discord_glow.is_none());
+        voice.deafened = false;
+        voice.in_voice = false;
+        assert!(render(&d, &voice, true, false).discord_glow.is_none());
+        voice.in_voice = true;
+        d.cfg.set_number("mediaPulseStrength", 0);
+        let v = render(&d, &voice, true, false);
+        assert!(v.media_glow.is_none() && v.discord_glow.is_none());
+    }
 
     #[test]
     fn glass_strip_is_limited_to_the_reserved_edge_and_tint_is_independent() {

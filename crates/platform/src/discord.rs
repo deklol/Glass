@@ -140,6 +140,9 @@ pub struct Voice {
 }
 
 impl Snapshot {
+    pub fn desktop_process(&self) -> Option<u32> {
+        self.desktop_pid.filter(|&pid| self.connected && pid != 0)
+    }
     pub fn elapsed(&self) -> String {
         duration(self.start.map_or(0, |t| t.elapsed().as_secs()))
     }

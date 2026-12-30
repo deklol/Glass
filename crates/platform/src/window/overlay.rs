@@ -21,7 +21,7 @@ pub struct Overlay {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GlowSource {
     Meter,
-    Output,
+    ExceptDiscord(u32),
     Process(u32),
     Unresolved,
 }
@@ -38,7 +38,7 @@ pub trait Host: Application {
     fn observed_windows(&mut self) -> &mut [crate::sources::Window];
     fn request_windows(&mut self);
     fn glow_source(&self) -> GlowSource;
-    fn sample_glow(&mut self, visible: bool, bands: bool) -> Option<f32>;
+    fn sample_glow(&mut self, media: bool, discord: bool) -> crate::sources::GlowLevels;
     fn overlay(&self) -> Option<Overlay>;
     fn windowed(&mut self, reason: &str);
     fn warn(&mut self, reason: &str);

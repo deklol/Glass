@@ -1,4 +1,13 @@
-# Glass 0.1.50 release checklist
+# Glass 0.1.51 release checklist
+
+**Private test build.** Separate the green Discord voice response from the existing media glow.
+
+- [x] Check independent and simultaneous levels, missing targets, process inclusion and exclusion, unknown routes, self, mute, zero volume and deafen. Verify separate colours, shared intensity, reduced motion and Calm.
+- [x] Formatting, strict Clippy, 892 standard tests, 54 additional app tests and eight Windows Composition tests passed. The offscreen visual used generated signals at 50%, 80% and 100% intensity. Checks covered interruptions, resize and recolouring.
+- [x] Verify the signed update (2,924,568 bytes), portable archive (2,614,411 bytes), installer (3,129,624 bytes) and simulated recovery.
+- [ ] Test a desktop call with concurrent music, interruption, separate headset, reconnect and different monitor placements. No live audio was sampled during this release.
+
+## Previous release 0.1.50
 
 **Private test build.** Fit the horizontal Discord pill to the wider of the two lines outside voice.
 

@@ -2,7 +2,7 @@
 use super::{Desktop, Surface, View};
 use crate::panels::{preferences::Account, switcher};
 use crate::settings::PAGES;
-use glass_platform::{Display, GlowSource, Host, Overlay, SetupPage};
+use glass_platform::{Display, GlowSource, Host, Overlay, SetupPage, sources::GlowLevels};
 use std::mem;
 
 impl Desktop {
@@ -51,26 +51,50 @@ fn first_step_skips_the_actual_foreground_even_with_a_stale_list() {
     assert_eq!(initial_index(0, None, true), 0);
 }
 
-fn glow_source(analyze: bool, follow: bool, playing: bool, process: Option<u32>) -> GlowSource {
+fn glow_source(
+    analyze: bool,
+    follow: bool,
+    playing: bool,
+    process: Option<u32>,
+    discord: Option<u32>,
+) -> GlowSource {
     if !analyze {
         GlowSource::Meter
     } else if follow && playing {
-        process.map_or(GlowSource::Unresolved, GlowSource::Process)
+        process
+            .filter(|pid| Some(*pid) != discord)
+            .map_or(GlowSource::Unresolved, GlowSource::Process)
     } else {
-        GlowSource::Output
+        // Without a verified Discord tree, use separated session levels.
+        discord.map_or(GlowSource::Meter, GlowSource::ExceptDiscord)
     }
 }
 
 #[test]
-fn only_a_playing_app_can_replace_the_default_glow_source() {
+fn only_a_playing_app_can_replace_the_filtered_glow_source() {
+    let desktop = Some(51);
+    let route =
+        |analyze, follow, playing, process| glow_source(analyze, follow, playing, process, desktop);
+    assert_eq!(route(true, true, true, Some(42)), GlowSource::Process(42));
     assert_eq!(
-        glow_source(true, true, true, Some(42)),
+        route(true, true, false, Some(42)),
+        GlowSource::ExceptDiscord(51)
+    );
+    assert_eq!(route(true, true, true, None), GlowSource::Unresolved);
+    assert_eq!(route(true, true, true, desktop), GlowSource::Unresolved);
+    assert_eq!(
+        route(true, false, true, Some(42)),
+        GlowSource::ExceptDiscord(51)
+    );
+    assert_eq!(route(false, true, true, Some(42)), GlowSource::Meter);
+    assert_eq!(
+        glow_source(true, true, false, None, None),
+        GlowSource::Meter
+    );
+    assert_eq!(
+        glow_source(true, true, true, Some(42), None),
         GlowSource::Process(42)
     );
-    assert_eq!(glow_source(true, true, false, Some(42)), GlowSource::Output);
-    assert_eq!(glow_source(true, true, true, None), GlowSource::Unresolved);
-    assert_eq!(glow_source(true, false, true, Some(42)), GlowSource::Output);
-    assert_eq!(glow_source(false, true, true, Some(42)), GlowSource::Meter);
 }
 
 impl Host for Desktop {
@@ -140,17 +164,40 @@ impl Host for Desktop {
             self.cfg.enabled("mediaFollowPlayer"),
             self.track.as_ref().is_some_and(|track| track.playing),
             process,
+            self.discord.snapshot().desktop_process(),
         )
     }
 
-    fn sample_glow(&mut self, visible: bool, bands: bool) -> Option<f32> {
-        self.pulse_visible = visible;
-        if !visible || bands {
-            self.media_pulse = Default::default();
-            return None;
+    fn sample_glow(&mut self, media: bool, discord: bool) -> GlowLevels {
+        self.voice_glow_visible = discord;
+        let discord = discord && self.discord.snapshot().receiving_speech();
+        self.pulse_visible = media || discord;
+        let sample = if self.pulse_visible {
+            self.media.sample_levels(media)
+        } else {
+            None
+        };
+        let now = std::time::Instant::now();
+        let update = |pulse: &mut crate::bar::AudioPulse, visible, level| {
+            if visible {
+                pulse.level(level, now)
+            } else {
+                *pulse = Default::default();
+                None
+            }
+        };
+        GlowLevels {
+            media: update(&mut self.media_pulse, media, sample.and_then(|s| s.media)),
+            // A different communications endpoint may have no session on the
+            // default device. Use the remote speaking event as a soft indicator
+            // only then. A measured zero (including mute) remains silent.
+            discord: update(
+                &mut self.discord_pulse,
+                discord,
+                sample.and_then(|s| s.discord),
+            )
+            .or_else(|| (discord && sample.is_some_and(|s| s.discord.is_none())).then_some(0.28)),
         }
-        self.media_pulse
-            .level(self.media.sample_peak(), std::time::Instant::now())
     }
 
     fn overlay(&self) -> Option<Overlay> {

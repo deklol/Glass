@@ -528,7 +528,10 @@ fn matching_sessions(device: &IMMDevice, source: &str) -> Option<Routes> {
             Some(true) => {}
         }
         if candidates.observe(session.pid, session.active)? {
-            capture = Some(PlaybackProcess::new(session.pid, process?));
+            let process = process?;
+            if image(*process).as_deref().and_then(discord_executable) == Some(false) {
+                capture = Some(PlaybackProcess::new(session.pid, process));
+            }
         }
         single = Some(session);
     }
@@ -538,23 +541,118 @@ fn matching_sessions(device: &IMMDevice, source: &str) -> Option<Routes> {
     Some(Routes { volume, capture })
 }
 
-/// Read-only scalar for all audio on the default render endpoint. No volume
-/// or transport operation uses this interface.
-pub(super) struct PeakMeter(IAudioMeterInformation);
+/// Peak levels from separate Windows render sessions, never the mixed endpoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GlowLevels {
+    pub media: Option<f32>,
+    pub discord: Option<f32>,
+}
+
+impl GlowLevels {
+    fn include(&mut self, discord: bool, level: f32) {
+        if !(0.0..=1.0).contains(&level) {
+            return;
+        }
+        let peak = if discord {
+            &mut self.discord
+        } else {
+            &mut self.media
+        };
+        *peak = Some(peak.unwrap_or_default().max(level));
+    }
+}
+
+fn discord_executable(path: &str) -> Option<bool> {
+    let exe = Path::new(path).file_name()?;
+    Some(
+        [
+            "Discord.exe",
+            "DiscordPTB.exe",
+            "DiscordCanary.exe",
+            "DiscordDevelopment.exe",
+        ]
+        .iter()
+        .any(|name| exe.eq_ignore_ascii_case(name)),
+    )
+}
+
+struct SessionPeak {
+    discord: bool,
+    meter: IAudioMeterInformation,
+    volume: ISimpleAudioVolume,
+}
+
+impl SessionPeak {
+    fn new(session: Session) -> Option<Self> {
+        let process = session.process()?;
+        let discord = discord_executable(&image(*process)?)?;
+        Some(Self {
+            discord,
+            meter: session.control.cast().ok()?,
+            volume: session.control.cast().ok()?,
+        })
+    }
+
+    fn level(&self) -> Option<f32> {
+        // SAFETY: Read scalar values from one render session on the owning MTA.
+        unsafe {
+            let peak = self.meter.GetPeakValue().ok()?;
+            if peak <= 0. || self.volume.GetMute().ok()?.as_bool() {
+                return Some(0.);
+            }
+            Some(peak * self.volume.GetMasterVolume().ok()?)
+        }
+    }
+}
+
+pub(super) struct PeakMeter(Vec<SessionPeak>);
 
 impl PeakMeter {
     pub fn open() -> Option<Self> {
         let (_, device) = endpoint()?;
-        // SAFETY: Activate a read-only interface on this worker's live device.
-        unsafe { device.Activate(CLSCTX_INPROC_SERVER, None).ok().map(Self) }
+        // Cache interfaces between samples. An unknown owner cannot safely be
+        // assigned to either glow. Never substitute a mixed endpoint reading.
+        let controls = sessions(&device)?.flatten().filter_map(SessionPeak::new);
+        Some(Self(controls.collect()))
     }
 
-    pub fn level(&self) -> Option<f32> {
-        // SAFETY: Read a single normalised value on the owning worker. No
-        // stream is opened and no audio frames leave the Windows mixer.
-        let level = unsafe { self.0.GetPeakValue().ok()? };
-        (0.0..=1.0).contains(&level).then_some(level)
+    pub fn levels(&self, include_media: bool) -> GlowLevels {
+        let mut levels = GlowLevels::default();
+        for session in &self.0 {
+            if (include_media || session.discord)
+                && let Some(level) = session.level()
+            {
+                levels.include(session.discord, level);
+            }
+        }
+        levels
     }
+}
+
+#[test]
+fn discord_and_media_peaks_never_cross_or_add_between_sessions() {
+    let mut levels = GlowLevels::default();
+    for path in ["Discord.exe", "discordPTB.EXE", "DiscordCanary.exe"] {
+        levels.include(discord_executable(path).unwrap(), 0.8);
+    }
+    assert_eq!(levels.media, None);
+    assert_eq!(levels.discord, Some(0.8));
+    for (exe, peak) in [
+        ("firefox.exe", 0.3),
+        ("Spotify.exe", 0.2),
+        ("NotDiscord.exe", f32::NAN),
+    ] {
+        levels.include(discord_executable(exe).unwrap(), peak);
+    }
+    assert_eq!(
+        levels,
+        GlowLevels {
+            media: Some(0.3),
+            discord: Some(0.8)
+        }
+    );
+    assert_eq!(discord_executable("NotDiscord.exe"), Some(false));
+    assert_eq!(discord_executable(""), None);
 }
 
 #[cfg(test)]

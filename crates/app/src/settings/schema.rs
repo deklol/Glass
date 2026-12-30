@@ -130,7 +130,7 @@ const NOW_PLAYING: &[Field] = &[
     ("glowColor", "Audio glow colour", Text("")),
     (
         "mediaPulse",
-        "Light up Now Playing with audio",
+        "Light up Now Playing and Discord",
         Toggle(true),
     ),
     (

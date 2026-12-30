@@ -614,6 +614,7 @@ pub struct View {
     placement: (crate::motion::BarEdge, bool, bool),
     pub theme_changed: bool,
     pub media_glow: Option<MediaGlow>,
+    pub discord_glow: Option<MediaGlow>,
     pub width: f32,
     pub height: f32,
     /// Top and bottom strips already outside the Windows work area, in DIPs.
@@ -665,6 +666,7 @@ impl View {
             placement: Default::default(),
             theme_changed: false,
             media_glow: None,
+            discord_glow: None,
             width,
             height,
             reserved: (0., 0.),
