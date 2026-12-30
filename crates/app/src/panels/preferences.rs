@@ -649,7 +649,7 @@ fn hint(row: &Row) -> Option<&'static str> {
             "Analyse playback locally while visible. Off uses separate app levels. No microphone or saved audio."
         }
         "mediaFollowPlayer" => {
-            "Follow the playing app, including its tabs. When idle or off, use other playback. Discord stays separate."
+            "Follow the playing app, including its tabs. In a Discord call, Now Playing stays dark while paused or idle."
         }
         "stripEnabled" => {
             "Frost the space behind a horizontal bar. Full-screen video hides the bar."

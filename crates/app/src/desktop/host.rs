@@ -6,6 +6,27 @@ use glass_platform::{Display, GlowSource, Host, Overlay, SetupPage, sources::Glo
 use std::mem;
 
 impl Desktop {
+    pub(crate) fn playback_glow(&self, voice: &glass_platform::discord::Snapshot) -> GlowSource {
+        let playing = self.track.as_ref().is_some_and(|track| track.playing);
+        // Gate the entire call, including gaps between speaking events. A paused
+        // player must never switch to other app meters or a wider loopback stream.
+        if voice.in_voice && !playing {
+            return GlowSource::Unresolved;
+        }
+        let process = if self.local.active() {
+            Some(std::process::id())
+        } else {
+            self.media.playing_process()
+        };
+        glow_source(
+            self.cfg.enabled("mediaBands"),
+            self.cfg.enabled("mediaFollowPlayer"),
+            playing,
+            process,
+            voice.desktop_process(),
+        )
+    }
+
     pub(crate) fn set_overlay(&mut self, enabled: bool) {
         self.file_hover.reset();
         if self.panel != "shot" {
@@ -154,18 +175,7 @@ impl Host for Desktop {
     }
 
     fn glow_source(&self) -> GlowSource {
-        let process = if self.local.active() {
-            Some(std::process::id())
-        } else {
-            self.media.playing_process()
-        };
-        glow_source(
-            self.cfg.enabled("mediaBands"),
-            self.cfg.enabled("mediaFollowPlayer"),
-            self.track.as_ref().is_some_and(|track| track.playing),
-            process,
-            self.discord.snapshot().desktop_process(),
-        )
+        self.playback_glow(self.discord.snapshot())
     }
 
     fn sample_glow(&mut self, media: bool, discord: bool) -> GlowLevels {

@@ -1,4 +1,14 @@
-# Glass 0.1.51 release checklist
+# Glass 0.1.52 release checklist
+
+**Private test build.** Keep Now Playing quiet when there is no active media in a Discord call.
+
+- [x] Reproduce the old fallback with synthetic voice state. The original routing returned a meter for an idle player in a call. Verify idle, paused, resumed and paused again, then leave voice. Exercise all four combinations of band analysis and player preference.
+- [x] Check the route after processing a timer tick so the previous player cannot supply a stale meter reading on pause.
+- [x] Formatting, strict Clippy, 893 standard tests, 54 additional app tests and eight offscreen compositor tests passed.
+- [x] Verify the signed update (2,922,518 bytes), installer (3,127,576 bytes), portable archive (2,613,570 bytes) and simulated recovery.
+- [ ] Verify the installed build during a live Discord call with the player idle, paused and then playing. The offline checks used synthetic inputs only.
+
+## Previous release 0.1.51
 
 **Private test build.** Separate the green Discord voice response from the existing media glow.
 

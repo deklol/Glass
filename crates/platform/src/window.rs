@@ -1430,11 +1430,15 @@ fn pump(
                     }
                     crate::catalog::discard_unused();
                     let refresh = app.event(Event::Tick);
-                    // A player that cannot be isolated must not silently widen
-                    // capture to unrelated calls or desktop audio.
-                    let use_stream = bands.is_some()
-                        || matches!(source, GlowSource::Process(_) | GlowSource::Unresolved);
-                    let levels = app.sample_glow(media_visible && !use_stream, discord_visible);
+                    // Tick may have paused playback or entered a call. Check the
+                    // new route before applying even one cached meter reading.
+                    let meter = media_visible
+                        && bands.is_none()
+                        && matches!(
+                            app.glow_source(),
+                            GlowSource::Meter | GlowSource::ExceptDiscord(_)
+                        );
+                    let levels = app.sample_glow(meter, discord_visible);
                     if levels.media.is_some() || levels.discord.is_some() {
                         for surface in peers.iter_mut().chain([&mut *active]) {
                             surface.update_glow(levels)?;

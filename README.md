@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.51 · Windows 11 x64 · Rust · MIT licence" />
+  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.52 · Windows 11 x64 · Rust · MIT licence" />
 </p>
 
 <p align="center">
@@ -52,7 +52,7 @@ Glass asks the Windows Desktop Window Manager for live thumbnails. A video can k
 
 **Now Playing** follows supported Windows media sessions, including browser video. Choose album art or the source app’s icon. When the app supplies a duration, the play button can show progress. Hover over the speaker for volume or open the mixer to turn down one app without changing the others.
 
-For a reactive glow, open **Pills → Now Playing and alerts → Customise**. Adjust its intensity or enable local bass, mid and treble analysis. Now Playing keeps its chosen colour for music and video. In a linked Discord desktop call, incoming speech lights the Discord pill green. Both glows share the intensity slider. Glass analyses playback in memory and leaves the microphone alone.
+For a reactive glow, open **Pills → Now Playing and alerts → Customise**. Adjust its intensity or enable local bass, mid and treble analysis. Now Playing keeps its chosen colour for music and video. In a linked Discord desktop call, incoming speech lights the Discord pill green. Now Playing stays dark in the call until a player reports playback. Both glows share the intensity slider. Glass analyses playback in memory and leaves the microphone alone.
 
 ### Paste the file behind a ShareX link
 
@@ -196,7 +196,7 @@ Removal retains recovery copies and saved setup files. Unlink accounts before re
 
 ## File size and RAM
 
-The **0.1.51 Windows x64 installer** contains the compressed package, which includes the application. These sizes overlap.
+The **0.1.52 Windows x64 installer** contains the compressed package, which includes the application. These sizes overlap.
 
 | File | Size |
 | --- | ---: |
@@ -206,7 +206,7 @@ The **0.1.51 Windows x64 installer** contains the compressed package, which incl
 | Portable download | 2.49 MiB |
 | Main executable, uncompressed | 5.90 MiB |
 
-**How much RAM does the full desktop use?** We haven’t measured the complete 0.1.51 desktop yet. An isolated offscreen test of the 0.1.38 media pill reached **22.7 MiB** of sampled private working set and **66.7 MiB** of peak total working set. The total includes shareable pages. Neither figure predicts your desktop’s memory use.
+**How much RAM does the full desktop use?** We haven’t measured the complete 0.1.52 desktop yet. An isolated offscreen test of the 0.1.38 media pill reached **22.7 MiB** of sampled private working set and **66.7 MiB** of peak total working set. The total includes shareable pages. Neither figure predicts your desktop’s memory use.
 
 That test submitted 480 frames in four seconds at 125% scaling. Frame preparation took **0.493 ms at the 95th percentile**. Displayed frame rate, GPU usage and latency still need a live desktop test. [Test conditions and release checklist](docs/release-checklist.md)
 

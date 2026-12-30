@@ -1304,6 +1304,42 @@ mod tests {
         assert_eq!(media_destination(false, false), "home");
     }
 
+    #[test]
+    fn idle_voice_call_never_requests_other_playback() {
+        use glass_platform::{GlowSource, discord::Snapshot};
+        let mut d = Desktop::new();
+        d.cfg = Default::default();
+        let mut voice = Snapshot::default();
+        voice.connected = true;
+        for _ in 0..2 {
+            for _ in 0..2 {
+                voice.in_voice = true;
+                d.track = None;
+                assert_eq!(d.playback_glow(&voice), GlowSource::Unresolved);
+                let mut paused = sample_track();
+                paused.playing = false;
+                d.track = Some(paused);
+                assert_eq!(d.playback_glow(&voice), GlowSource::Unresolved);
+                d.track = Some(sample_track());
+                // The synthetic player has no process for focused band analysis.
+                let focused = d.cfg.enabled("mediaBands") && d.cfg.enabled("mediaFollowPlayer");
+                let expected = if focused {
+                    GlowSource::Unresolved
+                } else {
+                    GlowSource::Meter
+                };
+                assert_eq!(d.playback_glow(&voice), expected);
+                d.track.as_mut().unwrap().playing = false;
+                assert_eq!(d.playback_glow(&voice), GlowSource::Unresolved);
+                voice.in_voice = false;
+                d.track = None;
+                assert_eq!(d.playback_glow(&voice), GlowSource::Meter);
+                d.cfg.toggle("mediaFollowPlayer");
+            }
+            d.cfg.toggle("mediaBands");
+        }
+    }
+
     fn sample_track() -> Track {
         Track {
             title: "Title".into(),
