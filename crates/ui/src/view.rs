@@ -610,6 +610,9 @@ pub struct WorkArea {
 }
 
 pub struct View {
+    theme: String,
+    placement: (crate::motion::BarEdge, bool, bool),
+    pub theme_changed: bool,
     pub media_glow: Option<MediaGlow>,
     pub width: f32,
     pub height: f32,
@@ -658,6 +661,9 @@ pub struct View {
 impl View {
     pub fn new(width: f32, height: f32, cursor: (f32, f32), motion: bool) -> Self {
         Self {
+            theme: String::new(),
+            placement: Default::default(),
+            theme_changed: false,
             media_glow: None,
             width,
             height,
@@ -712,6 +718,8 @@ impl View {
         self.closed_launchers.clear();
         self.transitions.begin();
         *self = Self {
+            theme: std::mem::take(&mut self.theme),
+            placement: self.placement,
             layers: std::mem::take(&mut self.layers),
             buffers: std::mem::take(&mut self.buffers),
             hits: std::mem::take(&mut self.hits),
@@ -723,6 +731,23 @@ impl View {
             transitions: std::mem::take(&mut self.transitions),
             ..Self::new(width, height, cursor, motion)
         };
+    }
+
+    /// Each display retains its own theme between frames. Initial paint still plays the launch animation.
+    pub fn select_theme(
+        &mut self,
+        theme: &str,
+        edge: crate::motion::BarEdge,
+        menu_bottom: bool,
+        auto_hide: bool,
+    ) {
+        let placement = (edge, menu_bottom, auto_hide);
+        self.theme_changed =
+            !self.theme.is_empty() && (self.theme != theme || self.placement != placement);
+        self.placement = placement;
+        if self.theme != theme {
+            theme.clone_into(&mut self.theme);
+        }
     }
 
     pub fn layer(&mut self, key: impl Into<String>, bounds: Rect) {

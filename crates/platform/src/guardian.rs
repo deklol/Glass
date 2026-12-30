@@ -21,8 +21,9 @@ use windows::{
         },
         Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow},
         System::Threading::{
-            CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, OpenProcess,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, SetEvent, WaitForSingleObject,
+            CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, OpenProcess,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, SetEvent,
+            WaitForMultipleObjects, WaitForSingleObject,
         },
         UI::{
             Input::KeyboardAndMouse::{
@@ -343,12 +344,53 @@ fn refresh_displays(overlays: &[Window]) {
     }
 }
 
+// A pulse conveys no geometry or commands. The supervisor still validates
+// the child windows and reads their current requests on every wake.
+fn layout_event(pid: u32) -> HSTRING {
+    HSTRING::from(format!(r"Local\Glass.Layout.{pid}"))
+}
+
+fn layout_wake(pid: u32) -> Option<OwnedHandle> {
+    // SAFETY: Auto-reset, non-inheritable, owned for this supervision loop.
+    unsafe {
+        let event = CreateEventW(None, false, false, &layout_event(pid)).ok()?;
+        let existing = GetLastError() == ERROR_ALREADY_EXISTS;
+        let owned = OwnedHandle::from_raw_handle(event.0);
+        (!existing).then_some(owned)
+    }
+}
+
+pub(crate) fn signal_layout() {
+    // SAFETY: Open only our session's wake event, with no wait or read access.
+    // The regular health check still catches a missed pulse at startup.
+    unsafe {
+        if let Ok(handle) = OpenEventW(EVENT_MODIFY_STATE, false, &layout_event(std::process::id()))
+        {
+            let event = OwnedHandle::from_raw_handle(handle.0);
+            if let Err(e) = SetEvent(HANDLE(event.as_raw_handle())) {
+                crate::diagnostics::failure("guardian.layout_signal", i64::from(e.code().0));
+            }
+        }
+    }
+}
+
 fn supervise(
     child: &mut Child,
     mut bars: Vec<Window>,
     emergency: Option<&Emergency>,
 ) -> io::Result<End> {
     let _dpi = work_area::MonitorDpi::enter();
+    let wake = layout_wake(child.id());
+    if wake.is_none() {
+        crate::diagnostics::failure("guardian.layout_wake_unavailable", 1);
+    }
+    let handles = [
+        HANDLE(child.as_raw_handle()),
+        wake.as_ref()
+            .map(|h| HANDLE(h.as_raw_handle()))
+            .unwrap_or_default(),
+    ];
+    let waits = &handles[..1 + usize::from(wake.is_some())];
     let mut hidden = Hidden(Vec::new(), Default::default());
     let started = Instant::now();
     let mut overlays = Vec::new();
@@ -426,19 +468,13 @@ fn supervise(
             handed_off = true;
             waiting = None;
             attempts = 0;
-            // Wake immediately on child exit or emergency without a polling thread.
-            let process = HANDLE(child.as_raw_handle());
-            // SAFETY: Child owns the process handle through this synchronous wait.
+            // SAFETY: Child and wake outlive the wait. The timeout remains
+            // the fallback health check, independent of UI activity.
             let status = unsafe {
                 if emergency.is_some() {
-                    MsgWaitForMultipleObjectsEx(
-                        Some(&[process]),
-                        300,
-                        QS_HOTKEY,
-                        MWMO_INPUTAVAILABLE,
-                    )
+                    MsgWaitForMultipleObjectsEx(Some(waits), 300, QS_HOTKEY, MWMO_INPUTAVAILABLE)
                 } else {
-                    WaitForSingleObject(process, 300)
+                    WaitForMultipleObjects(waits, false, 300)
                 }
             };
             if status == WAIT_FAILED {
@@ -871,6 +907,20 @@ mod recovery_tests {
         io::{BufRead, BufReader, Read},
         process::Stdio,
     };
+
+    #[test]
+    fn layout_signal_wakes_immediately_and_coalesces() {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        let event = layout_wake(std::process::id()).unwrap();
+        let handle = HANDLE(event.as_raw_handle());
+        signal_layout();
+        signal_layout();
+        // SAFETY: The event belongs to this test process. Both probes are non-blocking.
+        unsafe {
+            assert_eq!(WaitForSingleObject(handle, 0), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(handle, 0), WAIT_TIMEOUT);
+        }
+    }
 
     #[test]
     fn a_hotplug_retry_is_short_and_cannot_extend_its_own_deadline() {

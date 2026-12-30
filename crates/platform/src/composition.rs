@@ -1024,6 +1024,7 @@ impl Scene {
             // A changed meter often shares a frame with dozens of identical
             // icon faces. Keep their bindings, even while a hop is in flight.
             if model.wave.is_some()
+                && !view.theme_changed
                 && model.key != "bar:pill"
                 && group_drop.is_none()
                 && view.ripple.is_none()
@@ -1047,6 +1048,8 @@ impl Scene {
             });
             if old.as_ref().is_some_and(|v| {
                 v.closing_app
+                    || (view.theme_changed
+                        && v.model.wave.map(|w| w.edge) != model.wave.map(|w| w.edge))
                     || (resized
                         && !framed
                         && !matches!(
@@ -1216,7 +1219,20 @@ impl Scene {
             if model.underlight.is_some() || layer.underlight.is_some() {
                 layer.sync_underlight(c, &model, prior.as_ref(), scale, &self.curves.highlight)?;
             }
-            if self.motion
+            if view.theme_changed && model.wave.is_some() {
+                // Reuse the painted surface, but never inherit a retiring dock's
+                // scale, delay or off-screen position on a new theme.
+                if !fresh {
+                    layer.host.SetOffset(Vector3::default())?;
+                    layer.host.SetScale(zoom(1.))?;
+                    layer.host.SetOpacity(1.)?;
+                    if matches!(model.effect, Effect::Launcher { .. })
+                        || model.key.starts_with("marker:")
+                    {
+                        layer.face.SetOffset(Vector3::default())?;
+                    }
+                }
+            } else if self.motion
                 && !restoring
                 && (fresh || reopening)
                 && let Some(wave) = model.wave
@@ -1380,6 +1396,7 @@ impl Scene {
             let sample = matches!(item.model.effect, Effect::SampleWindow { .. });
             if !self.motion
                 || view.fullscreen_client
+                || (view.theme_changed && item.model.wave.is_some())
                 // Replacing the newspaper list pops in the new section directly.
                 || item.model.key.starts_with("news:section:")
                 // Never reveal stale icon placeholders as live previews detach.

@@ -630,10 +630,10 @@ fn hint(row: &Row) -> Option<&'static str> {
         "unifiedOpacity" => "Turn off to restore individual settings.",
         "floating" => "Keep neighbouring pills still when a panel opens.",
         "position" => {
-            "Move the bar to any screen edge. Mac and Linux keep a separate menu at the top."
+            "Saved for this theme. A top or bottom launcher puts the Mac or Linux menu on the opposite edge."
         }
         "hide" => {
-            "Reveal a hidden bar at its screen edge. Mac and Linux keep the top menu visible. This choice is saved per theme."
+            "Move the pointer to the edge to reveal the bar. The Mac and Linux menus stay visible."
         }
         "equal" => "Keep every group at the same height",
         "pillWidth" => "Zero fits the screen and keeps controls still between songs",
@@ -736,6 +736,68 @@ fn text_width(text: &str, size: f32) -> f32 {
         * size
 }
 
+fn theme_picker(key: &str) -> bool {
+    key == "theme" || key.starts_with("screen.") && key.ends_with(".theme")
+}
+
+fn theme_grid(items: &[&str], room: f32, options: &mut Vec<Rect>) -> (f32, f32) {
+    const GAP: f32 = 6.;
+    const HEIGHT: f32 = 34.;
+    let longest = items.iter().map(|s| text_width(s, 12.5)).fold(0., f32::max);
+    let columns = (((room + GAP) / (longest.ceil() + 60. + GAP)) as usize).clamp(1, 4);
+    let step = (room + GAP) / columns as f32;
+    // The inherited choice belongs above the same twelve swatches on every display.
+    let inherited = usize::from(items.first() == Some(&"Default"));
+    if inherited != 0 {
+        options.push(Rect::new(0., 0., room, HEIGHT));
+    }
+    for i in 0..items.len() - inherited {
+        let col = (i % columns) as f32;
+        let x = (col * step).round();
+        let right = ((col + 1.) * step).round() - GAP;
+        let y = (inherited + i / columns) as f32 * (HEIGHT + GAP);
+        options.push(Rect::new(x, y, right.min(room) - x, HEIGHT));
+    }
+    (room, options.last().map_or(0., |r| r.y + r.height))
+}
+
+fn theme_button(v: &mut View, cfg: &Settings, face: Rect, item: &str, ink: u32, t: f32) {
+    let name = if item == "Default" {
+        cfg.display_theme(None)
+    } else {
+        item
+    };
+    let (surface, accent) = colours::theme_sample(name, v.system_light);
+    let selected = v.accent_text();
+    v.rect(face, 9., ink, 0.046);
+    if t > 0. {
+        v.rect(face, 9., selected, 0.1 * t);
+        v.outline(face.inset(0.5), 8.5, selected, 0.72 * t, 1.);
+        v.icon(
+            face.at(face.width - 21., 0., 16., face.height),
+            '\u{e73e}',
+            11.,
+            selected,
+        );
+    }
+    let sample = face.at(8., (face.height - 18.) * 0.5, 24., 18.);
+    v.rect(sample, 4., surface, 1.);
+    v.outline(sample.inset(0.5), 3.5, ink, 0.18, 1.);
+    let bar = match cfg.theme_position(name) {
+        "Left" => sample.at(3., 4., 3., 10.),
+        "Right" => sample.at(18., 4., 3., 10.),
+        "Top" => sample.at(5., 3., 14., 3.),
+        _ => sample.at(5., 12., 14., 3.),
+    };
+    v.rect(bar, 1.5, accent, 1.);
+    let label = face.at(39., 0., (face.width - 60.).max(1.), face.height);
+    if item == "Default" {
+        v.text(label, format!("Default · {name}"), 12.5, ink, false);
+    } else {
+        v.text(label, item, 12.5, ink, false);
+    }
+}
+
 fn segment_width(s: &str, compact: bool, swatch: bool) -> f32 {
     if swatch {
         25.
@@ -802,6 +864,7 @@ impl<'a> Line<'a> {
                 let width = action_width(row) + next.map_or(0., |n| action_width(n) + gap);
                 (width, 30.)
             }
+            Kind::Choice(items) if theme_picker(&row.key) => theme_grid(items, room, &mut options),
             Kind::Choice(items) => {
                 let swatches = row.key == "accent";
                 let icons = row.key == "startIcon";
@@ -821,11 +884,7 @@ impl<'a> Line<'a> {
                         }
                     } else {
                         (segment_width(choice_label(cfg, &row.key, item), compact, swatches)
-                            + match row.key.as_str() {
-                                "palette" => 17.,
-                                "theme" => 29.,
-                                _ => 0.,
-                            })
+                            + if row.key == "palette" { 17. } else { 0. })
                         .min(room - 6.)
                     };
                     let new_row = icons && index >= 5 && (index - 5).is_multiple_of(columns);
@@ -1027,7 +1086,8 @@ pub(crate) fn choice_label<'a>(cfg: &Settings, key: &str, item: &'a str) -> &'a 
 fn choice(v: &mut View, r: Rect, line: &Line<'_>, cfg: &Settings, items: &[&str], available: bool) {
     let key = line.row.key.as_str();
     let swatches = key == "accent";
-    if !swatches {
+    let themes = theme_picker(key);
+    if !swatches && !themes {
         v.rect(r, 11., 0, 0.133);
     }
     let ink = if available { v.ink } else { v.dim };
@@ -1047,7 +1107,9 @@ fn choice(v: &mut View, r: Rect, line: &Line<'_>, cfg: &Settings, items: &[&str]
         } else {
             button
         };
-        if swatches {
+        if themes {
+            theme_button(v, cfg, face, item, ink, t);
+        } else if swatches {
             let color = u32::from_str_radix(item.trim_start_matches('#'), 16).unwrap_or(v.accent);
             let disk = face.at(
                 (face.width - 20.) * 0.5,
@@ -1066,20 +1128,6 @@ fn choice(v: &mut View, r: Rect, line: &Line<'_>, cfg: &Settings, items: &[&str]
                 let x = ((face.width - size) * 0.5).floor();
                 let y = ((face.height - size) * 0.5).floor();
                 mark(v, face.at(x, y, size, size), item);
-            } else if key == "theme" {
-                let (surface, accent) = colours::theme_sample(item, v.system_light);
-                let sample = face.at(7., (face.height - 14.) * 0.5, 21., 14.);
-                v.rect(sample, 5., surface, 1.);
-                v.outline(sample.inset(0.5), 4.5, v.ink, 0.32, 1.);
-                v.rect(sample.at(4., 4., 6., 6.), 3., accent, 1.);
-                v.rect(sample.at(12., 6., 5., 2.), 1., accent, 0.8);
-                v.center(
-                    face.at(29., 0., face.width - 29., face.height),
-                    *item,
-                    12.5,
-                    ink,
-                    false,
-                );
             } else if key == "palette" {
                 let shade = colours::sample(cfg, item, v.system_light);
                 v.rect(
@@ -2311,6 +2359,78 @@ mod tests {
         assert_eq!(range_label("seconds", 6), "6 sec");
         assert_eq!(range_label("scrollSpeed", 24), "24 px/s");
         assert_eq!(range_label("zoom", 130), "130%");
+    }
+
+    #[test]
+    fn theme_picker_aligns_rows_at_form_breakpoints() {
+        let cfg = Settings::default();
+        let page = PAGES.iter().position(|p| *p == "Appearance").unwrap();
+        let row = cfg
+            .rows(page)
+            .into_iter()
+            .find(|r| r.key == "theme")
+            .unwrap();
+        for width in [205., 320., 459., 460., 542., 584., 612., 680., 681.] {
+            let line = Line::new(&cfg, &row, None, width, width < 460.);
+            assert!(line.stacked);
+            assert_eq!(line.options.len(), 12);
+            let columns = line.options.iter().take_while(|r| r.y == 0.).count();
+            if width >= 584. {
+                assert_eq!(columns, 4);
+            }
+            assert!(line.options.len().is_multiple_of(columns));
+            for (index, r) in line.options.iter().enumerate() {
+                assert_eq!(r.x, line.options[index % columns].x);
+                assert!(
+                    r.x + r.width <= line.controls.width && r.y + r.height <= line.controls.height
+                );
+                assert!((r.width - line.options[0].width).abs() <= 1.);
+                for other in &line.options[..index] {
+                    let overlap = r.intersection(*other);
+                    assert!(overlap.width <= 0. || overlap.height <= 0.);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "render native theme controls offscreen"]
+    fn trial_theme_picker_in_light_and_dark() {
+        let mut v = View::new(1200., 208., (-1., -1.), false);
+        let panel = Rect::new(0., 0., v.width, v.height);
+        v.layer("settings", panel);
+        let page = PAGES.iter().position(|p| *p == "Appearance").unwrap();
+        for (x, theme) in [(0., "Dark"), (600., "Light")] {
+            let mut cfg = Settings::default();
+            cfg.set_text("theme", theme);
+            colours::apply(&cfg, &mut v);
+            v.rect(panel.at(x, 0., 600., 208.), 0., v.base, 1.);
+            let row = cfg
+                .rows(page)
+                .into_iter()
+                .find(|r| r.key == "theme")
+                .unwrap();
+            let n = v.hits.len();
+            let limit = draw_rows(
+                &mut v,
+                panel.at(x + 8., 10., 584., 190.),
+                &cfg,
+                &[row],
+                0.,
+                ("", &Draft::default()),
+                &walls::Pictures::default(),
+            );
+            assert_eq!(limit, 0.);
+            assert_eq!(v.hits.len() - n, 12);
+        }
+        let pixels = glass_platform::render_fixture(&v.layers[0].items, 1200, 208).unwrap();
+        if let Some(path) = std::env::var_os("GLASS_THEME_FIXTURES") {
+            std::fs::write(
+                std::path::Path::new(&path).join("theme-picker.bgra"),
+                pixels,
+            )
+            .unwrap();
+        }
     }
 
     #[test]

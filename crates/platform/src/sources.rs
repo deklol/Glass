@@ -17,8 +17,8 @@ pub use tasks::{
     is_foreground, minimize, move_to_next_screen,
 };
 pub(crate) use tasks::{
-    Owner as WindowOwner, activate_from, current_window_owner, is_elevated, on_current_desktop,
-    owner as window_owner, screens,
+    Owner as WindowOwner, activate_from, current_window_owner, enumerate_handles, is_elevated,
+    on_current_desktop, owner as window_owner, screens, visible_frame,
 };
 
 use std::{cell::OnceCell, ptr, slice, sync::Arc, time::Instant};

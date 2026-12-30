@@ -546,12 +546,17 @@ pub(crate) struct Frame<'a> {
     split: bool,
     frosted: bool,
     launcher_edge: BarEdge,
+    menu_bottom: bool,
 }
 
 impl Frame<'_> {
     fn edge(&self, name: &str) -> BarEdge {
         if self.split && themes::upper(self.frosted, name) {
-            BarEdge::Top
+            if self.menu_bottom {
+                BarEdge::Bottom
+            } else {
+                BarEdge::Top
+            }
         } else {
             self.launcher_edge
         }
@@ -578,7 +583,13 @@ impl Frame<'_> {
         if self.frosted {
             area.top = self.rects.first().map_or(0., |(_, r)| r.height);
         } else if self.split {
-            area.top = themes::menu_height(&self.rects, themes::band(cfg, d.display).max(1.));
+            let row = themes::band(cfg, d.display).max(1.);
+            let menu = themes::menu_bounds(&self.rects, row, v, self.menu_bottom);
+            if self.menu_bottom {
+                area.bottom = menu.height;
+            } else {
+                area.top = menu.height;
+            }
         }
         for (id, r) in &self.rects {
             if !floating && (!self.split || !themes::upper(self.frosted, id)) {
@@ -691,6 +702,7 @@ pub(crate) fn measure<'a>(
         split: themes::split(d.cfg.text("theme")) || themes::frosted_header(d),
         frosted: themes::frosted_header(d),
         launcher_edge: BarEdge::new(d.cfg.text("position")),
+        menu_bottom: themes::split(d.cfg.text("theme")) && d.cfg.menu_bottom(d.display),
     }
 }
 

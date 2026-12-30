@@ -685,8 +685,9 @@ mod tests {
         assert!(cfg.vertical_alignment(&field("align")));
         assert!(!cfg.vertical_alignment("align"));
         cfg.set_text(&field("position"), "Right");
+        cfg.set_text(&field("menuEdge"), "Bottom");
         let document = json!(cfg);
-        for key in ["theme", "hide", "bar", "position"] {
+        for key in ["theme", "hide", "bar", "position", "menu_edge"] {
             let mut bad = document.clone();
             bad["profiles"][&id][key] = json!("unsupported");
             assert!(decode_preferences(bad).is_err());
@@ -696,6 +697,12 @@ mod tests {
         replacement.display.id = 300;
         let screen = Some(replacement.display);
         cfg.set_monitors(vec![monitor(1), replacement]);
+        assert!(cfg.menu_bottom(screen));
+        assert!(
+            cfg.display_rows(&id, false)
+                .iter()
+                .any(|r| r.key == field("menuEdge"))
+        );
         cfg.paint_display(screen);
         assert_eq!(cfg.text("position"), "Right");
         assert_eq!(cfg.text("theme"), "Linux");
@@ -709,7 +716,17 @@ mod tests {
         assert_eq!(cfg.text("theme"), "Light");
         assert_eq!(cfg.text("hide"), "Never");
         cfg.paint_display(None);
+        cfg.set_text(&field("position"), "Bottom");
+        assert!(!cfg.menu_bottom(screen));
+        assert!(
+            !cfg.display_rows(&id, false)
+                .iter()
+                .any(|r| r.key == field("menuEdge"))
+        );
         cfg.set_text(&field("position"), "Default");
+        assert!(cfg.menu_bottom(screen));
+        cfg.set_text(&field("menuEdge"), "Default");
+        assert!(!cfg.menu_bottom(screen));
         assert_eq!(cfg.display_position(screen), "Left");
         cfg.reset_display(&id);
         assert_eq!(cfg.display_position(screen), "Top");

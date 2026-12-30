@@ -49,6 +49,7 @@ pub(crate) const WIDGETS: [(&str, &str, i32); 4] = [
 pub const WALLPAPERS: &[&str] = &["Ronda", "Dawn", "Glow", "Bloom"];
 pub(super) const PILL_DISPLAYS: &[&str] = &["All", "Primary", "Secondary", "None"];
 pub(super) const EDGES: &[&str] = &["Top", "Bottom", "Left", "Right"];
+pub(super) const MENU_EDGES: &[&str] = &["Top", "Bottom"];
 pub(super) const HIDE_MODES: &[&str] = &["Never", "When in the way", "Always"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -214,6 +215,11 @@ const FORMS: [&[Field]; PAGES.len()] = [
         ),
         ("theme", "Theme", Choice(super::themes::NAMES, 0)),
         (
+            "settings:Bar",
+            "Bar position and visibility",
+            Action("Open Bar"),
+        ),
+        (
             "themeMode",
             "Colour mode",
             Choice(&["System", "Light", "Dark"], 0),
@@ -317,6 +323,14 @@ const FORMS: [&[Field]; PAGES.len()] = [
     ],
     &[
         ("", "Layout", Heading),
+        ("position", "Screen edge", Choice(EDGES, 1)),
+        ("menuEdge", "Menu bar edge", Choice(MENU_EDGES, 0)),
+        (
+            "align",
+            "Alignment",
+            Choice(&["Left", "Centre", "Right"], 1),
+        ),
+        ("hide", "Hide the taskbar", Choice(HIDE_MODES, 0)),
         (
             "settings:Pills",
             "Pill visibility and displays",
@@ -344,14 +358,7 @@ const FORMS: [&[Field]; PAGES.len()] = [
             "Restore the theme's Start icon",
             Action("Remove picture"),
         ),
-        ("position", "Screen edge", Choice(EDGES, 1)),
-        (
-            "align",
-            "Alignment",
-            Choice(&["Left", "Centre", "Right"], 1),
-        ),
         ("floating", "Open pill panels separately", Toggle(true)),
-        ("hide", "Hide the taskbar", Choice(HIDE_MODES, 0)),
         (
             "reserve",
             "Centre pills in the Windows taskbar space",
@@ -932,6 +939,13 @@ impl Settings {
                 "gmail:connect" if self.enabled("gmailLink") => continue,
                 "mediaPulseStrength" | "mediaBands" if !self.enabled("mediaPulse") => continue,
                 "themeMode" if !matches!(self.text("theme"), "Frosted" | "Metro") => continue,
+                "position" if crate::bar::themes::split(self.text("theme")) => {
+                    label = "Launcher edge"
+                }
+                "hide" if crate::bar::themes::split(self.text("theme")) => {
+                    label = "Hide the launcher"
+                }
+                "menuEdge" if !self.can_place_menu(None) => continue,
                 "afterglowLayout" if !self.afterglow() => continue,
                 "seconds" if !self.enabled("inPill") => continue,
                 "mediaFollowPlayer"

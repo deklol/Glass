@@ -1749,6 +1749,26 @@ impl Desktop {
             | "volumeInside" | "range" | "inkSurface" | "inside" => {}
             _ => self.banner("Unavailable in this build"),
         }
+        // A settings command may have changed the active display's hide policy.
+        // Reconcile before its first paint, even while the panel owns input.
+        self.reveal_fixed_bar();
+    }
+
+    pub(crate) fn sync_theme_visibility(&mut self) {
+        // The dock state belongs to the outgoing theme, including its edge.
+        self.hidden = (self.panel.is_empty() || self.panel == "settings")
+            && self.should_hide_bar(self.display)
+            && !self.at_edge(self.pointer.0, self.pointer.1);
+        self.reveal_origin = None;
+    }
+
+    fn reveal_fixed_bar(&mut self) -> bool {
+        if !self.hidden || self.should_hide_bar(self.display) {
+            return false;
+        }
+        self.hidden = false;
+        self.reveal_origin = None;
+        true
     }
 
     pub(crate) fn bar_edges(
@@ -1922,6 +1942,7 @@ impl Desktop {
         }
         let mut dirty = self.hint_due && self.hover_at.elapsed().as_millis() >= 550;
         self.hint_due &= !dirty;
+        dirty |= self.reveal_fixed_bar();
         if let Some(p) = &mut self.pressed
             && !p.dragged
             && !p.hold_cancelled
@@ -1950,12 +1971,8 @@ impl Desktop {
             && self.pressed.is_none()
             && !self.widgets.active()
         {
-            let hide = self.should_hide_bar(self.display);
-            if !hide && self.hidden {
-                self.hidden = false;
-                dirty = true;
-            } else if hide
-                && !self.hidden
+            if !self.hidden
+                && self.should_hide_bar(self.display)
                 && !self.over_bar(self.pointer.0, self.pointer.1)
                 && !self.at_edge(self.pointer.0, self.pointer.1)
                 && !self.volume

@@ -1,14 +1,15 @@
 //! Session-only reservations. Only the supervisor changes a monitor's work
 //! area. The UI retains a recovery copy on its own HWND if the supervisor dies.
+mod reflow;
 use super::Window;
 use glass_ui::view::WorkArea;
 use std::time::{Duration, Instant};
 use windows::{
     Win32::{
-        Foundation::{HANDLE, HWND, LPARAM, RECT, WPARAM},
-        Graphics::Gdi::{
-            GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+        Foundation::{
+            ERROR_SUCCESS, GetLastError, HANDLE, HWND, LPARAM, RECT, SetLastError, WPARAM,
         },
+        Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
         UI::{
             HiDpi::*,
             Shell::{
@@ -18,7 +19,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, PCWSTR, w},
+    core::{PCWSTR, w},
 };
 
 const REQUEST: PCWSTR = w!("Glass.Insets");
@@ -106,38 +107,73 @@ fn info(id: isize) -> Option<MONITORINFO> {
         .then_some(m)
 }
 
-// Notify only the affected maximised clients and the Glass interface. A
-// broadcast also reaches Explorer, which owns the hidden tray reservation.
-unsafe extern "system" fn work_changed(hwnd: HWND, id: LPARAM) -> BOOL {
-    // SAFETY: Only query borrowed top-level HWNDs. No pointers cross processes.
-    unsafe {
-        if IsWindowVisible(hwnd).as_bool()
-            && !IsIconic(hwnd).as_bool()
-            && (IsZoomed(hwnd).as_bool() || read(hwnd, REQUEST).is_some())
-            && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).0 as isize == id.0
-            && let Err(e) = SendNotifyMessageW(
-                hwnd,
-                WM_SETTINGCHANGE,
-                WPARAM(SPI_SETWORKAREA.0 as usize),
-                LPARAM(0),
-            )
-        {
-            crate::diagnostics::failure("guardian.work_area_notify", i64::from(e.code().0));
-        }
-    }
-    BOOL(1)
+// Apply every monitor's final rectangle before sending one WM_SETTINGCHANGE.
+// SendNotifyMessage rejects this message across threads (ERROR_MESSAGE_SYNC_ONLY).
+#[derive(Default)]
+struct WorkAreaBatch {
+    candidates: Vec<reflow::Candidate>,
+    changed: bool,
 }
 
-fn set(id: isize, target: RECT) -> bool {
-    let mut input = target;
-    // SAFETY: Synchronous stack rectangle. Neither persistence nor broadcast flags.
+fn notify_work_area(target: HWND) -> Result<(), u32> {
+    // SAFETY: Windows marshals this system message. No pointer is passed.
+    // The timeout is per recipient. Skip hung queues and never wait indefinitely.
     unsafe {
-        if let Err(e) = SystemParametersInfoW(
-            SPI_SETWORKAREA,
-            0,
-            Some((&raw mut input).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        ) {
+        SetLastError(ERROR_SUCCESS);
+        let sent = SendMessageTimeoutW(
+            target,
+            WM_SETTINGCHANGE,
+            WPARAM(SPI_SETWORKAREA.0 as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            60,
+            None,
+        );
+        if sent.0 == 0 {
+            return Err(GetLastError().0);
+        }
+    }
+    Ok(())
+}
+
+impl Drop for WorkAreaBatch {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        for window in &mut self.candidates {
+            window.prepare();
+        }
+        if self.changed
+            && let Err(code) = notify_work_area(HWND_BROADCAST)
+        {
+            crate::diagnostics::failure("guardian.work_area_notify", i64::from(code));
+        }
+        for window in &self.candidates {
+            window.finish();
+        }
+    }
+}
+
+impl WorkAreaBatch {
+    fn capture(displays: impl Iterator<Item = isize> + Clone) -> Self {
+        Self {
+            candidates: reflow::capture(displays),
+            changed: false,
+        }
+    }
+
+    fn set(&mut self, id: isize, target: RECT) -> bool {
+        let mut input = target;
+        // SAFETY: Stack input. No profile write or intermediate broadcast.
+        if let Err(e) = unsafe {
+            SystemParametersInfoW(
+                SPI_SETWORKAREA,
+                0,
+                Some((&raw mut input).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        } {
             crate::diagnostics::failure("guardian.work_area", i64::from(e.code().0));
             return false;
         }
@@ -149,11 +185,9 @@ fn set(id: isize, target: RECT) -> bool {
             );
             return false;
         }
-        if let Err(e) = EnumWindows(Some(work_changed), LPARAM(id)) {
-            crate::diagnostics::failure("guardian.work_area_notify", i64::from(e.code().0));
-        }
+        self.changed = true;
+        true
     }
-    true
 }
 
 fn plan(m: RECT, original: RECT, tray: Option<RECT>, request: Insets) -> Option<RECT> {
@@ -183,7 +217,7 @@ pub(crate) fn detach(hwnd: HWND, id: isize) {
         && applied.rect(m.rcMonitor) == m.rcWork
         && original.rect(m.rcMonitor) != m.rcWork
     {
-        set(id, original.rect(m.rcMonitor));
+        WorkAreaBatch::capture(std::iter::once(id)).set(id, original.rect(m.rcMonitor));
     }
     // SAFETY: Called before destroying this Glass window.
     unsafe {
@@ -254,21 +288,21 @@ impl Saved {
         self.monitor == m.rcMonitor && self.applied == m.rcWork
     }
 
-    fn apply(&self, hwnd: HWND) -> bool {
+    fn apply(&self, hwnd: HWND, batch: &mut WorkAreaBatch) -> bool {
         // Publish rollback information before the call so an interrupted
         // handoff is recoverable. The UI also checks the actual rectangle.
         if !write(hwnd, APPLIED, Insets::between(self.monitor, self.applied)) {
             return false;
         }
-        if set(self.id, self.applied) {
+        if batch.set(self.id, self.applied) {
             return true;
         }
         write(hwnd, APPLIED, Insets::between(self.monitor, self.original));
         false
     }
 
-    fn restore(&self) -> bool {
-        !info(self.id).is_some_and(|m| self.owns(&m)) || set(self.id, self.original)
+    fn restore(&self, batch: &mut WorkAreaBatch) -> bool {
+        !info(self.id).is_some_and(|m| self.owns(&m)) || batch.set(self.id, self.original)
     }
 }
 
@@ -446,7 +480,8 @@ pub(super) struct Reservations {
 
 impl Reservations {
     pub(super) fn restore(&mut self) -> bool {
-        self.saved.retain(|s| !s.restore());
+        let mut batch = WorkAreaBatch::capture(self.current.iter().map(|r| r.id));
+        self.saved.retain(|s| !s.restore(&mut batch));
         self.fixed.clear();
         self.current.clear();
         self.saved.is_empty()
@@ -490,6 +525,7 @@ impl Reservations {
             }
         }
         if self.next == self.current {
+            let mut retry = None;
             for (id, bar) in &mut self.fixed {
                 if let Some(r) = self.current.iter().find(|r| r.id == *id) {
                     bar.refresh(r.monitor);
@@ -500,11 +536,12 @@ impl Reservations {
                 let Some(m) = info(s.id) else { return false };
                 match s.review(&m, now) {
                     Recheck::Stable | Recheck::Wait => true,
-                    Recheck::Retry => self
-                        .current
-                        .iter()
-                        .find(|r| r.id == s.id)
-                        .is_some_and(|r| s.apply(r.hwnd)),
+                    Recheck::Retry => self.current.iter().find(|r| r.id == s.id).is_some_and(|r| {
+                        let batch = retry.get_or_insert_with(|| {
+                            WorkAreaBatch::capture(self.current.iter().map(|r| r.id))
+                        });
+                        s.apply(r.hwnd, batch)
+                    }),
                     Recheck::Yield => false,
                     Recheck::Refused => {
                         crate::diagnostics::failure(
@@ -518,10 +555,11 @@ impl Reservations {
             return;
         }
 
+        let mut batch = WorkAreaBatch::capture(self.current.iter().chain(&self.next).map(|r| r.id));
         // Update fixed edges before reclaiming the hidden Explorer strip.
         // A shell appbar change can recalculate work areas on every screen.
         // Do not chase a rejected request on every supervisor heartbeat.
-        self.saved.retain(|s| !s.restore());
+        self.saved.retain(|s| !s.restore(&mut batch));
         if !self.saved.is_empty() {
             crate::diagnostics::failure("guardian.work_area_restore", 1);
             return;
@@ -568,7 +606,7 @@ impl Reservations {
                 reverted_at: None,
                 retried: false,
             };
-            if !saved.apply(r.hwnd) {
+            if !saved.apply(r.hwnd, &mut batch) {
                 // A shell update may still be settling. Retry only if Windows
                 // continues to report exactly the original reservation.
                 saved.reverted_at = Some(Instant::now());
@@ -581,6 +619,44 @@ impl Reservations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_area_notification_reaches_a_separate_window_thread() {
+        // Only address this message-only test window. Never broadcast to the
+        // desktop or change a real work area during the offline suite.
+        // SAFETY: Built-in class owned, pumped and destroyed by this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                None,
+                WS_DISABLED,
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let handle = hwnd.0 as isize;
+        let sender = std::thread::spawn(move || notify_work_area(HWND(handle as *mut _)));
+        // SAFETY: PeekMessage dispatches synchronous sends on this window's
+        // thread. The sender finishes before the handle can be destroyed.
+        unsafe {
+            let mut msg = MSG::default();
+            while !sender.is_finished() {
+                let _ = PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            DestroyWindow(hwnd).unwrap();
+        }
+        assert_eq!(sender.join().unwrap(), Ok(()));
+    }
+
     #[test]
     fn fixed_edges_follow_monitor_coordinates_and_reject_invalid_edges() {
         for x in [-1920, 0, 2560] {

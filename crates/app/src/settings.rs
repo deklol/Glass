@@ -743,6 +743,7 @@ impl Settings {
                             | "tint"
                             | "background"
                             | "position"
+                            | "menuEdge"
                             | "hide"
                             | "animate"
                             | "unifiedOpacity"

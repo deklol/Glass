@@ -136,6 +136,7 @@ pub(super) fn appearance_key(key: &str) -> bool {
                 | "units"
                 | "align"
                 | "position"
+                | "menuEdge"
         )
 }
 

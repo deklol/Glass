@@ -220,14 +220,23 @@ pub(super) fn band(cfg: &Settings, display: Option<glass_platform::Display>) -> 
     (height * cfg.display_scale(display) as f32 / 100.).round()
 }
 
-pub(super) fn menu_height(rects: &[(String, Rect)], row: f32) -> f32 {
-    // Use row centres to avoid rounding a fractional bottom into an extra row.
-    rects
+pub(super) fn menu_bounds(rects: &[(String, Rect)], row: f32, v: &View, bottom: bool) -> Rect {
+    // Use row centres so fractional heights cannot add a phantom row.
+    let depth = rects
         .iter()
         .filter(|(id, _)| id != "apps")
-        .map(|(_, r)| ((r.y + r.height * 0.5) / row).floor() + 1.)
-        .fold(0., f32::max)
-        * row
+        .map(|(_, r)| {
+            let center = r.y + r.height * 0.5;
+            if bottom { v.height - center } else { center }
+        })
+        .fold(0., f32::max);
+    let height = (depth / row).ceil() * row;
+    Rect::new(
+        0.,
+        if bottom { v.height - height } else { 0. },
+        v.width,
+        height,
+    )
 }
 
 pub(super) fn split_layout(
@@ -246,8 +255,7 @@ pub(super) fn split_layout(
         .position(|(id, ..)| id == "apps")
         .map(|index| parts.remove(index));
     let mut result = Vec::with_capacity(parts.len() + 2);
-    // A menu row stays at the top. When optional plugins would crowd the
-    // launcher, wrap their groups intact instead of dropping enabled actions.
+    // Lay out from the outside edge in, keeping each plugin intact when wrapping.
     let band_height = band(cfg, display).max(1.);
     let menu_width = ((if linux { 146. } else { 98. }) * scale).min(v.width * 0.45);
     let gap = cfg.number("spacing") as f32 * 0.5 + 4.;
@@ -281,7 +289,15 @@ pub(super) fn split_layout(
         "menubar".into(),
         Rect::new(0., 0., menu_end.max(1.), band_height),
     ));
-    let top = (row + 1) as f32 * band_height;
+    let depth = (row + 1) as f32 * band_height;
+    let bottom = cfg.menu_bottom(display);
+    if bottom {
+        for (_, r) in &mut result {
+            r.y = v.height - r.y - r.height;
+        }
+    }
+    let top = if bottom { 0. } else { depth };
+    let end = if bottom { v.height - depth } else { v.height };
     if let Some((apps, length, _)) = apps {
         let thickness = cfg.number("size") as f32 * scale;
         let edge = (cfg.number("edge") as f32 * scale).min(v.width.min(v.height) / 6.);
@@ -289,7 +305,11 @@ pub(super) fn split_layout(
             // Centre on the physical monitor, preserving equal end clearances
             // even when the menu wraps or the launcher needs scrolling.
             let edge = if linux { edge.max(8. * scale) } else { edge };
-            let clearance = if linux { top + edge } else { top * 0.5 + edge };
+            let clearance = if linux {
+                depth + edge
+            } else {
+                depth * 0.5 + edge
+            };
             let length = (length * scale).min((v.height - 2. * clearance).max(1.));
             let x = if cfg.text("position") == "Left" {
                 edge
@@ -298,9 +318,9 @@ pub(super) fn split_layout(
             };
             let y = match cfg.display_align(display) {
                 "Left" => top + edge,
-                "Right" => v.height - length - edge,
+                "Right" => end - length - edge,
                 _ if linux => (v.height - length) * 0.5,
-                _ => top + (v.height - top - length) * 0.5,
+                _ => top + (end - top - length) * 0.5,
             };
             Rect::new(x, y, thickness, length)
         } else {
@@ -449,7 +469,7 @@ pub(super) fn shelf(d: &Desktop, v: &mut View) -> bool {
     let side = vertical(cfg) && !split(theme);
     let shelf = if split(theme) {
         let row = band(cfg, d.display).max(1.);
-        Rect::new(0., 0., v.width, menu_height(&d.bar, row))
+        menu_bounds(&d.bar, row, v, cfg.menu_bottom(d.display))
     } else if side {
         let end = d.bar.last().map_or(first.y, |(_, r)| r.y + r.height);
         let (x, right) = d.bar.iter().fold((v.width, 0_f32), |(x, end), (_, r)| {

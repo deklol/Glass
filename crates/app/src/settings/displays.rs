@@ -74,6 +74,8 @@ const ALIGN: &[&str] = &["Default", "Left", "Centre", "Right"];
 const WINDOWS: &[&str] = &["Default", "All", "This display"];
 const BAR: &[&str] = &["Default", "Show", "Off"];
 const EDGES: &[&str] = &inherited::<{ super::schema::EDGES.len() + 1 }>(super::schema::EDGES);
+const MENU_EDGES: &[&str] =
+    &inherited::<{ super::schema::MENU_EDGES.len() + 1 }>(super::schema::MENU_EDGES);
 const HIDE: &[&str] =
     &inherited::<{ super::schema::HIDE_MODES.len() + 1 }>(super::schema::HIDE_MODES);
 const THEMES: &[&str] = &inherited::<{ super::themes::NAMES.len() + 1 }>(super::themes::NAMES);
@@ -109,6 +111,8 @@ pub(super) struct Profile {
     theme: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     position: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    menu_edge: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hide: Option<String>,
     align: Option<String>,
@@ -150,6 +154,9 @@ impl Settings {
                 && p.position
                     .as_deref()
                     .is_none_or(|s| EDGES[1..].contains(&s))
+                && p.menu_edge
+                    .as_deref()
+                    .is_none_or(|s| MENU_EDGES[1..].contains(&s))
                 && p.hide.as_deref().is_none_or(|s| HIDE[1..].contains(&s))
                 && p.align.as_deref().is_none_or(|s| ALIGN[1..].contains(&s))
                 && p.windows
@@ -204,7 +211,7 @@ impl Settings {
             .unwrap_or_else(|| self.global_theme())
     }
 
-    pub(super) fn theme_position(&self, theme: &str) -> &str {
+    pub(crate) fn theme_position(&self, theme: &str) -> &str {
         self.theme_value(theme, "position")
             .and_then(serde_json::Value::as_str)
             .unwrap_or(if theme == "Linux" { "Left" } else { "Bottom" })
@@ -221,6 +228,29 @@ impl Settings {
 
     pub(crate) fn display_position(&self, screen: Option<Display>) -> &str {
         self.position_for(self.profile(screen))
+    }
+
+    pub(super) fn can_place_menu(&self, screen: Option<Display>) -> bool {
+        crate::bar::themes::split(self.display_theme(screen))
+            && matches!(self.display_position(screen), "Left" | "Right")
+    }
+
+    // Horizontal launchers must leave their reveal edge clear. Keep a side
+    // launcher's preferred menu edge saved while the launcher is horizontal.
+    pub(crate) fn menu_bottom(&self, screen: Option<Display>) -> bool {
+        match self.display_position(screen) {
+            "Top" => true,
+            "Bottom" => false,
+            _ => {
+                self.profile(screen)
+                    .and_then(|p| p.menu_edge.as_deref())
+                    .or_else(|| {
+                        self.theme_value(self.display_theme(screen), "menuEdge")
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    == Some("Bottom")
+            }
+        }
     }
 
     pub(crate) fn vertical_alignment(&self, field: &str) -> bool {
@@ -421,6 +451,7 @@ impl Settings {
                 "bar" => profile.and_then(|p| p.bar.as_deref()),
                 "theme" => profile.and_then(|p| p.theme.as_deref()),
                 "position" => profile.and_then(|p| p.position.as_deref()),
+                "menuEdge" => profile.and_then(|p| p.menu_edge.as_deref()),
                 "hide" => profile.and_then(|p| p.hide.as_deref()),
                 "align" => profile.and_then(|p| p.align.as_deref()),
                 "windows" => profile.and_then(|p| p.windows.as_deref()),
@@ -450,6 +481,9 @@ impl Settings {
             }
             "position" if EDGES.contains(&value) => {
                 self.profiles.entry(key.into()).or_default().position = choice
+            }
+            "menuEdge" if MENU_EDGES.contains(&value) => {
+                self.profiles.entry(key.into()).or_default().menu_edge = choice
             }
             "hide" if HIDE.contains(&value) => {
                 self.profiles.entry(key.into()).or_default().hide = choice
@@ -561,12 +595,35 @@ impl Settings {
             pills.to_owned()
         };
         rows.push(row("", name, Kind::Heading));
+        let screen = Some(monitor.display);
+        let split = crate::bar::themes::split(self.display_theme(screen));
         for (field, title, options) in [
             ("bar", "Taskbar on this display", BAR),
             ("theme", "Display theme", THEMES),
-            ("position", "Screen edge", EDGES),
-            ("hide", "Hide the taskbar", HIDE),
+            (
+                "position",
+                if split {
+                    "Launcher edge"
+                } else {
+                    "Screen edge"
+                },
+                EDGES,
+            ),
+            ("menuEdge", "Menu bar edge", MENU_EDGES),
+            ("align", "Alignment", ALIGN),
+            (
+                "hide",
+                if split {
+                    "Hide the launcher"
+                } else {
+                    "Hide the taskbar"
+                },
+                HIDE,
+            ),
         ] {
+            if field == "menuEdge" && !self.can_place_menu(screen) {
+                continue;
+            }
             rows.push(row(
                 format!("screen.{key}.{field}"),
                 title,
@@ -581,11 +638,7 @@ impl Settings {
             "Bar and menu size",
             Kind::Range(75, 130),
         ));
-        rows.push(row(
-            format!("screen.{key}.align"),
-            "Alignment",
-            Kind::Choice(ALIGN),
-        ));
+
         rows.push(row(
             format!("screen.{key}.windows"),
             "Running windows",

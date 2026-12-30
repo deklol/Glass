@@ -1,4 +1,14 @@
-# Glass 0.1.46 release checklist
+# Glass 0.1.47 release checklist
+
+**Private test build.** Reconcile the launcher on the first frame of a theme switch. Signal layout changes directly and correct maximised windows left at the old work area.
+
+- [x] Formatting, strict Clippy, 873 standard tests and 50 additional offline checks. Reproduce Linux to Dark with Settings open before the fix. Exercise all 132 ordered pairs of twelve themes with Settings on either monitor, using a synthetic running app. Check the first and following layouts.
+- [x] Test a synchronous settings message against a message-only window on a different thread and check that repeated wake signals coalesce. Verify border preservation at different monitor origins, unchanged targets and exclusion of changed frames.
+- [x] Inspect light and dark selector renders. Verify aligned targets across nine form widths and the four-display editor. Test Mac and Linux with all four launcher edges, both menu preferences, dock reveal, fixed reservations and per-monitor persistence.
+- [x] Verify the signed update (2,896,242 bytes), portable archive (2,583,419 bytes), installer (3,100,440 bytes) and simulated recovery.
+- [ ] Check the compositor and maximised apps on real monitors during repeated theme changes. Verify app-specific resizing, focus, normal restore bounds, full-screen exclusions, recovery and exit. Offline tests do not resize desktop apps or broadcast a settings change.
+
+## Previous release 0.1.46
 
 **Private test build.** Reveal side launchers on hover by default, keep Start search off the Frosted dock and check each session work area after requesting it.
 

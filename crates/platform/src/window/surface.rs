@@ -287,16 +287,21 @@ impl Surface {
         if self.screen.is_some() {
             let hits = if active { app.hits() } else { &self.view.hits };
             playback::publish(self.hwnd(), scale, hits);
-            let next = self.view.work_area.map(|a| (a, scale));
-            if next != self.published
-                && crate::guardian::supervised_desktop()
-                && !self.view.fullscreen_client
-                && !app.editing_widgets()
-                && crate::guardian::work_area::publish(self.hwnd(), self.view.work_area, scale)
-            {
-                self.published = next;
-            }
         }
+    }
+
+    pub(super) fn publish_work_area(&mut self) -> bool {
+        let scale = self.dimensions.2;
+        let next = self.view.work_area.map(|a| (a, scale));
+        if self.screen.is_none()
+            || next == self.published
+            || self.view.fullscreen_client
+            || !crate::guardian::work_area::publish(self.hwnd(), self.view.work_area, scale)
+        {
+            return false;
+        }
+        self.published = next;
+        true
     }
 
     pub(super) fn sync_titles(&self, peers: &[Self]) -> Result<()> {

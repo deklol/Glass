@@ -1267,6 +1267,9 @@ impl Application for Desktop {
         self.size = (v.width, v.height);
         self.cfg.paint_display(self.display);
         self.prepare_view(v);
+        if v.theme_changed {
+            self.sync_theme_visibility();
+        }
         self.tray_motion = (v.motion && !v.calm).then_some(v.speed);
         if self.panel == "start" {
             // The bar places the panel before Start draws its rows.
@@ -1369,6 +1372,12 @@ impl Desktop {
     }
 
     fn prepare_view(&mut self, v: &mut View) {
+        v.select_theme(
+            self.cfg.text("theme"),
+            glass_ui::motion::BarEdge::new(self.cfg.text("position")),
+            bar::themes::split(self.cfg.text("theme")) && self.cfg.menu_bottom(self.display),
+            self.cfg.text("hide") != "Never",
+        );
         v.fullscreen_client = self.display.is_some_and(|display| {
             Window::coverage(&self.windows, display.id) == sources::Coverage::FullScreen
         });
@@ -1690,9 +1699,10 @@ impl Desktop {
         }
     }
     pub fn top(&self) -> bool {
-        self.cfg.display_position(self.display) == "Top"
-            || bar::themes::split(self.cfg.display_theme(self.display))
-            || bar::themes::frosted_header(self)
+        if bar::themes::split(self.cfg.display_theme(self.display)) {
+            return !self.cfg.menu_bottom(self.display);
+        }
+        self.cfg.display_position(self.display) == "Top" || bar::themes::frosted_header(self)
     }
 
     pub fn suppressed(&self, id: &str) -> bool {
@@ -1841,6 +1851,183 @@ mod observation_tests {
         d.cfg.set_text("clockClick", "Quick settings");
         d.command("clockHome");
         assert_eq!(d.panel, "quick");
+    }
+
+    #[test]
+    #[ignore = "two offscreen displays and native text layout"]
+    fn trial_theme_switch_reveals_fixed_bar_on_first_frame_with_settings_open() {
+        use glass_platform::{Display, Host};
+        let appearance = crate::settings::PAGES
+            .iter()
+            .position(|p| *p == "Appearance")
+            .unwrap();
+        let themes = Settings::default()
+            .rows(appearance)
+            .into_iter()
+            .find_map(|row| match row.kind {
+                crate::settings::Kind::Choice(items) if row.key == "theme" => Some(items),
+                _ => None,
+            })
+            .unwrap();
+        assert!(themes.contains(&"Linux") && themes.contains(&"Mac") && themes.contains(&"Dark"));
+        for primary in [true, false] {
+            let mut d = Desktop::new();
+            d.cfg = Settings::default();
+            d.overlay = true;
+            if !d.cfg.enabled("both") {
+                d.cfg.toggle("both");
+            }
+            d.windows = vec![Window::fixture()];
+            d.windows[0].app = "Firefox".into();
+            d.windows[0].id = 42;
+            d.pins.bar = vec!["Firefox".into()];
+            let windows = d.windows.as_ptr();
+            let active = Display { id: 1, primary };
+            let peer = Display {
+                id: 2,
+                primary: !primary,
+            };
+            let view = |main| {
+                let (w, h) = if main { (2560., 1440.) } else { (1920., 1080.) };
+                View::new(w, h, (-1., -1.), true)
+            };
+            let mut first = view(primary);
+            let mut other = view(!primary);
+            let draw = |d: &mut Desktop, first: &mut View, other: &mut View| {
+                for frame in [&mut *first, &mut *other] {
+                    frame.reset(frame.width, frame.height, (-1., -1.), true);
+                }
+                d.draw(first);
+                d.draw_companion(other, peer);
+            };
+            for &from in themes {
+                for &to in themes.iter().filter(|&&name| name != from) {
+                    d.open("");
+                    d.cfg.set_text("theme", from);
+                    d.bind_display(Some(active));
+                    draw(&mut d, &mut first, &mut other);
+                    if matches!(from, "Linux" | "Mac") {
+                        assert!(d.hidden && d.panel_rect("apps").is_none());
+                    }
+                    d.command("settings:Appearance");
+                    draw(&mut d, &mut first, &mut other);
+                    let choice = format!("set:theme:{to}");
+                    let hit = d
+                        .actions
+                        .iter()
+                        .find(|hit| hit.action == choice)
+                        .unwrap()
+                        .clone();
+                    let x = hit.rect.x + hit.rect.width / 2.;
+                    let y = hit.rect.y + hit.rect.height / 2.;
+                    d.input(Event::Down(Some(hit.clone()), x, y, None));
+                    d.input(Event::Up(Some(hit), x, y));
+                    assert_eq!(d.cfg.text("theme"), to);
+                    assert_eq!(d.panel, "settings");
+                    draw(&mut d, &mut first, &mut other);
+                    assert_eq!(d.windows.as_ptr(), windows);
+                    assert_eq!(d.windows[0].id, 42);
+                    for (name, frame, screen) in
+                        [("peer", &other, peer), ("active", &first, active)]
+                    {
+                        let launch = frame.layers.iter().find(|l| l.key == "bar:apps");
+                        let expected = !d.should_hide_bar(Some(screen));
+                        assert_eq!(
+                            launch.is_some(),
+                            expected,
+                            "{from} to {to}, {name}, primary={primary}"
+                        );
+                        if let Some(layer) = launch {
+                            assert!(layer.bounds.y > frame.height - 100.);
+                            assert!(frame.layers.iter().any(|l| l.key.starts_with("launcher:")));
+                        }
+                        assert!(frame.theme_changed);
+                    }
+                    assert_eq!(d.hidden, d.should_hide_bar(Some(active)));
+                    draw(&mut d, &mut first, &mut other);
+                    assert!(!first.theme_changed && !other.theme_changed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "split bar placement with native offline layout"]
+    fn trial_split_launcher_positions_keep_menu_and_reveal_edges_separate() {
+        use glass_platform::{Display, Host};
+        for theme in ["Mac", "Linux"] {
+            let mut d = Desktop::new();
+            d.overlay = true;
+            d.cfg = Settings::default();
+            d.cfg.set_text("theme", theme);
+            d.bind_display(Some(Display {
+                id: 1,
+                primary: true,
+            }));
+            d.open("");
+            let (w, h) = (1366., 768.);
+            let mut v = View::new(w, h, (-1., -1.), true);
+            let draw = |d: &mut Desktop, v: &mut View| {
+                v.reset(w, h, d.pointer, true);
+                d.draw(v);
+            };
+            for menu in ["Bottom", "Top"] {
+                d.cfg.set_text("menuEdge", menu);
+                for (edge, x, y) in [
+                    ("Top", w / 2., 1.),
+                    ("Left", 1., h / 2.),
+                    ("Bottom", w / 2., h - 1.),
+                    ("Right", w - 1., h / 2.),
+                ] {
+                    d.cfg.set_text("position", edge);
+                    let bottom = edge == "Top" || (edge != "Bottom" && menu == "Bottom");
+                    d.input(Event::Move(w / 2., h / 2.));
+                    d.cfg.set_text("hide", "Always");
+                    draw(&mut d, &mut v);
+                    let area = v.work_area.unwrap();
+                    assert_eq!(d.top(), !bottom);
+                    assert!(d.panel_rect("apps").is_none(), "{theme} {edge} {menu}");
+                    let shelf = v
+                        .layers
+                        .iter()
+                        .find(|l| l.key == "theme-shelf")
+                        .unwrap()
+                        .bounds;
+                    assert_eq!(shelf.y, if bottom { h - shelf.height } else { 0. });
+                    assert_eq!(area.left + area.right, 0.);
+                    assert_eq!(area.top + area.bottom, shelf.height);
+                    assert_eq!(area.bottom > 0., bottom);
+                    d.input(Event::Move(x, y));
+                    draw(&mut d, &mut v);
+                    assert_eq!(v.work_area, Some(area));
+                    let apps = d.panel_rect("apps").unwrap();
+                    assert!(apps.y >= area.top && apps.y + apps.height <= h - area.bottom);
+                    assert!(match edge {
+                        "Left" => apps.x < w / 2.,
+                        "Right" => apps.x > w / 2.,
+                        "Top" => apps.y < h / 2.,
+                        _ => apps.y > h / 2.,
+                    });
+                    d.panel = "quick".into();
+                    let (popup, _, _) = crate::panels::placement(&d, &v);
+                    assert!(if bottom {
+                        popup.y + popup.height <= shelf.y
+                    } else {
+                        popup.y >= shelf.height
+                    });
+                    d.open("");
+                    d.cfg.set_text("hide", "Never");
+                    draw(&mut d, &mut v);
+                    let fixed = v.work_area.unwrap();
+                    assert!(match edge {
+                        "Top" => fixed.top >= apps.y + apps.height,
+                        "Bottom" => fixed.bottom >= h - apps.y,
+                        "Left" => fixed.left >= apps.x + apps.width,
+                        _ => fixed.right >= w - apps.x,
+                    });
+                }
+            }
+        }
     }
 
     #[test]

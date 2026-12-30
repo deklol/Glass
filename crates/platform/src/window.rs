@@ -1124,6 +1124,17 @@ fn pump(
                             unavailable |= peer.render(app.reveal_edge(peer.display()))?;
                         }
                     }
+                    // Publish the complete frame together. Wake once, only when
+                    // an inset changed, after every display has finished layout.
+                    if crate::guardian::supervised_desktop() && !app.editing_widgets() {
+                        let mut changed = active.publish_work_area();
+                        for peer in peers.iter_mut() {
+                            changed |= peer.publish_work_area();
+                        }
+                        if changed {
+                            crate::guardian::signal_layout();
+                        }
+                    }
                     active.sync_titles(peers)?;
                     Ok(unavailable)
                 });

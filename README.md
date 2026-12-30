@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.46 · Windows 11 x64 · Rust · MIT licence" />
+  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.47 · Windows 11 x64 · Rust · MIT licence" />
 </p>
 
 <p align="center">
@@ -87,11 +87,19 @@ Start in **Settings → Appearance**. Choose **Dark** or **Light**, follow Windo
 
 **Frosted** puts the first app next to Start on a translucent dock. Open Start to search. Light mode separates the dock into sections and moves status controls to the top. Dark mode brings the controls together. **Metro** uses a cool blue shelf with squarer corners and puts Start search at the bottom. Set **Appearance → Colour mode** to System, Light or Dark for these themes.
 
-**Mac** pairs a top menu with a floating dock. **Linux** keeps its menu at the top. Move to the left edge to reveal a vertically centred launcher over the window. **Drive** has instrument dials, **Modern** has a continuous rail, **Minimalist** uses a single light surface with fine dividers and **Clean** uses light cards. Each theme remembers its own colours and layout.
+**Mac** starts with a bottom dock and **Linux** with a centred left launcher. Both keep a separate menu visible. **Drive** has instrument dials, **Modern** has a continuous rail, **Minimalist** uses a single light surface with fine dividers and **Clean** uses light cards.
 
-Choose **Settings → Bar → Screen edge** to move the launcher. Side rails keep icons upright and slide over windows on edge hover by default. On Mac, Drive, Clean, Minimalist, Frosted and Metro, bottom docks slide into view when you move to the edge. Set **Hide the taskbar** to **Never** to keep one visible. Individual display settings take priority.
+Choose a theme in **Settings → Appearance**. Open **Bar** to move the launcher to any edge. Glass remembers the layout for each theme. **Displays** lets you override it for an individual monitor. Choose **Default** there to follow the shared layout again.
 
-Glass registers fixed top and side bars with Windows so maximised apps can use the space beside them. Where the hidden Explorer taskbar accounts for the bottom gap, Glass requests that space back for the session. It checks the Windows work area, allows one retry for the original strip and leaves the Windows auto-hide preference alone. On exit it releases its bars and restores work areas it still owns.
+| Mac and Linux launcher | Menu bar |
+| --- | --- |
+| Bottom | Top |
+| Top | Bottom |
+| Left or right | Choose **Top** or **Bottom** under **Menu bar edge** |
+
+Side launchers keep icons upright and slide over windows on edge hover by default. The bottom docks in Mac, Drive, Clean, Minimalist, Frosted and Metro also hide automatically. Choose **Never** under **Hide the launcher** or **Hide the taskbar** to keep it visible.
+
+Glass registers fixed top and side bars with Windows so maximised apps can use the space beside them. Where the hidden Explorer taskbar accounts for the bottom gap, Glass requests that space back for the session. It checks the Windows work area, allows one retry for the original strip and leaves the Windows auto-hide preference alone. When you change themes, Glass asks Windows to update maximised apps. If an eligible window still matches the previous work area, Glass requests its new size without taking focus. On exit it releases its bars and restores work areas it still owns.
 
 Pill panels open separately by default, leaving their buttons in place. Search Settings for **Open pill panels separately** to change this on layouts that support attached panels. Metro and Frosted use a continuous tinted surface without a white outer border.
 
@@ -158,7 +166,7 @@ For external readings, a helper you control writes up to 1 KiB of JSON to a pair
 
 ## Install or update
 
-[**Download Glass 0.1.46 for Windows 11 x64**](https://github.com/deklol/Glass/releases/tag/downloads-v0.1.46) · Private test builds
+[**Download Glass 0.1.47 for Windows 11 x64**](https://github.com/deklol/Glass/releases/tag/downloads-v0.1.47) · Private test builds
 
 - **Installer** adds Glass to your Start menu, offers sign-in startup and supports in-app updates.
 - **Portable** runs the desktop bar without installation. Exit any running Glass first. Extract the ZIP into a writable local folder and open **Glass-Portable.exe**. Keep the **Data** folder private. [Portable guide](packaging/Portable.txt)
@@ -184,17 +192,17 @@ Removal retains recovery copies and saved setup files. Unlink accounts before re
 
 ## File size and RAM
 
-The **0.1.46 Windows x64 installer** contains the compressed package, which includes the application. These sizes overlap.
+The **0.1.47 Windows x64 installer** contains the compressed package, which includes the application. These sizes overlap.
 
 | File | Size |
 | --- | ---: |
-| Download from Glass | **2.75 MiB** |
-| Standalone installer | 2.95 MiB |
-| Signed Windows package | 2.68 MiB |
-| Portable download | 2.45 MiB |
-| Main executable, uncompressed | 5.80 MiB |
+| Download from Glass | **2.76 MiB** |
+| Standalone installer | 2.96 MiB |
+| Signed Windows package | 2.69 MiB |
+| Portable download | 2.46 MiB |
+| Main executable, uncompressed | 5.82 MiB |
 
-**How much RAM does the full desktop use?** We haven’t measured the complete 0.1.46 desktop yet. An isolated offscreen test of the 0.1.38 media pill reached **22.7 MiB** of sampled private working set and **66.7 MiB** of peak total working set. The total includes shareable pages. Neither figure predicts your desktop’s memory use.
+**How much RAM does the full desktop use?** We haven’t measured the complete 0.1.47 desktop yet. An isolated offscreen test of the 0.1.38 media pill reached **22.7 MiB** of sampled private working set and **66.7 MiB** of peak total working set. The total includes shareable pages. Neither figure predicts your desktop’s memory use.
 
 That test submitted 480 frames in four seconds at 125% scaling. Frame preparation took **0.493 ms at the 95th percentile**. Displayed frame rate, GPU usage and latency still need a live desktop test. [Test conditions and release checklist](docs/release-checklist.md)
 

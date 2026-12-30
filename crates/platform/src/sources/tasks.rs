@@ -339,7 +339,7 @@ fn fills_work_area(
             }))
 }
 
-fn visible_frame(hwnd: HWND) -> Option<RECT> {
+pub(crate) fn visible_frame(hwnd: HWND) -> Option<RECT> {
     let mut frame = RECT::default();
     // SAFETY: DWM validates the borrowed HWND and writes one physical-pixel RECT.
     unsafe {
@@ -371,11 +371,7 @@ fn process_label(
     Some(name)
 }
 
-fn enumerate(
-    handles: &mut Vec<HWND>,
-    labels: &mut HashMap<u32, usize>,
-    mut eligible: impl FnMut(HWND) -> Option<Owner>,
-) -> Vec<Window> {
+pub(crate) fn enumerate_handles(handles: &mut Vec<HWND>) -> Result<()> {
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
         // SAFETY: EnumWindows calls this synchronously with the pointer passed
         // below. No reference to the vector survives this callback.
@@ -386,9 +382,17 @@ fn enumerate(
     // Keep only scratch capacity across snapshots. App registration can change
     // and Windows can reuse a PID after its owner exits.
     handles.clear();
-    labels.clear();
     // SAFETY: The callback borrows this vector exclusively until enumeration returns.
-    if unsafe { EnumWindows(Some(collect), LPARAM(ptr::from_mut(handles) as isize)) }.is_err() {
+    unsafe { EnumWindows(Some(collect), LPARAM(ptr::from_mut(handles) as isize)) }
+}
+
+fn enumerate(
+    handles: &mut Vec<HWND>,
+    labels: &mut HashMap<u32, usize>,
+    mut eligible: impl FnMut(HWND) -> Option<Owner>,
+) -> Vec<Window> {
+    labels.clear();
+    if enumerate_handles(handles).is_err() {
         return Vec::new();
     }
     // SAFETY: Snapshot identity only. Actions still revalidate the target.
