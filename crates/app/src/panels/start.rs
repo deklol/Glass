@@ -1,3 +1,4 @@
+mod cards;
 pub(crate) mod folders;
 
 use crate::{
@@ -9,7 +10,7 @@ use glass_ui::view::{Key, Rect, View};
 use std::{borrow::Cow, sync::Arc};
 
 const ROW: f32 = 50.;
-const FOOT: f32 = 6. + 1. + 10. + 36.;
+const FOOT: f32 = 66.;
 const CHROME: f32 = 2. * 18. + 48. + 12. + FOOT;
 const RESULTS: f32 = 380.;
 const GUTTER: f32 = 8.;
@@ -488,7 +489,16 @@ fn columns(screen: f32) -> usize {
     if screen <= 680. { 4 } else { 6 }
 }
 
+pub(crate) fn show_all(d: &mut Desktop) {
+    let list = List::new(d);
+    if list.cards && list.all != 0 {
+        d.scroll = (cards::height(list.pinned.len()) + 16.).min(d.max_scroll);
+        d.start_search.highlighted = None;
+    }
+}
+
 struct List {
+    cards: bool,
     pinned: Arc<[usize]>,
     recent: Vec<usize>,
     all: usize,
@@ -498,6 +508,7 @@ struct List {
 impl List {
     fn new(d: &Desktop) -> Self {
         Self {
+            cards: cards::enabled(d),
             pinned: if d.cfg.enabled("showPinned") {
                 d.start_search
                     .pin_slots
@@ -509,7 +520,11 @@ impl List {
             recent: indices(
                 &d.apps,
                 &d.pins.recent,
-                if d.cfg.enabled("recent") { 4 } else { 0 },
+                if d.cfg.enabled("recent") {
+                    if cards::enabled(d) { 9 } else { 4 }
+                } else {
+                    0
+                },
             ),
             all: if d.cfg.enabled("allApps") {
                 d.apps.len()
@@ -530,13 +545,17 @@ impl List {
         screen: f32,
         mut section: impl FnMut(&str, f32, usize, usize, &[usize]),
     ) -> f32 {
-        let mut height = 0.;
+        let mut height = if self.cards {
+            cards::height(self.pinned.len())
+        } else {
+            0.
+        };
         for (title, count, indices) in [
             ("Pinned", self.pinned.len(), self.pinned.as_ref()),
             ("Recent", self.recent.len(), self.recent.as_slice()),
             ("All apps", self.all, &[][..]),
         ] {
-            if count == 0 {
+            if count == 0 || self.cards && title != "All apps" {
                 continue;
             }
             height += if height == 0. { 3. } else { 16. };
@@ -600,6 +619,7 @@ fn height_limits(d: &Desktop) -> (f32, f32) {
     match d.cfg.text("startSize") {
         "Compact" => (390., 310.),
         "Large" => (675., 510.),
+        _ if cards::enabled(d) => (cards::height(8), RESULTS),
         _ => (535., RESULTS),
     }
 }
@@ -735,6 +755,9 @@ fn recent(d: &Desktop, v: &mut View, tile: Rect, index: usize) {
 }
 
 fn app_list(d: &Desktop, v: &mut View, body: Rect, list: &List) {
+    if list.cards && d.scroll < cards::height(list.pinned.len()) {
+        cards::draw(d, v, body, list);
+    }
     list.layout(
         list_screen(d, d.size.0),
         |title, top, count, cols, indices| {
@@ -1008,48 +1031,71 @@ fn account_name<'a>(nickname: &'a str, windows: Option<&'a str>) -> &'a str {
 }
 
 fn footer(d: &Desktop, v: &mut View, body: Rect) {
-    let foot = body.at(2., body.height - 36., body.width - 4., 36.);
-    v.rect(foot.at(-2., -11., body.width, 1.), 0., v.ink, 0.15);
+    let band = body.at(-18., body.height - 56., body.width + 36., 74.);
+    let base = glass_ui::style::mix(v.base, v.ink, if v.light_surface() { 0.065 } else { 0.055 });
+    let radius = v.layers.last().map_or(16., |l| l.radius).min(30.);
+    v.rect(band, radius, base, 1.);
+    v.rect(band.at(0., 0., band.width, 32.), 0., base, 1.);
+    v.rect(band.at(0., 0., band.width, 1.), 0., v.ink, 0.10);
+    let foot = band.inset(15.);
     let windows = d.overlay.then(glass_platform::session::user_name).flatten();
     let nickname = d.cfg.text("name");
     let name = account_name(nickname, windows);
-    let width = (49. + glass_platform::text_width(name, 13., false).ceil()).min(foot.width - 120.);
-    let user = foot.at(0., 0., width, 36.);
     let profile = if d.overlay {
         "system:account"
     } else {
         "settings:General"
     };
-    if v.collect_access && d.overlay {
-        v.labels
-            .insert(profile.into(), format!("Windows account · {name}"));
+    let tools = [
+        ('\u{E8B7}', "explorer", "File Explorer"),
+        ('\u{E7F4}', "system:display", "Display settings"),
+        ('\u{E713}', "settings:General", "Glass settings"),
+        ('\u{E708}', "quick", "Quick settings"),
+        ('\u{E7E8}', "power", "Power"),
+    ];
+    let wide = foot.width >= 442.;
+    let controls = if wide { 198. } else { 116. };
+    let user = foot.at(0., 0., (foot.width - controls - 6.).max(1.), 44.);
+    if v.collect_access {
+        v.labels.insert(profile.into(), format!("Account · {name}"));
     }
     let face = v.button_face(user, profile, false);
-    let avatar = face.at(3., 3., 30., 30.);
-    v.rect(avatar, 15., v.accent, 0.22);
+    let avatar = face.at(4., 2., 40., 40.);
+    v.rect(avatar, 20., v.accent, 0.24);
+    v.outline(avatar.inset(0.5), 20., v.accent, 0.8, 1.);
     if windows.is_none() && nickname.trim().is_empty() {
-        v.icon(avatar, '\u{E77B}', 15., v.ink);
+        v.icon(avatar, '\u{E77B}', 18., v.ink);
     } else if let Some(initial) = name.chars().next() {
-        v.center(avatar, initial.to_uppercase().to_string(), 13., v.ink, true);
+        v.center(avatar, initial.to_uppercase().to_string(), 17., v.ink, true);
     }
     v.text(
-        face.at(40., 0., face.width - 43., face.height),
-        name,
-        13.,
-        v.ink,
+        face.at(56., 2., face.width - 60., 17.),
+        super::player::greeting(d.time.hour, ""),
+        12.,
+        v.dim,
         false,
     );
+    v.text(
+        face.at(56., 19., face.width - 60., 23.),
+        name,
+        16.,
+        v.ink,
+        true,
+    );
     v.button_hit(user, profile, 10.);
-    for (i, (glyph, cmd)) in [
-        ('\u{E8B7}', "explorer"),
-        ('\u{E713}', "settings:General"),
-        ('\u{E7E8}', "power"),
-    ]
-    .into_iter()
-    .enumerate()
+    let row = foot.at(foot.width - controls, 1., controls, 42.);
+    v.rect(row, 12., v.ink, 0.055);
+    v.outline(row.inset(0.5), 12., v.ink, 0.08, 1.);
+    for (i, (glyph, cmd, label)) in tools
+        .into_iter()
+        .filter(|(_, cmd, _)| wide || !matches!(*cmd, "system:display" | "quick"))
+        .enumerate()
     {
+        if v.collect_access {
+            v.labels.insert(cmd.into(), label.into());
+        }
         v.tool(
-            foot.at(foot.width - 112. + i as f32 * 40., 2., 32., 32.),
+            row.at(5. + i as f32 * if wide { 39. } else { 37. }, 5., 32., 32.),
             glyph,
             cmd,
         );
@@ -1062,8 +1108,14 @@ pub fn draw(d: &mut Desktop, v: &mut View, r: Rect) {
         return;
     }
     let body = r.inset(18.);
-    field(d, v, body.at(0., 0., body.width, 48.));
-    let list = body.at(0., 60., body.width, r.height - CHROME);
+    let metro = d.cfg.text("theme") == "Metro";
+    let height = r.height - CHROME;
+    field(
+        d,
+        v,
+        body.at(0., if metro { height + 12. } else { 0. }, body.width, 48.),
+    );
+    let list = body.at(0., if metro { 0. } else { 60. }, body.width, height);
     if d.query.trim().is_empty() {
         d.start_search.list_height = list.height;
         let apps = List::new(d);
@@ -1409,6 +1461,7 @@ mod tests {
             recent: vec![],
             all: 6,
             alphabet_height: None,
+            cards: false,
         };
         let height = |screen| list.layout(screen, |_, _, _, _, _| {});
         assert!((height(680.) - height(681.) - 89.).abs() < 0.001);

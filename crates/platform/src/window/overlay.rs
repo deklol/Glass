@@ -286,6 +286,21 @@ fn shape(
         }
         _ => 5.,
     };
+    if let Some(wave) = layer.wave.filter(|w| w.travel.is_some()) {
+        use glass_ui::motion::BarEdge;
+        match wave.edge {
+            BarEdge::Left => {
+                r.width += r.x;
+                r.x = 0.;
+            }
+            BarEdge::Right => r.width = screen.width - r.x,
+            BarEdge::Top => {
+                r.height += r.y;
+                r.y = 0.;
+            }
+            BarEdge::Bottom => r.height = screen.height - r.y,
+        }
+    }
     r = r.inset(-pad).intersection(screen);
     if r.width <= 0. || r.height <= 0. {
         return None;

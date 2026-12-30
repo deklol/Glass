@@ -768,7 +768,11 @@ impl Scene {
             v.SetScale(zoom(1.))?;
             return self.slide(v, BOUNCE, 0., edge.offset(0., 7.));
         }
-        let height: f32 = if mode == Hop::Launch { 15. } else { 6. };
+        let height: f32 = if matches!(mode, Hop::Launch | Hop::Opened) {
+            15.
+        } else {
+            6.
+        };
         let duration = span(520. * (height / 15.).sqrt(), self.curves.speed);
         let c = &self.renderer.compositor;
         let up =

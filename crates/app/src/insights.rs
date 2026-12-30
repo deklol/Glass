@@ -200,17 +200,18 @@ pub fn pill_width(cfg: &Settings, id: &str) -> f32 {
     23. + glass_platform::text_width(text, 13., false).ceil() + 2. * cfg.number("padding") as f32
 }
 
+pub(crate) fn weather_label(d: &Desktop) -> String {
+    d.insights
+        .weather
+        .reading
+        .as_ref()
+        .map_or_else(|| "Weather".into(), |(_, w)| temperature(&d.cfg, w))
+}
+
 pub fn pill(d: &Desktop, v: &mut View, r: Rect, id: &str, scale: f32) {
     let cfg = &d.cfg;
     let (glyph, label) = match id {
-        "weather" => (
-            '\u{e753}',
-            d.insights
-                .weather
-                .reading
-                .as_ref()
-                .map_or_else(|| "Weather".into(), |(_, w)| temperature(cfg, w)),
-        ),
+        "weather" => ('\u{e753}', weather_label(d)),
         "github" => ('\u{e71b}', "GitHub".into()),
         _ => {
             let limits = d.chatgpt.limits();

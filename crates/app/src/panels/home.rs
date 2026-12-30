@@ -327,6 +327,13 @@ impl Home {
         }
     }
 
+    pub(super) fn pending_tasks(&self) -> impl Iterator<Item = &str> {
+        self.tasks
+            .iter()
+            .filter(|t| !t.done)
+            .map(|t| t.text.as_str())
+    }
+
     pub fn agenda(&self) -> &BTreeMap<String, Vec<String>> {
         &self.agenda
     }

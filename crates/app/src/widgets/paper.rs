@@ -830,6 +830,21 @@ impl Widgets {
         self.apply_edition(update, false, None).is_ok()
     }
 
+    // Reuse the newspaper cache without fetching or scanning Pictures.
+    pub(crate) fn cover_images(&self) -> impl Iterator<Item = (&Arc<[u8]>, &str, String)> {
+        self.news
+            .front_order()
+            .filter(|_| self.prefs.news.images)
+            .filter_map(|section| {
+                let story = self.news.stories[section].first()?;
+                Some((
+                    story.photo.as_ref()?,
+                    story.title.as_str(),
+                    format!("wd:news:{}:0", SECTIONS[section].0),
+                ))
+            })
+    }
+
     /// The host supplies encoded bytes from its authorised local image provider.
     pub fn set_photo(&mut self, section: &str, index: usize, bytes: Arc<[u8]>) -> bool {
         let Some(slot) = SECTIONS.iter().position(|&(name, _)| name == section) else {

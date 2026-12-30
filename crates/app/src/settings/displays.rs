@@ -231,10 +231,23 @@ impl Settings {
         matches!(self.position_for(profile), "Left" | "Right")
     }
 
+    pub(super) fn theme_hide(&self, theme: &str, edge: &str) -> &str {
+        self.theme_value(theme, "hide")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(match (theme, edge) {
+                ("Mac" | "Drive" | "Clean" | "Minimalist" | "Frosted" | "Metro", "Bottom") => {
+                    "Always"
+                }
+                _ => "Never",
+            })
+    }
+
     pub(crate) fn display_hide(&self, screen: Option<Display>) -> &str {
         self.profile(screen)
             .and_then(|p| p.hide.as_deref())
-            .unwrap_or_else(|| self.text("hide"))
+            .unwrap_or_else(|| {
+                self.theme_hide(self.display_theme(screen), self.display_position(screen))
+            })
     }
 
     fn bar_requested(&self, screen: Display) -> bool {

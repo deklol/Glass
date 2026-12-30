@@ -1224,6 +1224,7 @@ impl Scene {
                 if !had_bar {
                     self.wave(&layer, wave, true, fresh, &mut wave_timeline)?;
                     if fresh
+                        && wave.travel.is_none()
                         && (matches!(model.effect, Effect::Launcher { .. })
                             || model.key.starts_with("marker:"))
                     {
@@ -1711,7 +1712,7 @@ impl Scene {
                     v.SetCenterPoint(pivot)?;
                 }
                 if let Some((_, kind)) = hop
-                    && !fresh
+                    && (!fresh || kind == glass_ui::motion::Hop::Opened)
                     && !matches!(previous, Some(Effect::Launcher { hop: current, .. }) if current == hop)
                 {
                     button.SetCenterPoint(pivot)?;

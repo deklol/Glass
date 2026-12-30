@@ -216,7 +216,9 @@ pub(crate) fn placement(d: &Desktop, v: &View) -> (Rect, Effect, f32) {
             },
         )
     } else if let Some(a) = anchor {
-        let above = if owner == Some("apps") {
+        let above = if owner == Some("apps")
+            || crate::bar::themes::frosted_header(d) && !matches!(owner, Some("status" | "menubar"))
+        {
             d.cfg.text("position") == "Top"
         } else {
             d.top()
@@ -290,7 +292,8 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
                     "Linux" => 16.,
                     "Drive" | "Clean" => 20.,
                     "Minimalist" => 6.,
-                    "Modern" => 12.,
+                    "Modern" | "Metro" => 12.,
+                    "Frosted" => 19.,
                     _ => 24.,
                 },
                 if d.cfg.afterglow() && d.cfg.number("tint") == 89 {

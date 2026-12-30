@@ -149,6 +149,7 @@ pub struct Wave {
     pub shift: f32,
     pub edge: BarEdge,
     pub origin: f32,
+    pub travel: Option<f32>,
 }
 
 impl Wave {
@@ -174,6 +175,7 @@ impl Wave {
             shift: ((origin - edge.axes(centre.0, centre.1).0) * 0.24).clamp(-150., 150.),
             edge,
             origin,
+            travel: None,
         }
     }
 
@@ -184,13 +186,33 @@ impl Wave {
     /// The pointer can move far from the reveal edge during the hide delay.
     /// All children, including individual icons, use the parent island width.
     pub fn retarget(&mut self, x: f32) {
+        if self.travel.is_some() {
+            return;
+        }
         self.origin = x;
         let delta = x - self.edge.axes(self.centre.0, self.centre.1).0;
         self.distance = (delta.abs() - self.half_width).max(0.);
         self.shift = (delta * 0.24).clamp(-150., 150.);
     }
 
+    pub fn dock(edge: BarEdge, travel: f32) -> Self {
+        Self {
+            centre: (0., 0.),
+            half_width: 0.,
+            distance: 0.,
+            nearest: 0.,
+            farthest: 0.,
+            shift: 0.,
+            edge,
+            origin: 0.,
+            travel: Some(travel),
+        }
+    }
+
     pub fn delay(self, show: bool) -> f32 {
+        if self.travel.is_some() {
+            return 0.;
+        }
         if show {
             (self.distance - self.nearest) / 8.
         } else {
@@ -200,6 +222,9 @@ impl Wave {
     }
 
     pub fn spring(self, show: bool) -> Spring {
+        if self.travel.is_some() {
+            return Spring::new(29., 0.95);
+        }
         if show {
             arrival(self.distance, 600.)
         } else {
@@ -209,6 +234,10 @@ impl Wave {
 
     pub fn frame(self, show: bool, progress: f32) -> (f32, f32, f32, f32) {
         let t = if show { 1. - progress } else { progress };
+        if let Some(travel) = self.travel {
+            let (dx, dy) = self.edge.offset(0., travel * t);
+            return (dx, dy, 1., (1. - t).clamp(0., 1.));
+        }
         let size = if show {
             0.66 - 0.36 * (1. - self.distance / 600.).max(0.)
         } else {
@@ -238,6 +267,7 @@ pub fn lens(distance: f32, radius: f32, peak: f32) -> f32 {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Hop {
     Launch,
+    Opened,
     Activate,
     Minimize,
 }

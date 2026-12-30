@@ -420,7 +420,12 @@ impl Settings {
                 }
                 return self.theme_position(self.text("theme"));
             }
-            "hide" if let Some(mode) = self.painting.hide => return mode,
+            "hide" => {
+                return self
+                    .painting
+                    .hide
+                    .unwrap_or_else(|| self.theme_hide(self.text("theme"), self.text("position")));
+            }
             _ => {}
         }
         if key.starts_with("screen.") {

@@ -601,12 +601,22 @@ pub struct EffectColours {
     pub indicator: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WorkArea {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
 pub struct View {
     pub media_glow: Option<MediaGlow>,
     pub width: f32,
     pub height: f32,
     /// Top and bottom strips already outside the Windows work area, in DIPs.
     pub reserved: (f32, f32),
+    /// Requested monitor insets in DIPs. None returns ownership to Explorer.
+    pub work_area: Option<WorkArea>,
     /// Yield the complete edge, including any reveal target, to a full-screen client.
     pub fullscreen_client: bool,
     /// Leading layers that belong behind applications on a desktop host.
@@ -652,6 +662,7 @@ impl View {
             width,
             height,
             reserved: (0., 0.),
+            work_area: None,
             fullscreen_client: false,
             desktop_layers: 0,
             cursor,

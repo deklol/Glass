@@ -95,7 +95,19 @@ pub(super) struct Surface {
     visible: bool,
     plane: Plane,
     widgets: Option<Box<Surface>>,
+    published: Option<(glass_ui::view::WorkArea, f32)>,
     window: NativeWindow,
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        if let Some(screen) = self.screen
+            && self.plane == Plane::Interface
+            && crate::guardian::supervised_desktop()
+        {
+            crate::guardian::work_area::detach(self.hwnd(), screen.display.id);
+        }
+    }
 }
 
 impl Surface {
@@ -176,6 +188,7 @@ impl Surface {
             region: Region::default(),
             retirement: None,
             visible: screen.is_none(),
+            published: None,
             plane,
             widgets: None,
             window,
@@ -274,6 +287,15 @@ impl Surface {
         if self.screen.is_some() {
             let hits = if active { app.hits() } else { &self.view.hits };
             playback::publish(self.hwnd(), scale, hits);
+            let next = self.view.work_area.map(|a| (a, scale));
+            if next != self.published
+                && crate::guardian::supervised_desktop()
+                && !self.view.fullscreen_client
+                && !app.editing_widgets()
+                && crate::guardian::work_area::publish(self.hwnd(), self.view.work_area, scale)
+            {
+                self.published = next;
+            }
         }
     }
 

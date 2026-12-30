@@ -1,4 +1,14 @@
-# Glass 0.1.43 release checklist
+# Glass 0.1.44 release checklist
+
+**Private test build.** Frosted and Metro support System, Light and Dark modes. Standard and large Start menus include cards, two columns and a solid footer. External launches share the taskbar bounce.
+
+- [x] Formatting, strict Clippy, 865 standard tests and 46 additional offline tests passed. Setup, signing and preparation fixtures passed.
+- [x] Inspect offscreen Start and dock layouts with synthetic apps. Cover click targets, negative monitor coordinates, reservation bounds, launch deduplication and reduced space.
+- [x] Verify both optimized builds, the signed update (2,884,305 bytes), installer (3,086,104 bytes) and portable ZIP (2,568,155 bytes). Simulate update, tamper rejection and recovery offline.
+- [ ] Verify real icons, backdrop, motion and edge activation on mixed-DPI displays. Check maximised and true full-screen windows separately.
+- [ ] Verify session work areas after display sleep, exit and recovery. Check for changes made by other bars before restoring. Keep the previous build for rollback.
+
+## Previous release 0.1.43
 
 **Private test build.** DirectWrite centres the visible digits in notification badges. Ordinary text and badge position are unchanged.
 

@@ -15,6 +15,8 @@ pub(super) const NAMES: &[&str] = &[
     "Minimalist",
     "Clean",
     "Modern",
+    "Frosted",
+    "Metro",
 ];
 
 pub(super) struct Design {
@@ -30,7 +32,19 @@ const DIMENSIONS: [&str; 10] = [
 ];
 
 pub(super) fn design(name: &str) -> Option<&'static Design> {
-    const DESIGNS: [Design; 6] = [
+    const DESIGNS: [Design; 8] = [
+        Design {
+            name: "Frosted",
+            surface: 0xe1eaf7,
+            accent: 0x639ff5,
+            dimensions: [72, 38, 57, 21, 16, 133, 63, 44, 42, 14],
+        },
+        Design {
+            name: "Metro",
+            surface: 0xc2e3f7,
+            accent: 0x2385ec,
+            dimensions: [68, 36, 58, 14, 12, 121, 78, 32, 32, 5],
+        },
         Design {
             name: "Mac",
             surface: 0xf2f4f9,
@@ -41,7 +55,7 @@ pub(super) fn design(name: &str) -> Option<&'static Design> {
             name: "Linux",
             surface: 0x1f1e21,
             accent: 0xff743a,
-            dimensions: [58, 34, 52, 12, 0, 120, 88, 14, 38, 6],
+            dimensions: [58, 34, 52, 12, 12, 120, 88, 14, 38, 6],
         },
         Design {
             name: "Drive",
@@ -53,7 +67,7 @@ pub(super) fn design(name: &str) -> Option<&'static Design> {
             name: "Minimalist",
             surface: 0xf8f6f0,
             accent: 0x98724b,
-            dimensions: [48, 23, 40, 0, 18, 116, 20, 0, 0, 10],
+            dimensions: [46, 23, 40, 9, 12, 116, 95, 0, 0, 4],
         },
         Design {
             name: "Clean",
@@ -103,9 +117,11 @@ pub(super) fn appearance_key(key: &str) -> bool {
             key,
             "accent"
                 | "palette"
+                | "themeMode"
                 | "background"
                 | "floating"
                 | "reserve"
+                | "hide"
                 | "stripEnabled"
                 | "stripColor"
                 | "stripTint"

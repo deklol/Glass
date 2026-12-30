@@ -856,6 +856,7 @@ pub fn system_page(key: &str) -> bool {
         "system:display" => w!("ms-settings:display"),
         "system:night" => w!("ms-settings:nightlight"),
         "system:air" => w!("ms-settings:network-airplanemode"),
+        "system:pictures" => w!("shell:My Pictures"),
         "explorer" => w!("shell:MyComputerFolder"),
         "taskManager" => {
             let Some(directory) = system_directory() else {

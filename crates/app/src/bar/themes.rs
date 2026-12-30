@@ -201,9 +201,33 @@ pub(crate) fn split(theme: &str) -> bool {
     matches!(theme, "Linux" | "Mac")
 }
 
+pub(crate) fn frosted_header(d: &Desktop) -> bool {
+    d.light_mode
+        && d.cfg.display_theme(d.display) == "Frosted"
+        && d.cfg.display_position(d.display) == "Bottom"
+}
+
+pub(crate) fn upper(frosted: bool, name: &str) -> bool {
+    if frosted {
+        matches!(name, "menubar" | "status")
+    } else {
+        name != "apps"
+    }
+}
+
 pub(super) fn band(cfg: &Settings, display: Option<glass_platform::Display>) -> f32 {
     let height = if cfg.text("theme") == "Mac" { 32. } else { 36. };
     (height * cfg.display_scale(display) as f32 / 100.).round()
+}
+
+pub(super) fn menu_height(rects: &[(String, Rect)], row: f32) -> f32 {
+    // Use row centres to avoid rounding a fractional bottom into an extra row.
+    rects
+        .iter()
+        .filter(|(id, _)| id != "apps")
+        .map(|(_, r)| ((r.y + r.height * 0.5) / row).floor() + 1.)
+        .fold(0., f32::max)
+        * row
 }
 
 pub(super) fn split_layout(
@@ -262,12 +286,11 @@ pub(super) fn split_layout(
         let thickness = cfg.number("size") as f32 * scale;
         let edge = (cfg.number("edge") as f32 * scale).min(v.width.min(v.height) / 6.);
         let r = if vertical(cfg) {
-            let available = (v.height - top - 2. * edge).max(1.);
-            let length = if linux {
-                available
-            } else {
-                (length * scale).min(available)
-            };
+            // Centre on the physical monitor, preserving equal end clearances
+            // even when the menu wraps or the launcher needs scrolling.
+            let edge = if linux { edge.max(8. * scale) } else { edge };
+            let clearance = if linux { top + edge } else { top * 0.5 + edge };
+            let length = (length * scale).min((v.height - 2. * clearance).max(1.));
             let x = if cfg.text("position") == "Left" {
                 edge
             } else {
@@ -276,9 +299,10 @@ pub(super) fn split_layout(
             let y = match cfg.display_align(display) {
                 "Left" => top + edge,
                 "Right" => v.height - length - edge,
+                _ if linux => (v.height - length) * 0.5,
                 _ => top + (v.height - top - length) * 0.5,
             };
-            Rect::new(x, y.round(), thickness, length)
+            Rect::new(x, y, thickness, length)
         } else {
             let length = (length * scale).min((v.width - 16.).max(1.));
             let x = match cfg.display_align(display) {
@@ -299,6 +323,41 @@ pub(super) fn split_layout(
 }
 
 pub(super) fn menu(d: &Desktop, v: &mut View, bounds: Rect) {
+    if frosted_header(d) {
+        let space = d.panel_rect("status").map_or(bounds.width, |s| s.x);
+        let app = d.windows.iter().find(|w| {
+            w.foreground
+                && d.display
+                    .is_none_or(|s| w.display.is_none_or(|id| s.id == id))
+        });
+        let scale = bounds.height / 46.;
+        let button = bounds.at(
+            12. * scale,
+            0.,
+            (space - 20. * scale).clamp(1., 280. * scale),
+            bounds.height,
+        );
+        let icon = button.at(3. * scale, 8. * scale, 30. * scale, 30. * scale);
+        v.rect(icon, 15. * scale, v.accent, 0.21);
+        if let Some(window) = app {
+            v.app_icon(
+                icon.inset(4. * scale),
+                d.apps.window_icon(window),
+                &window.app,
+            );
+        } else {
+            v.glass_mark(icon.inset(5. * scale));
+        }
+        v.text(
+            button.at(43. * scale, 0., button.width - 44. * scale, button.height),
+            app.map_or("Glass", |w| w.app.as_str()),
+            15. * scale,
+            v.ink,
+            true,
+        );
+        v.button_hit(button, "menuStart", 12.);
+        return;
+    }
     let mac = d.cfg.text("theme") == "Mac";
     let scale = bounds.height / if mac { 32. } else { 36. };
     v.page(bounds, scale, |v, r| {
@@ -363,7 +422,10 @@ pub(super) fn menu(d: &Desktop, v: &mut View, bounds: Rect) {
 }
 
 fn joined(theme: &str, name: &str) -> bool {
-    matches!(theme, "Modern" | "Drive") || (split(theme) && name != "apps")
+    matches!(
+        theme,
+        "Modern" | "Drive" | "Minimalist" | "Metro" | "Frosted"
+    ) || (split(theme) && name != "apps")
 }
 
 // Return whether the individual pills share one glass surface. Preserve manual
@@ -374,7 +436,12 @@ pub(super) fn shelf(d: &Desktop, v: &mut View) -> bool {
     let Some((_, first)) = d.bar.first() else {
         return false;
     };
-    if !matches!(theme, "Modern" | "Drive" | "Minimalist" | "Mac" | "Linux") {
+    if frosted_header(d)
+        || !matches!(
+            theme,
+            "Modern" | "Drive" | "Minimalist" | "Mac" | "Linux" | "Metro" | "Frosted"
+        )
+    {
         return false;
     }
     let left = first.x;
@@ -382,13 +449,7 @@ pub(super) fn shelf(d: &Desktop, v: &mut View) -> bool {
     let side = vertical(cfg) && !split(theme);
     let shelf = if split(theme) {
         let row = band(cfg, d.display).max(1.);
-        let bottom = d
-            .bar
-            .iter()
-            .filter(|(id, _)| id != "apps")
-            .map(|(_, r)| r.y + r.height)
-            .fold(row, f32::max);
-        Rect::new(0., 0., v.width, (bottom / row).ceil() * row)
+        Rect::new(0., 0., v.width, menu_height(&d.bar, row))
     } else if side {
         let end = d.bar.last().map_or(first.y, |(_, r)| r.y + r.height);
         let (x, right) = d.bar.iter().fold((v.width, 0_f32), |(x, end), (_, r)| {
@@ -410,27 +471,7 @@ pub(super) fn shelf(d: &Desktop, v: &mut View) -> bool {
         }
     };
     let opacity = cfg.opacity("bar");
-    if theme == "Minimalist" {
-        if opacity > 0 {
-            let rule = if side {
-                shelf.at(
-                    if left < v.width * 0.5 {
-                        shelf.width - 1.
-                    } else {
-                        0.
-                    },
-                    0.,
-                    1.,
-                    shelf.height,
-                )
-            } else {
-                shelf.at(0., 0., shelf.width, 1.)
-            };
-            v.layer("theme-rule", rule);
-            v.rect(rule, 0., v.ink, 0.28);
-        }
-        return false;
-    }
+
     let same = d.bar.iter().all(|(name, _)| {
         !joined(theme, name) || (cfg.opacity(name) == opacity && cfg.pill_colour(name).is_none())
     });
@@ -438,7 +479,7 @@ pub(super) fn shelf(d: &Desktop, v: &mut View) -> bool {
         return false;
     }
     let drive = theme == "Drive";
-    let radius = if drive {
+    let radius = if drive || matches!(theme, "Minimalist" | "Frosted" | "Metro") {
         cfg.number("radius") as f32 * shelf.width.min(shelf.height) / cfg.number("size") as f32
     } else {
         0.
@@ -450,6 +491,12 @@ pub(super) fn shelf(d: &Desktop, v: &mut View) -> bool {
     }
     v.glass(shelf, radius, opacity as f32 / 100., d.shadow());
     v.blur = blur;
+    if theme == "Minimalist" {
+        v.outline(shelf.inset(0.5), radius, v.ink, 0.14, 1.);
+    }
+    if matches!(theme, "Metro" | "Frosted") {
+        finish(v, shelf, theme, radius, opacity as f32 / 100.);
+    }
     if drive && side {
         v.rect(
             shelf.at(
@@ -487,6 +534,33 @@ pub(super) fn shelf(d: &Desktop, v: &mut View) -> bool {
     true
 }
 
+fn finish(v: &mut View, r: Rect, theme: &str, radius: f32, opacity: f32) {
+    let frost = theme == "Frosted";
+    let amount = opacity.min(0.65);
+    v.gradient(
+        r,
+        radius,
+        if frost { 0xffffff } else { v.accent },
+        if frost { 0.15 } else { 0.2 } * amount,
+        0.,
+    );
+    v.outline(
+        r.inset(0.5),
+        radius,
+        0xffffff,
+        amount * if frost { 0.83 } else { 0.46 },
+        1.,
+    );
+    if frost && r.width > 2. * radius {
+        v.rect(
+            r.at(radius, 0.5, r.width - 2. * radius, 1.),
+            0.5,
+            0xffffff,
+            amount * 0.55,
+        );
+    }
+}
+
 pub(super) fn surface(d: &Desktop, v: &mut View, name: &str, r: Rect, radius: f32, shared: bool) {
     let cfg = &d.cfg;
     let opacity = cfg.opacity(name) as f32 / 100.;
@@ -494,7 +568,25 @@ pub(super) fn surface(d: &Desktop, v: &mut View, name: &str, r: Rect, radius: f3
     if opacity == 0. {
         return;
     }
+    if frosted_header(d)
+        && name == "status"
+        && cfg.pill_colour(name).is_none()
+        && cfg.opacity(name) == cfg.opacity("bar")
+    {
+        if v.over(r) {
+            v.rect(r.inset(2.), 10., v.ink, 0.08);
+        }
+        return;
+    }
     if shared && joined(theme, name) {
+        if theme == "Minimalist" && d.bar.first().is_some_and(|(first, _)| first != name) {
+            let rule = if vertical(cfg) {
+                r.at(r.width * 0.25, 0., r.width * 0.5, 1.)
+            } else {
+                r.at(0., r.height * 0.25, 1., r.height * 0.5)
+            };
+            v.rect(rule, 0., v.ink, 0.15);
+        }
         if theme == "Drive" && !matches!(name, "memory" | "cpu") {
             let rule = if vertical(cfg) {
                 r.at(r.width * 0.22, 0., r.width * 0.56, 1.)
@@ -506,13 +598,11 @@ pub(super) fn surface(d: &Desktop, v: &mut View, name: &str, r: Rect, radius: f3
         if name != "apps" && v.over(r) {
             v.rect(r.inset(2.), radius.min(9.), v.ink, 0.09);
         }
-    } else if theme == "Minimalist"
-        && cfg.text("background") != "Solid"
-        && !cfg.enabled("unifiedOpacity")
-    {
-        v.rect(r, radius, v.base, opacity * 0.6);
     } else {
         v.glass(r, radius, opacity, d.shadow());
+        if matches!(theme, "Frosted" | "Metro") {
+            finish(v, r, theme, radius, opacity);
+        }
         if theme == "Clean" {
             v.outline(r.inset(0.5), radius, 0xffffff, 0.65, 1.);
         }

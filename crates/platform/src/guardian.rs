@@ -1,6 +1,7 @@
 //! Packaged launches and portable trials share a desktop supervisor.
 //! Only the supervisor hides taskbars. It outlives a failed UI process.
 pub mod tray;
+pub(crate) mod work_area;
 use std::{
     env,
     ffi::OsString,
@@ -235,21 +236,28 @@ fn restore(bars: &[Window]) -> bool {
     bars.iter().all(|b| !b.current() || b.visible())
 }
 
-struct Hidden(Vec<Window>);
+struct Hidden(Vec<Window>, work_area::Reservations);
 
 impl Hidden {
     fn release(&mut self) -> io::Result<()> {
+        let areas_restored = self.1.restore();
         if !restore(&self.0) {
             crate::diagnostics::failure("guardian.restore", self.0.len() as i64);
             return Err(io::Error::other("Taskbar restoration failed"));
         }
         self.0.clear();
+        if !areas_restored {
+            return Err(io::Error::other("Work area restoration failed"));
+        }
         Ok(())
     }
 }
 
 impl Drop for Hidden {
     fn drop(&mut self) {
+        if !self.1.restore() {
+            crate::diagnostics::failure("guardian.work_area_restore", 1);
+        }
         if !self.0.is_empty() && !restore(&self.0) {
             crate::diagnostics::failure("guardian.restore_retry", self.0.len() as i64);
             eprintln!("Taskbar restoration was not confirmed.");
@@ -340,7 +348,8 @@ fn supervise(
     mut bars: Vec<Window>,
     emergency: Option<&Emergency>,
 ) -> io::Result<End> {
-    let mut hidden = Hidden(Vec::new());
+    let _dpi = work_area::MonitorDpi::enter();
+    let mut hidden = Hidden(Vec::new(), Default::default());
     let started = Instant::now();
     let mut overlays = Vec::new();
     let mut attempts = 0;
@@ -413,6 +422,7 @@ fn supervise(
             attempts += 1;
             sleep(STEP);
         } else {
+            hidden.1.sync(&overlays, &hidden.0);
             handed_off = true;
             waiting = None;
             attempts = 0;

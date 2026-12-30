@@ -259,7 +259,9 @@ impl Desktop {
         self.menu = None;
         self.pin_volume = false;
         self.volume = false;
-        self.hidden = false;
+        if !self.should_hide_bar(self.display) || panel == "start" {
+            self.hidden = false;
+        }
         self.last_seen = Instant::now();
         if panel == "home" {
             self.toast = None
@@ -709,9 +711,21 @@ impl Desktop {
         let (key, arg) = action.split_once(':').unwrap_or((action, ""));
         let index = arg.parse::<usize>().ok();
         match key {
+            "startAll" if self.panel == "start" => start::show_all(self),
+            "startTasks" if self.panel == "start" => {
+                self.open("home");
+                self.home.command("home:tasks");
+            }
+            "startPhotos" if self.panel == "start" => {
+                self.open("");
+                if self.overlay {
+                    self.command("system:pictures");
+                }
+            }
             "startFolder" | "startPin" if self.panel == "start" => {
                 start::folders::command(self, key, arg);
             }
+            "dockSearch" => self.open("start"),
             "menuStart" | "menuSearch" | "menuClips" => {
                 self.open(if key == "menuClips" { "clips" } else { "start" });
                 self.panel_source = Some("menubar");
@@ -1625,7 +1639,16 @@ impl Desktop {
                         self.widgets.launched(name);
                         self.pins.recent.retain(|n| n != name);
                         self.pins.recent.insert(0, name.clone());
-                        self.pins.recent.truncate(8);
+                        self.pins.recent.truncate(9);
+                        if self
+                            .pins
+                            .bar
+                            .iter()
+                            .any(|pin| pin.eq_ignore_ascii_case(name))
+                            && !self.hidden
+                        {
+                            self.pending_launch = Some((name.clone(), Instant::now()));
+                        }
                         self.hop(-(i as isize) - 1, Hop::Launch);
                         self.open("");
                     }
@@ -1734,8 +1757,8 @@ impl Desktop {
         screen: Option<glass_platform::Display>,
     ) -> glass_ui::view::RevealEdges {
         let position = self.cfg.display_position(screen);
-        let top = position == "Top" || crate::bar::themes::split(self.cfg.display_theme(screen));
-        glass_ui::view::RevealEdges::new(position, top)
+        // A split menu is already visible. Only the launcher's own edge wakes it.
+        glass_ui::view::RevealEdges::new(position, false)
     }
 
     pub(crate) fn should_hide_bar(&self, screen: Option<glass_platform::Display>) -> bool {
@@ -1756,7 +1779,11 @@ impl Desktop {
     }
 
     fn over_bar(&self, x: f32, y: f32) -> bool {
-        self.bar.iter().any(|(_, r)| r.contains(x, y))
+        let frosted = crate::bar::themes::frosted_header(self);
+        let split = crate::bar::themes::split(self.cfg.display_theme(self.display)) || frosted;
+        self.bar.iter().any(|(name, r)| {
+            (!split || !crate::bar::themes::upper(frosted, name)) && r.contains(x, y)
+        })
     }
 
     fn launcher_name(&self, cmd: &str) -> Option<&str> {

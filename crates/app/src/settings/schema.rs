@@ -213,6 +213,11 @@ const FORMS: [&[Field]; PAGES.len()] = [
             Action("Backgrounds"),
         ),
         ("theme", "Theme", Choice(super::themes::NAMES, 0)),
+        (
+            "themeMode",
+            "Colour mode",
+            Choice(&["System", "Light", "Dark"], 0),
+        ),
         ("afterglowLayout", "Compact Afterglow layout", Toggle(true)),
         (
             "palette",
@@ -508,6 +513,11 @@ const FORMS: [&[Field]; PAGES.len()] = [
             Choice(&["Launcher", "Start button", "Screen centre"], 0),
         ),
         ("startView", "All apps layout", Choice(&["Grid", "List"], 0)),
+        (
+            "startCards",
+            "Show Start cards in standard and large menus",
+            Toggle(true),
+        ),
         ("showPinned", "Pinned apps", Toggle(true)),
         ("files", "Search files", Toggle(true)),
         ("recent", "Recent apps", Toggle(true)),
@@ -925,6 +935,7 @@ impl Settings {
                 "discord:connect" if self.enabled("discordLink") => continue,
                 "gmail:connect" if self.enabled("gmailLink") => continue,
                 "mediaPulseStrength" | "mediaBands" if !self.enabled("mediaPulse") => continue,
+                "themeMode" if !matches!(self.text("theme"), "Frosted" | "Metro") => continue,
                 "afterglowLayout" if !self.afterglow() => continue,
                 "seconds" if !self.enabled("inPill") => continue,
                 "mediaFollowPlayer"

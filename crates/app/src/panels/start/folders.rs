@@ -598,7 +598,11 @@ pub(crate) fn reorder(d: &mut Desktop, key: Key) -> bool {
     else {
         return false;
     };
-    let cols = super::columns(super::list_screen(d, d.size.0));
+    let cols = if super::cards::enabled(d) {
+        4
+    } else {
+        super::columns(super::list_screen(d, d.size.0))
+    };
     let delta = match key {
         Key::Left => -1,
         Key::Right => 1,

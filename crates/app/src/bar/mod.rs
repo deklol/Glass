@@ -303,7 +303,26 @@ fn geometry(
         };
         parts.push((id.to_owned(), cfg.fitted_width(d.display, id, w), h));
     }
-    if themes::split(cfg.text("theme")) {
+    if themes::frosted_header(d) {
+        let scale = cfg.display_scale(d.display) as f32 / 100.;
+        let band = (46. * scale).round();
+        let status_part = parts
+            .iter()
+            .position(|(name, ..)| name == "status")
+            .map(|i| parts.remove(i));
+        let (mut row, overflow) = fit(parts, cfg, view, status.width(true), d.display);
+        row.insert(0, ("menubar".into(), Rect::new(0., 0., view.width, band)));
+        if let Some((id, width, _)) = status_part {
+            let factor = scale.min((view.width * 0.65) / width.max(1.));
+            let w = (width * factor).ceil();
+            let h = 38. * factor;
+            row.insert(
+                1,
+                (id, Rect::new(view.width - w - 8., (band - h) * 0.5, w, h)),
+            );
+        }
+        (row, overflow)
+    } else if themes::split(cfg.text("theme")) {
         (
             themes::split_layout(&mut parts, cfg, view, d.display),
             Overflow::default(),
@@ -394,6 +413,22 @@ fn fit(
             }
             apps.1 = apps.1.min(limit);
         }
+    }
+    // Give back search space and loose icon spacing before scaling down
+    // large docks. On very narrow displays keep the existing scroll path.
+    let over = (total(&parts) - avail / target).max(0.);
+    if over > 0.
+        && matches!(cfg.text("theme"), "Frosted" | "Metro")
+        && let Some((_, length, _)) = parts.iter_mut().find(|(id, ..)| id == "apps")
+    {
+        let floor = 2. * launcher_inset(cfg)
+            + 4. * (num("iconSize") + 5.)
+            + if cfg.text("theme") == "Frosted" {
+                100.
+            } else {
+                0.
+            };
+        *length -= over.min((*length - floor).max(0.));
     }
     let w = total(&parts);
     let zoom = target.min(avail / w);
@@ -515,16 +550,67 @@ pub(crate) struct Frame<'a> {
     pill: Pill,
     meters: metrics::Meters,
     split: bool,
+    frosted: bool,
     launcher_edge: BarEdge,
 }
 
 impl Frame<'_> {
     fn edge(&self, name: &str) -> BarEdge {
-        if self.split && name != "apps" {
+        if self.split && themes::upper(self.frosted, name) {
             BarEdge::Top
         } else {
             self.launcher_edge
         }
+    }
+
+    pub(crate) fn work_area(&self, d: &Desktop, v: &View) -> Option<glass_ui::view::WorkArea> {
+        use glass_ui::view::WorkArea;
+        let cfg = &d.cfg;
+        let floating = cfg.display_hide(d.display) != "Never";
+        if !self.split && floating {
+            return Some(WorkArea::default());
+        }
+        // Preserve Explorer's strip for conventional bottom-aligned layouts.
+        if !self.split
+            && self.launcher_edge == BarEdge::Bottom
+            && !matches!(
+                cfg.text("theme"),
+                "Clean" | "Drive" | "Minimalist" | "Modern" | "Frosted" | "Metro"
+            )
+        {
+            return None;
+        }
+        let mut area = WorkArea::default();
+        if self.frosted {
+            area.top = self.rects.first().map_or(0., |(_, r)| r.height);
+        } else if self.split {
+            area.top = themes::menu_height(&self.rects, themes::band(cfg, d.display).max(1.));
+        }
+        for (id, r) in &self.rects {
+            if !floating && (!self.split || !themes::upper(self.frosted, id)) {
+                match self.launcher_edge {
+                    BarEdge::Left => area.left = area.left.max(r.x + r.width + r.x.min(12.)),
+                    BarEdge::Right => {
+                        area.right = area
+                            .right
+                            .max(v.width - r.x + (v.width - r.x - r.width).min(12.))
+                    }
+                    BarEdge::Top => {
+                        area.top = area.top.max(if self.split {
+                            r.y + r.height + (r.y - area.top).max(0.)
+                        } else {
+                            2. * r.y + r.height
+                        })
+                    }
+                    BarEdge::Bottom => {
+                        area.bottom = area
+                            .bottom
+                            .max(v.height - r.y + (v.height - r.y - r.height).max(0.))
+                    }
+                }
+            }
+        }
+        Some(area)
     }
 
     pub(crate) fn widget_viewport(&self, v: &View) -> Rect {
@@ -608,7 +694,8 @@ pub(crate) fn measure<'a>(
         status,
         pill,
         meters,
-        split: themes::split(d.cfg.text("theme")),
+        split: themes::split(d.cfg.text("theme")) || themes::frosted_header(d),
+        frosted: themes::frosted_header(d),
         launcher_edge: BarEdge::new(d.cfg.text("position")),
     }
 }
@@ -619,6 +706,7 @@ pub(crate) fn draw(d: &Desktop, v: &mut View, mut frame: Frame<'_>) -> usize {
     let vertical = themes::vertical(&d.cfg);
     if !split
         && !vertical
+        && d.cfg.display_hide(d.display) == "Never"
         && let Some(display) = d.display
         && (d.cfg.text("stripWhen") == "Always"
             || Window::coverage(&d.windows, display.id)
@@ -638,7 +726,30 @@ pub(crate) fn draw(d: &Desktop, v: &mut View, mut frame: Frame<'_>) -> usize {
         v.layer("bar:recover", button);
         v.tool(button, '\u{e713}', "settings:Pills");
     }
+    // One compositor transform for every piece of a floating dock. The
+    // pinned menu and its controls never follow the launcher off screen.
+    let dock = (d.cfg.display_hide(d.display) != "Never").then(|| {
+        let edge = frame.launcher_edge;
+        let distance = d
+            .bar
+            .iter()
+            .filter(|(id, _)| !split || !themes::upper(frame.frosted, id))
+            .map(|(_, r)| match edge {
+                BarEdge::Left => r.x + r.width,
+                BarEdge::Right => v.width - r.x,
+                BarEdge::Top => r.y + r.height,
+                BarEdge::Bottom => v.height - r.y,
+            })
+            .fold(0., f32::max);
+        Wave::dock(edge, distance + 2.)
+    });
+    let shelf_start = v.layers.len();
     let shared = themes::shelf(d, v);
+    if !split {
+        for layer in &mut v.layers[shelf_start..] {
+            layer.wave = dock;
+        }
+    }
     let layout = if let Some((panel, Effect::Attached { anchor }, _)) = d.layout {
         let gap = d
             .bar
@@ -683,7 +794,7 @@ pub(crate) fn draw(d: &Desktop, v: &mut View, mut frame: Frame<'_>) -> usize {
                 } else {
                     themes::SIDE_WIDTH
                 }
-        } else if split && name != "apps" {
+        } else if split && themes::upper(frame.frosted, name) {
             r.height / 38.
         } else {
             r.height
@@ -721,11 +832,7 @@ pub(crate) fn draw(d: &Desktop, v: &mut View, mut frame: Frame<'_>) -> usize {
         v.effect(Effect::Pill {
             hover,
             pressed: pressed && name != "apps",
-            top: if name == "apps" {
-                cfg.text("position") == "Top"
-            } else {
-                d.top()
-            },
+            top: frame.edge(name) == BarEdge::Top,
         });
         let saved_blur = v.blur;
         if cfg.text("background") == "Wallpaper" {
@@ -811,9 +918,11 @@ pub(crate) fn draw(d: &Desktop, v: &mut View, mut frame: Frame<'_>) -> usize {
             _ => {}
         }
         (v.base, v.ink, v.dim) = (base, ink, dim);
-        let wave = Wave::from_edge(frame.edge(name), origin, r, range);
-        for layer in &mut v.layers[start..] {
-            layer.wave = Some(wave);
+        if !split || !themes::upper(frame.frosted, name) {
+            let wave = dock.unwrap_or_else(|| Wave::from_edge(frame.edge(name), origin, r, range));
+            for layer in &mut v.layers[start..] {
+                layer.wave = Some(wave);
+            }
         }
         if name == "pill"
             && v.motion

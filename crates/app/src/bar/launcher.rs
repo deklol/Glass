@@ -77,9 +77,20 @@ fn place(
     }
 }
 
+fn search_width(cfg: &Settings) -> f32 {
+    if cfg.text("theme") == "Frosted" && !super::themes::vertical(cfg) {
+        (cfg.number("size") as f32 * 2.8).clamp(134., 208.)
+    } else {
+        0.
+    }
+}
+
 pub(super) fn length(cfg: &Settings, count: usize) -> f32 {
     let strip = Strip::new(cfg, count);
-    strip.slot + count as f32 * (strip.slot + strip.gap) + 2. * (strip.inset + strip.divider)
+    search_width(cfg)
+        + strip.slot
+        + count as f32 * (strip.slot + strip.gap)
+        + 2. * (strip.inset + strip.divider)
 }
 
 #[derive(Clone, Copy)]
@@ -104,7 +115,18 @@ pub(super) fn launcher(
     let vertical = layout.vertical();
     let extent = strip.layout.axis(r.width, r.height);
     let across = if vertical { r.width } else { r.height };
-    let count = strip.fit(extent / scale, total);
+    let available = extent / scale - 2. * strip.inset;
+    let min_slot = (cfg.number("iconSize") + 5) as f32;
+    let room = available - min_slot * (total.min(3) + 1) as f32;
+    let search = if room >= 100. && search_width(cfg) > 0. {
+        (available - strip.slot * (total + 1) as f32).clamp(100., search_width(cfg))
+    } else {
+        0.
+    };
+    if matches!(cfg.text("theme"), "Frosted" | "Metro") && !vertical {
+        strip.slot = ((available - search) / (total + 1) as f32).clamp(min_slot, strip.slot);
+    }
+    let count = strip.fit(extent / scale - search, total);
     let size = cfg.number("iconSize") as f32 * scale;
     let theme = cfg.text("theme");
     let mono = cfg.enabled("mono");
@@ -130,6 +152,36 @@ pub(super) fn launcher(
     };
     let divider = strip.divider * scale;
     let mut next = strip.inset * scale + if split.is_none() { divider * 0.5 } else { 0. };
+    if search > 0. {
+        let h = across * 0.62;
+        let field = r.at(next + slot, (across - h) * 0.5, (search - 7.) * scale, h);
+        let glow = v.fade("dockSearch", v.over(field));
+        v.rect(
+            field,
+            h * 0.5,
+            0xffffff,
+            if v.light_surface() { 0.55 } else { 0.11 } + 0.11 * glow,
+        );
+        v.outline(field.inset(0.5), h * 0.5, 0xffffff, 0.35, 1.);
+        v.icon(
+            field.at(9. * scale, 0., 24. * scale, h),
+            '\u{e721}',
+            15. * scale,
+            v.dim,
+        );
+        v.text(
+            field.at(38. * scale, 0., field.width - 45. * scale, h),
+            if search > 145. {
+                "Search apps and files"
+            } else {
+                "Search"
+            },
+            13. * scale,
+            v.dim,
+            false,
+        );
+        v.button_hit(field, "dockSearch", h * 0.5);
+    }
     if divider > 0. {
         let x = next + slot + (divider + gap) * 0.5;
         let mut separate = |x| {
@@ -174,7 +226,7 @@ pub(super) fn launcher(
             next += divider;
         }
         let hit = place(layout, r, next, 0., slot, across);
-        next += slot + gap;
+        next += slot + gap + if start { search * scale } else { 0. };
         let hovered = v.over(hit) && !v.suppress_lens;
         // Start has its own open/press transform. Use the strip's effective
         // magnification and keep its hover travel smaller than a launching app.
@@ -238,7 +290,13 @@ pub(super) fn launcher(
                     Tile::Sample(id, ..) => crate::desktop::samples::hop_id(id) == Some(*target),
                     Tile::Start => false,
                 })
-                .map(|(_, seq, kind)| (seq, kind)),
+                .map(|(_, seq, kind)| (seq, kind))
+                .or_else(|| match tile {
+                    Tile::App(id, _) if d.newly_opened(id) => {
+                        Some((0, glass_ui::motion::Hop::Opened))
+                    }
+                    _ => None,
+                }),
             open: start && d.panel == "start",
             zoom,
             pressed: v.pressed == Some(hit),

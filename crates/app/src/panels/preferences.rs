@@ -632,7 +632,9 @@ fn hint(row: &Row) -> Option<&'static str> {
         "position" => {
             "Move the bar to any screen edge. Mac and Linux keep a separate menu at the top."
         }
-        "hide" => "When in the way hides the bar only on the display with a maximised window.",
+        "hide" => {
+            "Reveal a hidden bar at its screen edge. Mac and Linux keep the top menu visible. This choice is saved per theme."
+        }
         "equal" => "Keep every group at the same height",
         "pillWidth" => "Zero fits the screen and keeps controls still between songs",
         "mediaPulse" => {

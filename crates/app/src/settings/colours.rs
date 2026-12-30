@@ -26,13 +26,20 @@ struct Colours {
 }
 
 pub(crate) fn light(cfg: &Settings, system_light: bool) -> bool {
+    if matches!(cfg.text("theme"), "Frosted" | "Metro") {
+        return match cfg.text("themeMode") {
+            "Light" => true,
+            "Dark" => false,
+            _ => system_light,
+        };
+    }
     is_light(cfg.text("theme"), system_light)
 }
 
 fn is_light(theme: &str, system_light: bool) -> bool {
     match theme {
         "Light" => true,
-        "System" => system_light,
+        "System" | "Frosted" | "Metro" => system_light,
         _ => themes::design(theme).is_some_and(|d| bright(d.surface)),
     }
 }
@@ -44,7 +51,12 @@ fn palette(name: &str, light: bool, theme: &str) -> (u32, u32, EffectColours) {
     if name == "Custom"
         && let Some(d) = themes::design(theme)
     {
-        return (d.surface, d.accent, EffectColours::default());
+        let (surface, accent) = match (theme, light) {
+            ("Frosted", false) => (0x161825, 0xabc9ff),
+            ("Metro", false) => (0x102e48, 0x72caff),
+            _ => (d.surface, d.accent),
+        };
+        return (surface, accent, EffectColours::default());
     }
     let mut effects = EffectColours {
         rim: afterglow.then_some(0xffffff),

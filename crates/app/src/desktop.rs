@@ -172,6 +172,7 @@ impl Observations {
 }
 
 struct Observer {
+    has_snapshot: bool,
     ask: SyncSender<Request>,
     refresh_until: Option<Instant>,
     observations: Arc<Observations>,
@@ -186,6 +187,7 @@ impl Observer {
             // No catalogue, process discovery or OS telemetry in offscreen views.
             return Self {
                 ask: sync_channel(1).0,
+                has_snapshot: false,
                 refresh_until: None,
                 observations: Arc::default(),
                 catalog: None,
@@ -285,6 +287,7 @@ impl Observer {
         let now = Instant::now();
         let mut observer = Self {
             ask,
+            has_snapshot: false,
             refresh_until: None,
             watch: Watch::default(),
             observations,
@@ -297,6 +300,7 @@ impl Observer {
 
     fn take_window_changes(&mut self, current: &[Window]) -> Option<Vec<Window>> {
         let next = self.observations.windows.try_lock().ok()?.take()?;
+        self.has_snapshot = true;
         // An identical reply still completes the switcher's fast polling burst.
         // Compare after releasing the lock, including placement and Z order.
         self.refresh_until = None;
@@ -427,6 +431,9 @@ pub struct Desktop {
     pub(crate) badges: badges::Badges,
     pub(crate) file_hover: crate::input::FileHover,
     closed_launchers: Vec<isize>,
+    opened_launchers: Vec<isize>,
+    opened_at: Option<Instant>,
+    pub(crate) pending_launch: Option<(String, Instant)>,
     pub(crate) hidden_icons: glass_platform::guardian::tray::HiddenIcons,
     pub(crate) tray_hint_dismissed: bool,
     pub(crate) tray_motion: Option<f32>,
@@ -622,6 +629,9 @@ impl Desktop {
             badges: Default::default(),
             file_hover: Default::default(),
             closed_launchers: Vec::new(),
+            opened_launchers: Vec::new(),
+            opened_at: None,
+            pending_launch: None,
             hidden_icons: Default::default(),
             tray_hint_dismissed: false,
             tray_motion: None,
@@ -727,7 +737,9 @@ impl Desktop {
         } else {
             self.home.notify_from(title, text);
         }
-        self.hidden = false;
+        if !self.should_hide_bar(self.display) {
+            self.hidden = false;
+        }
         self.last_seen = Instant::now();
         if self.cfg.enabled("inPill") && self.needs_pill("pill") {
             self.toast = Some((
@@ -997,11 +1009,15 @@ impl Desktop {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        let has_snapshot = self.observer.has_snapshot;
         if self.pressed.is_none()
             && self.menu.is_none()
             && let Some(windows) = self.observer.take_window_changes(&self.windows)
         {
             self.find_closed_launchers(&windows);
+            if has_snapshot {
+                self.find_opened_launchers(&windows);
+            }
             if self.panel == "switch" {
                 panels::switcher::replace_windows(self, windows);
             } else {
@@ -1269,6 +1285,56 @@ enum Surface {
 }
 
 impl Desktop {
+    // Compare before grouping and display filtering. Moving or restoring a
+    // window can create a visual without launching another app.
+    fn find_opened_launchers(&mut self, next: &[Window]) {
+        self.opened_launchers.clear();
+        self.opened_at = None;
+        if !self.cfg.enabled("animate") || self.reduced_motion {
+            return;
+        }
+        let separate = self.cfg.enabled("separateWindows");
+        let now = Instant::now();
+        if self
+            .pending_launch
+            .as_ref()
+            .is_some_and(|(_, t)| now.duration_since(*t) > Duration::from_secs(5))
+        {
+            self.pending_launch = None;
+        }
+        for win in next {
+            if self.windows.iter().any(|w| w.id == win.id) {
+                continue;
+            }
+            if self
+                .pending_launch
+                .as_ref()
+                .is_some_and(|(name, _)| win.matches_app(name))
+            {
+                self.pending_launch = None;
+                continue;
+            }
+            if !separate
+                && win
+                    .icon_name()
+                    .is_some_and(|name| self.windows.iter().any(|w| w.matches_app(name)))
+            {
+                continue;
+            }
+            self.opened_launchers.push(win.id);
+        }
+        if !self.opened_launchers.is_empty() {
+            self.opened_at = Some(now);
+        }
+    }
+
+    pub(crate) fn newly_opened(&self, id: isize) -> bool {
+        self.opened_launchers.contains(&id)
+            && self
+                .opened_at
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(300))
+    }
+
     fn find_closed_launchers(&mut self, next: &[Window]) {
         self.closed_launchers.clear();
         if self
@@ -1349,11 +1415,14 @@ impl Desktop {
         } else {
             self.hidden
         };
+        let frosted = bar::themes::frosted_header(self);
+        let split = bar::themes::split(self.cfg.text("theme")) || frosted;
+        let menu_only = hidden && split && self.cfg.display_hide(self.display) != "Never";
         let show_bar = surface == Surface::Game
             || (enabled
                 && (surface == Surface::Companion || !editing)
                 && !v.fullscreen_client
-                && !hidden
+                && (!hidden || menu_only)
                 && self.replay_at.is_none());
         if surface == Surface::Active && !editing {
             self.samples.prepare(&self.cfg);
@@ -1364,13 +1433,25 @@ impl Desktop {
             self.widgets
                 .set_viewport(Rect::new(0., 0., v.width, v.height));
         }
-        let measure =
-            show_bar || (enabled && widgets && self.widgets.needs_viewport(v.width, v.height));
+        let measure = show_bar
+            || (enabled && (split || widgets && self.widgets.needs_viewport(v.width, v.height)));
+        // Keep the reservation independent of animation, popup and hover state.
+        if self.overlay && enabled && !split && self.cfg.display_hide(self.display) != "Never" {
+            v.work_area = Some(Default::default());
+        }
         let frame = if measure {
-            let frame = bar::measure(self, v, &self.pins, &self.windows);
+            let mut frame = bar::measure(self, v, &self.pins, &self.windows);
+            if self.overlay && enabled {
+                v.work_area = frame.work_area(self, v);
+            }
             self.cfg.record_overflow(self.display, frame.overflow);
             if widgets {
                 self.widgets.set_viewport(frame.widget_viewport(v));
+            }
+            if menu_only && surface != Surface::Game {
+                frame
+                    .rects
+                    .retain(|(name, _)| bar::themes::upper(frosted, name));
             }
             Some(frame)
         } else {
@@ -1611,6 +1692,7 @@ impl Desktop {
     pub fn top(&self) -> bool {
         self.cfg.display_position(self.display) == "Top"
             || bar::themes::split(self.cfg.display_theme(self.display))
+            || bar::themes::frosted_header(self)
     }
 
     pub fn suppressed(&self, id: &str) -> bool {
@@ -1762,6 +1844,303 @@ mod observation_tests {
     }
 
     #[test]
+    #[ignore = "synthetic desktop and pointer with offline Windows text metrics"]
+    fn trial_dock_reveals_without_moving_maximised_windows() {
+        use glass_platform::{Display, Host};
+        for theme in ["Mac", "Drive", "Clean", "Minimalist", "Linux"] {
+            let mut d = Desktop::new();
+            d.cfg = Settings::default();
+            d.cfg.set_text("theme", theme);
+            d.overlay = true;
+            d.open("");
+            d.bind_display(Some(Display {
+                id: 1,
+                primary: true,
+            }));
+            for (w, h) in [(1920., 1080.), (2560., 1440.), (1280., 720.)] {
+                let draw = |d: &mut Desktop| {
+                    let mut v = View::new(w, h, d.pointer, true);
+                    v.reserved = (0., 48.);
+                    d.draw(&mut v);
+                    v
+                };
+                let first = draw(&mut d);
+                let area = first.work_area.expect("requested area");
+                assert_eq!(area.bottom, 0., "{theme}");
+                if matches!(theme, "Mac" | "Linux") {
+                    let shelf = first
+                        .layers
+                        .iter()
+                        .find(|l| l.key == "theme-shelf")
+                        .unwrap();
+                    assert_eq!(area.top, shelf.bounds.height, "{theme}");
+                    assert!(shelf.wave.is_none());
+                } else {
+                    assert_eq!(area.top, 0.);
+                }
+                if theme == "Linux" {
+                    let rail = d.panel_rect("apps").unwrap();
+                    assert!(rail.x >= 8. && area.left >= rail.x + rail.width && rail.y > area.top);
+                    assert_eq!(2. * rail.y + rail.height, h);
+                    assert!(rail.height < h - 2. * area.top);
+                    d.samples.command("open");
+                    assert_eq!(draw(&mut d).work_area, Some(area));
+                    let extended = d.panel_rect("apps").unwrap();
+                    assert!(extended.height > rail.height && extended.y > area.top);
+                    assert_eq!(2. * extended.y + extended.height, h);
+                    d.samples.command("clear");
+                    continue;
+                }
+                assert!(d.hidden && d.panel_rect("apps").is_none(), "{theme}");
+                d.input(Event::Move(w / 2., 1.));
+                assert!(d.hidden);
+                d.input(Event::Move(w / 2., h - 1.));
+                let visible = draw(&mut d);
+                assert_eq!(visible.work_area, Some(area));
+                let dock = d.panel_rect("apps").unwrap();
+                let wave = visible.layers.iter().find_map(|l| l.wave).unwrap();
+                assert!(wave.travel.unwrap() >= h - dock.y);
+                assert_eq!(wave.frame(true, 1.), (0., 0., 1., 1.));
+                assert_eq!(wave.frame(false, 1.).1, wave.travel.unwrap());
+                for layer in &visible.layers {
+                    if layer.key.starts_with("launcher:") || layer.key == "bar:apps" {
+                        assert!(layer.wave == Some(wave), "{theme} {}", layer.key);
+                    }
+                }
+                if theme == "Minimalist" {
+                    assert!(
+                        visible
+                            .layers
+                            .iter()
+                            .any(|l| l.key == "theme-shelf" && l.wave == Some(wave))
+                    );
+                    assert!(d.cfg.opacity("bar") >= 90);
+                }
+                d.input(Event::Move(w / 2., h / 2.));
+                d.last_seen = Instant::now() - Duration::from_secs(1);
+                d.check_deadlines();
+                assert!(d.hidden, "{theme}");
+                assert_eq!(draw(&mut d).work_area, Some(area));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic Start catalogue and native offscreen paint"]
+    fn render_start_and_theme_modes() {
+        use glass_platform::{Display, Host};
+        let mut items = Vec::new();
+        for (i, (theme, mode)) in [
+            ("Frosted", "Light"),
+            ("Frosted", "Dark"),
+            ("Metro", "Light"),
+            ("Metro", "Dark"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut d = Desktop::new();
+            d.overlay = false;
+            d.cfg = Settings::default();
+            d.cfg.set_text("theme", theme);
+            d.cfg.set_text("themeMode", mode);
+            d.cfg.set_text("name", "Alex");
+            if d.cfg.enabled("showTools") {
+                d.cfg.toggle("showTools");
+            }
+            d.samples.command("open");
+            let names: Vec<String> = [
+                "Paint",
+                "Photos",
+                "Calculator",
+                "Calendar",
+                "Files",
+                "Store",
+                "Music",
+                "Terminal",
+                "Settings",
+                "Clock",
+                "Browser",
+                "Mail",
+                "Editor",
+                "Weather",
+                "Notes",
+                "Search",
+                "Maps",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            d.pins.start = names[..8].to_vec();
+            d.pins.recent = names[8..].to_vec();
+            d.set_apps(names);
+            d.stats.disk = Some((32 << 30, 128 << 30));
+            d.open("");
+            d.bind_display(Some(Display {
+                id: 1,
+                primary: true,
+            }));
+            let draw = |d: &mut Desktop| {
+                let mut v = View::new(1600., 960., (-1., -1.), true);
+                v.system_light = mode == "Dark";
+                d.draw(&mut v);
+                v
+            };
+            let hidden = draw(&mut d);
+            let header = theme == "Frosted" && mode == "Light";
+            assert_eq!(d.light_mode, mode == "Light");
+            assert_eq!(hidden.layers.iter().any(|l| l.key == "menu-strip"), header);
+            assert!(d.panel_rect("apps").is_none());
+            d.input(Event::Move(800., 959.));
+            let visible = draw(&mut d);
+            assert!(d.panel_rect("apps").unwrap().height >= 68.);
+            assert_eq!(
+                d.actions.iter().any(|h| h.action == "dockSearch"),
+                theme == "Frosted"
+            );
+            d.open("start");
+            let view = draw(&mut d);
+            let panel = d.panel_bounds.unwrap();
+            let target = |name: &str| {
+                d.actions
+                    .iter()
+                    .skip(d.focus_base)
+                    .find(|h| h.action == name)
+                    .unwrap_or_else(|| panic!("missing {name} in {theme}"))
+                    .rect
+            };
+            for action in [
+                "startAll",
+                "calendar",
+                "startTasks",
+                "player",
+                "widget:disk",
+                "widget:weather",
+                "power",
+                "startPin:7",
+                "launch:16",
+            ] {
+                let r = target(action);
+                assert!(
+                    r.x >= panel.x
+                        && r.y >= panel.y
+                        && r.x + r.width <= panel.x + panel.width + 0.1
+                        && r.y + r.height <= panel.y + panel.height + 0.1,
+                    "{action} {r:?} {panel:?}"
+                );
+            }
+            assert_eq!(target("query").y > target("startPin:0").y, theme == "Metro");
+            let offset_x = (i % 2) as f32 * 800.;
+            let offset_y = (i / 2) as f32 * 1050.;
+            for layer in view.layers.into_iter().filter(|l| l.key == "panel:start") {
+                for mut item in layer.items {
+                    let dx = offset_x + 80.;
+                    let dy = offset_y + 8.;
+                    item.rect.x += dx;
+                    item.rect.y += dy;
+                    if let Some(c) = &mut item.clip {
+                        c.x += dx;
+                        c.y += dy;
+                    }
+                    items.push(item);
+                }
+            }
+            {
+                for layer in visible.layers.into_iter().skip(visible.desktop_layers) {
+                    if layer.key.starts_with("sample") {
+                        continue;
+                    }
+                    let dx = layer.bounds.x;
+                    let dy = layer.bounds.y
+                        + offset_y
+                        + if layer.bounds.y < 80. {
+                            746.
+                        } else {
+                            -55. + (i % 2) as f32 * 104.
+                        };
+                    for mut item in layer.items {
+                        item.rect.x += dx;
+                        item.rect.y += dy;
+                        if let Some(c) = &mut item.clip {
+                            c.x += dx;
+                            c.y += dy;
+                        }
+                        items.push(item);
+                    }
+                }
+            }
+            d.command("startAll");
+            assert!(d.scroll > 0.);
+            draw(&mut d);
+            assert!(d.actions.iter().any(|h| h.action == "launch:0"));
+            d.command("startTasks");
+            assert_eq!(d.panel, "home");
+        }
+        let pixels = glass_platform::render_fixture(&items, 1600, 2100).unwrap();
+        assert_eq!(pixels.len(), 1600 * 2100 * 4);
+        if let Some(path) = std::env::var_os("GLASS_THEME_FIXTURES") {
+            std::fs::write(
+                std::path::Path::new(&path).join("start-themes.bgra"),
+                pixels,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "offline native bar raster, no windows"]
+    fn render_theme_shelves() {
+        let mut items = Vec::new();
+        for (index, theme) in ["Mac", "Drive", "Clean", "Minimalist", "Linux"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut d = Desktop::new();
+            d.cfg = Settings::default();
+            d.cfg.set_text("theme", theme);
+            d.overlay = true;
+            d.open("");
+            d.hidden = false;
+            if d.cfg.enabled("showTools") {
+                d.cfg.toggle("showTools");
+            }
+            d.samples.command("open");
+            let mut v = View::new(1600., 800., (-1., -1.), false);
+            d.draw(&mut v);
+            for layer in v.layers.into_iter().skip(v.desktop_layers) {
+                let mut x = layer.bounds.x;
+                let mut y = layer.bounds.y;
+                if layer.key.starts_with("sample") {
+                    continue;
+                }
+                if y > 650. {
+                    y += index as f32 * 90. - 710.;
+                } else if y < 85. {
+                    y += if theme == "Linux" { 440. } else { 370. };
+                } else if theme == "Linux" {
+                    x += 1600.;
+                } else {
+                    continue;
+                }
+                for mut item in layer.items {
+                    item.rect.x += x;
+                    item.rect.y += y;
+                    if let Some(c) = &mut item.clip {
+                        c.x += x;
+                        c.y += y;
+                    }
+                    items.push(item);
+                }
+            }
+        }
+        let pixels = glass_platform::render_fixture(&items, 1700, 800).unwrap();
+        assert_eq!(pixels.len(), 1700 * 800 * 4);
+        if let Some(path) = std::env::var_os("GLASS_THEME_FIXTURES") {
+            std::fs::write(std::path::Path::new(&path).join("shelves.bgra"), pixels).unwrap();
+        }
+    }
+
+    #[test]
     #[ignore = "offscreen native layout on two synthetic displays"]
     fn trial_each_display_uses_its_own_theme_edge_and_reveal_region() {
         use glass_platform::{Display, Host, Monitor};
@@ -1810,7 +2189,9 @@ mod observation_tests {
         assert!(!edge.contains((1920., 1080.), (900., 1079.), 5.));
         let mut hidden = view();
         d.draw_companion(&mut hidden, secondary.display);
-        assert!(hidden.hits.is_empty());
+        assert!(hidden.layers.iter().any(|l| l.key == "menu-strip"));
+        assert!(!hidden.layers.iter().any(|l| l.key == "bar:apps"));
+        assert!(!hidden.hits.iter().any(|h| h.action == "start"));
         d.cfg
             .set_text(&format!("screen.{}.bar", primary.key), "Off");
         assert!(!d.cfg.display_bar(main));
@@ -1885,6 +2266,8 @@ mod observation_tests {
             "Drive",
             "Clean",
             "Modern",
+            "Frosted",
+            "Metro",
         ] {
             for edge in ["Left", "Right", "Top", "Bottom"] {
                 let mut d = Desktop::new();
@@ -2197,6 +2580,37 @@ mod observation_tests {
 
     #[test]
     #[ignore = "offscreen application with synthetic window identities"]
+    fn trial_launch_animation_ignores_reorders_and_already_bounced_pins() {
+        let mut d = Desktop::new();
+        d.cfg = Settings::default();
+        let window = |id, app: &str| {
+            let mut w = Window::fixture();
+            w.id = id;
+            w.app = app.to_owned();
+            w
+        };
+        d.windows = vec![window(1, "Browser"), window(2, "Files")];
+        d.pending_launch = Some(("Music".into(), Instant::now()));
+        let next = [
+            window(2, "Files"),
+            window(1, "Browser"),
+            window(3, "Music"),
+            window(4, "browser"),
+            window(5, "Editor"),
+        ];
+        d.find_opened_launchers(&next);
+        assert_eq!(d.opened_launchers, [5]);
+        assert!(d.newly_opened(5));
+        d.cfg.toggle("separateWindows");
+        d.find_opened_launchers(&next);
+        assert_eq!(d.opened_launchers, [3, 4, 5]);
+        d.windows = next.to_vec();
+        d.find_opened_launchers(&next);
+        assert!(d.opened_launchers.is_empty());
+    }
+
+    #[test]
+    #[ignore = "offscreen application with synthetic window identities"]
     fn trial_close_animation_tracks_only_the_last_unpinned_window() {
         let mut d = Desktop::new();
         let template = Window::fixture();
@@ -2477,6 +2891,7 @@ mod observation_tests {
         let now = Instant::now();
         let mut observer = Observer {
             ask: sync_channel(1).0,
+            has_snapshot: false,
             refresh_until: Some(now + Duration::from_millis(200)),
             observations: Arc::default(),
             catalog: None,
