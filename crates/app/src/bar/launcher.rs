@@ -307,12 +307,17 @@ fn draw_status(
         } else {
             count.to_string()
         };
-        let height = (icon.height * 0.54).clamp(11. * scale, 16. * scale);
-        let width = (height * (0.58 + 0.44 * label.len() as f32)).min(icon.width + 2. * scale);
-        let badge = icon.at(icon.width - width + 2. * scale, -2. * scale, width, height);
+        // The compositor crops each launcher to its icon, including the outer rim.
+        let face = icon.inset(scale);
+        let height = (icon.height * 0.54)
+            .clamp(11. * scale, 16. * scale)
+            .min(face.height);
+        let width = (height * (0.58 + 0.44 * label.len() as f32)).min(face.width);
+        let badge = face.at(face.width - width, 0., width, height);
+        let font = (height * 0.69).min(width / (0.7 * label.len() as f32));
         v.rect(badge.inset(-scale), height / 2. + scale, v.base, 1.);
         v.rect(badge, height / 2., accent, 1.);
-        v.center(badge, label, height * 0.69, ink, true);
+        v.center(badge, label, font, ink, true);
     }
 }
 
@@ -415,6 +420,42 @@ fn draw_marker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn badges_fit_the_actual_launcher_texture() {
+        use glass_platform::guardian::tray::TaskButtonStatus;
+        use glass_ui::view::Paint;
+        for (count, label) in [(4, "4"), (12, "12"), (123, "99+")] {
+            for size in [16., 26., 44.] {
+                for scale in [0.8, 1., 1.5] {
+                    let mut v = View::new(128., 128., (-1., -1.), false);
+                    let icon = Rect::new(12., 12., size * scale, size * scale);
+                    v.layer("launcher:test", icon);
+                    let status = TaskButtonStatus {
+                        window_id: 1,
+                        identity: 1,
+                        badge: Some(count),
+                        progress: None,
+                    };
+                    draw_status(&mut v, icon, scale, &status);
+                    let items = &v.layers[0].items;
+                    assert!(
+                        matches!(&items.last().unwrap().paint, Paint::Text { value, .. } if value == label)
+                    );
+                    for item in items {
+                        let r = item.rect;
+                        assert!(
+                            r.x >= -0.001
+                                && r.y >= -0.001
+                                && r.x + r.width <= icon.width + 0.001
+                                && r.y + r.height <= icon.height + 0.001,
+                            "{r:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn app_indicators_scale_with_the_icon_without_taking_input() {

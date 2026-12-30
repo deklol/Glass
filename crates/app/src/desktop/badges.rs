@@ -103,6 +103,48 @@ impl Badges {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "offscreen pinned launcher with synthetic taskbar notifications"]
+    fn pinned_launcher_updates_and_clears_the_same_badge() {
+        use crate::desktop::{Application, Desktop, Settings, View};
+        use glass_ui::view::Paint;
+        let mut d = Desktop::new();
+        d.cfg = Settings::default();
+        d.overlay = true;
+        let w = Window::fixture();
+        d.windows = vec![w.clone()];
+        d.pins.bar = vec![w.app.clone()];
+        d.pins.hidden.clear();
+        let results = Results::default();
+        let key = format!("launcher:{}", w.id);
+        for count in [Some(4), Some(19), None] {
+            let rows = count
+                .map(|n| TaskButtonStatus {
+                    window_id: w.id,
+                    identity: w.preview_identity(),
+                    badge: Some(n),
+                    progress: None,
+                })
+                .into_iter()
+                .collect();
+            let now = Instant::now();
+            *results.0.lock().unwrap() = Some((now, rows));
+            assert!(d.badges.poll(true, &results, now));
+            let mut v = View::new(1920., 1080., d.pointer, true);
+            d.draw(&mut v);
+            let layer = v.layers.iter().find(|l| l.key == key).unwrap();
+            let numbers: Vec<_> = layer
+                .items
+                .iter()
+                .filter_map(|item| match &item.paint {
+                    Paint::Text { value, .. } => value.parse::<u32>().ok(),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(numbers, count.as_slice());
+        }
+    }
+
+    #[test]
     fn badges_expire_on_stalls_and_ignore_reused_handles() {
         let w = Window::fixture();
         let now = Instant::now();

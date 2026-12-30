@@ -17,8 +17,8 @@ use windows::{
                 AutomationElementMode_None, CUIAutomation8, IUIAutomation2, IUIAutomationElement,
                 IUIAutomationRangeValuePattern, TreeScope_Descendants, TreeScope_Subtree,
                 UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
-                UIA_ControlTypePropertyId, UIA_ItemStatusPropertyId, UIA_NamePropertyId,
-                UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId,
+                UIA_ControlTypePropertyId, UIA_HelpTextPropertyId, UIA_ItemStatusPropertyId,
+                UIA_NamePropertyId, UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId,
                 UIA_RangeValueMaximumPropertyId, UIA_RangeValueMinimumPropertyId,
                 UIA_RangeValuePatternId, UIA_RangeValueValuePropertyId,
             },
@@ -68,11 +68,16 @@ fn snapshot(windows: &[AppWindow]) -> Result<Vec<TaskButtonStatus>> {
             UIA_ClassNamePropertyId,
             &VARIANT::from("Taskbar.TaskListButton"),
         )?;
+        let peer = ui.CreatePropertyCondition(
+            UIA_ClassNamePropertyId,
+            &VARIANT::from("Taskbar.TaskListButtonAutomationPeer"),
+        )?;
+        let classes = ui.CreateOrCondition(&class, &peer)?;
         let button = ui.CreatePropertyCondition(
             UIA_ControlTypePropertyId,
             &VARIANT::from(UIA_ButtonControlTypeId.0),
         )?;
-        let selector = ui.CreateAndCondition(&class, &button)?;
+        let selector = ui.CreateAndCondition(&classes, &button)?;
         let cache = ui.CreateCacheRequest()?;
         cache.SetAutomationElementMode(AutomationElementMode_None)?;
         cache.SetTreeScope(TreeScope_Subtree)?;
@@ -85,6 +90,7 @@ fn snapshot(windows: &[AppWindow]) -> Result<Vec<TaskButtonStatus>> {
             UIA_AutomationIdPropertyId,
             UIA_ControlTypePropertyId,
             UIA_ItemStatusPropertyId,
+            UIA_HelpTextPropertyId,
             UIA_RangeValueValuePropertyId,
             UIA_RangeValueMinimumPropertyId,
             UIA_RangeValueMaximumPropertyId,
@@ -177,6 +183,13 @@ fn read_button(
         if let Some(status) = text(button.CachedItemStatus()) {
             signals.read(&status);
         }
+        // Some Explorer versions put the badge only in the button's help text.
+        // Accept a whole notification phrase, never a numeric tooltip or title.
+        if let Some(help) = text(button.CachedHelpText())
+            && let Some(n) = notification_count(&help)
+        {
+            signals.badge.add(n);
+        }
         let mut remaining = 48;
         signals.children(button, pid, 0, &mut remaining);
         let (badge, progress) = (signals.badge.value(), signals.progress.value());
@@ -216,7 +229,11 @@ fn match_window<'a>(
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(label))
             && matches!(
                 &name[label.len()..],
-                "" | ", 1 running window" | ", 1 window" | " - 1 running window" | " - 1 window"
+                "" | ", 1 running window"
+                    | ", 1 window"
+                    | " - 1 running window"
+                    | " - 1 window"
+                    | " - 1 running window pinned"
             )
     });
     let first = matches.next()?;
@@ -270,6 +287,26 @@ fn percent(min: f64, max: f64, value: f64) -> Option<u8> {
     Some(((value - min) / span * 100.).round() as u8)
 }
 
+fn notification_count(field: &str) -> Option<u32> {
+    let (number, description) = field.trim().split_once(' ')?;
+    let n = count(number)?;
+    matches!(
+        description.to_ascii_lowercase().as_str(),
+        "notification"
+            | "notifications"
+            | "new notification"
+            | "new notifications"
+            | "unread"
+            | "unread message"
+            | "unread messages"
+            | "unread notification"
+            | "unread notifications"
+            | "new message"
+            | "new messages"
+    )
+    .then_some(n)
+}
+
 impl Indicators {
     fn read(&mut self, status: &str) {
         // Splitting on every comma would turn “1,024” into a badge of 24.
@@ -287,23 +324,7 @@ impl Indicators {
                 && n <= 100
             {
                 self.progress.add(n);
-            } else if let Some((number, description)) = field.split_once(' ')
-                && matches!(
-                    description,
-                    "notification"
-                        | "notifications"
-                        | "new notification"
-                        | "new notifications"
-                        | "unread"
-                        | "unread message"
-                        | "unread messages"
-                        | "unread notification"
-                        | "unread notifications"
-                        | "new message"
-                        | "new messages"
-                )
-                && let Some(n) = count(number)
-            {
+            } else if let Some(n) = notification_count(&field) {
                 self.badge.add(n);
             }
         }
@@ -384,6 +405,61 @@ impl Indicators {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "reads the current Windows taskbar, requires a known app and count"]
+    fn live_taskbar_badge() {
+        let label = std::env::var("GLASS_TEST_BADGE_APP").unwrap();
+        let expected: u32 = std::env::var("GLASS_TEST_BADGE_COUNT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut tasks = crate::sources::TaskList::default();
+        let windows = tasks.windows();
+        let matching: Vec<_> = windows.iter().filter(|w| w.matches_app(&label)).collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "expected a single running test app window"
+        );
+        let rows = task_button_statuses(&windows);
+        let row = rows.iter().find(|s| s.window_id == matching[0].id);
+        assert_eq!(row.and_then(|s| s.badge), Some(expected));
+    }
+
+    #[test]
+    fn pinned_button_routes_to_its_unique_application() {
+        let one = AppWindow::fixture();
+        let name = "Player - 1 running window pinned";
+        let app = std::slice::from_ref(&one);
+        assert_eq!(match_window(app, name, None), Some(&one));
+        assert_eq!(match_window(app, "Player pinned", None), None);
+        assert_eq!(
+            match_window(app, "Player - 2 running windows pinned", None),
+            None
+        );
+        assert_eq!(match_window(app, name, Some(9999)), None);
+        assert_eq!(match_window(&[one.clone(), one], name, None), None);
+    }
+
+    #[test]
+    fn taskbar_help_requires_an_explicit_notification_count() {
+        assert_eq!(notification_count("4 notifications"), Some(4));
+        assert_eq!(notification_count(" 1 Notification "), Some(1));
+        assert_eq!(notification_count("123 unread messages"), Some(123));
+        for help in [
+            "",
+            "4",
+            "4%",
+            "4 running windows",
+            "0 notifications",
+            "1,024 notifications",
+            "Book, 4 notifications",
+            "4 notifications.txt",
+        ] {
+            assert_eq!(notification_count(help), None);
+        }
+    }
 
     #[test]
     fn only_explicit_status_or_semantic_badges_supply_counts() {

@@ -1,4 +1,13 @@
-# Glass 0.1.40 release checklist
+# Glass 0.1.41 release checklist
+
+**Private test build.** Taskbar badges now read explicit notification counts from Explorer help text and match pinned app labels. The reader ignores ambiguous windows and conflicting counts. Apps must expose a supported numeric indicator to Windows.
+
+- [x] Reproduce a missing badge with the previous reader. Confirm that the repaired reader returns one matching count across two hidden Explorer bars, including after app discovery.
+- [x] Pass formatting, strict Clippy, both optimized builds, 862 standard tests and 41 offscreen checks. Verify badge updates and removal on a pinned launcher. Inspect numeric badges at three icon sizes.
+- [x] Check the signed update (2,855,067 bytes), standalone installer (3,059,992 bytes) and portable ZIP (2,542,705 bytes). Verify setup, recovery and simulated updates, including rejection of modified packages.
+- [ ] Verify badges on the installed 0.1.41 desktop as counts change. Test more app providers and Windows languages.
+
+## Previous release 0.1.40
 
 **Private test build.** The clock’s Home panel has a compact media player, a Focus switch, labelled Stash actions and a shorter calendar when there are no events. Windows work area handling is unchanged.
 
