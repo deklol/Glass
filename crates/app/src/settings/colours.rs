@@ -53,7 +53,7 @@ fn palette(name: &str, light: bool, theme: &str) -> (u32, u32, EffectColours) {
     {
         let (surface, accent) = match (theme, light) {
             ("Frosted", false) => (0x161825, 0xabc9ff),
-            ("Metro", false) => (0x102e48, 0x72caff),
+            ("Metro", false) => (0x10486a, 0x56c9ff),
             _ => (d.surface, d.accent),
         };
         return (surface, accent, EffectColours::default());

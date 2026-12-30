@@ -780,7 +780,9 @@ pub(crate) fn draw(d: &Desktop, v: &mut View, mut frame: Frame<'_>) -> usize {
         let cfg = &d.cfg;
         if name == "menubar" {
             v.layer("menu-strip", r);
-            if !shared {
+            if frame.frosted {
+                v.seamless_glass(r, 0., cfg.opacity("bar") as f32 / 100., 0.);
+            } else if !shared {
                 v.glass(r, 0., cfg.opacity("bar") as f32 / 100., 0.);
             }
             themes::menu(d, v, r);

@@ -330,13 +330,12 @@ impl Settings {
     }
 
     pub fn enabled(&self, key: &str) -> bool {
-        if matches!(key, "mono" | "floating" | "reserve" | "stripEnabled")
+        if matches!(key, "mono" | "reserve" | "stripEnabled")
             && self.value(key).is_none()
             && let Some(theme) = themes::design(self.text("theme"))
         {
             return match key {
                 "mono" => theme.name == "Minimalist",
-                "floating" => true,
                 _ => false,
             };
         }

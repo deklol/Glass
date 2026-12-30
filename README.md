@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.44 · Windows 11 x64 · Rust · MIT licence" />
+  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.45 · Windows 11 x64 · Rust · MIT licence" />
 </p>
 
 <p align="center">
@@ -91,7 +91,9 @@ Start in **Settings → Appearance**. Choose **Dark** or **Light**, follow Windo
 
 Choose **Settings → Bar → Screen edge** to move the launcher. Side rails keep icons upright. On Mac, Drive, Clean, Minimalist, Frosted and Metro, bottom docks slide into view when you move to the edge. Set **Hide the taskbar** to **Never** to keep one visible. Individual display settings take priority.
 
-While Glass hides the Windows taskbar, its supervisor adjusts the space available to maximised windows on each screen. This gives a fixed top menu its own space and lets windows reach the bottom behind a hidden dock. On exit, the supervisor restores the previous work area if it still matches the one Glass set.
+Glass registers fixed top and side bars with Windows so maximised apps can use the space beside them. Where the hidden Explorer taskbar accounts for the bottom gap, Glass requests that space back for the session. On exit it releases its bars and restores work areas it still owns.
+
+Pill panels open separately by default, leaving their buttons in place. Search Settings for **Open pill panels separately** to change this on layouts that support attached panels. Metro and Frosted use a continuous tinted surface without a white outer border.
 
 Standard and large **Start** menus put pinned apps, recent apps and cards above a solid account and power strip. Search settings for **Show Start cards** to hide the cards. Apps opened outside Glass get the same launch bounce as an icon click. Reduced motion turns it off.
 
@@ -156,7 +158,7 @@ For external readings, a helper you control writes up to 1 KiB of JSON to a pair
 
 ## Install or update
 
-[**Download Glass 0.1.44 for Windows 11 x64**](https://github.com/deklol/Glass/releases/tag/downloads-v0.1.44) · Private test builds
+[**Download Glass 0.1.45 for Windows 11 x64**](https://github.com/deklol/Glass/releases/tag/downloads-v0.1.45) · Private test builds
 
 - **Installer** adds Glass to your Start menu, offers sign-in startup and supports in-app updates.
 - **Portable** runs the desktop bar without installation. Exit any running Glass first. Extract the ZIP into a writable local folder and open **Glass-Portable.exe**. Keep the **Data** folder private. [Portable guide](packaging/Portable.txt)
@@ -182,17 +184,17 @@ Removal retains recovery copies and saved setup files. Unlink accounts before re
 
 ## File size and RAM
 
-The **0.1.44 Windows x64 installer** contains the compressed package, which includes the application. These sizes overlap.
+The **0.1.45 Windows x64 installer** contains the compressed package, which includes the application. These sizes overlap.
 
 | File | Size |
 | --- | ---: |
 | Download from Glass | **2.75 MiB** |
-| Standalone installer | 2.94 MiB |
+| Standalone installer | 2.95 MiB |
 | Signed Windows package | 2.68 MiB |
 | Portable download | 2.45 MiB |
-| Main executable, uncompressed | 5.79 MiB |
+| Main executable, uncompressed | 5.80 MiB |
 
-**How much RAM does the full desktop use?** We haven’t measured the complete 0.1.44 desktop yet. An isolated offscreen test of the 0.1.38 media pill reached **22.7 MiB** of sampled private working set and **66.7 MiB** of peak total working set. The total includes shareable pages. Neither figure predicts your desktop’s memory use.
+**How much RAM does the full desktop use?** We haven’t measured the complete 0.1.45 desktop yet. An isolated offscreen test of the 0.1.38 media pill reached **22.7 MiB** of sampled private working set and **66.7 MiB** of peak total working set. The total includes shareable pages. Neither figure predicts your desktop’s memory use.
 
 That test submitted 480 frames in four seconds at 125% scaling. Frame preparation took **0.493 ms at the 95th percentile**. Displayed frame rate, GPU usage and latency still need a live desktop test. [Test conditions and release checklist](docs/release-checklist.md)
 

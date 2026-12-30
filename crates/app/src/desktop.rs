@@ -1993,6 +1993,24 @@ mod observation_tests {
             assert!(d.panel_rect("apps").is_none());
             d.input(Event::Move(800., 959.));
             let visible = draw(&mut d);
+            for layer in &visible.layers {
+                if layer.key == "theme-shelf"
+                    || layer.key == "menu-strip"
+                    || layer.key.starts_with("bar:")
+                {
+                    assert!(
+                        !layer.items.iter().any(|item| {
+                            matches!(
+                                item.paint,
+                                glass_ui::view::Paint::Rim(..) | glass_ui::view::Paint::Outline(..)
+                            ) && item.rect.width >= layer.bounds.width - 1.
+                                && item.rect.height >= layer.bounds.height - 1.
+                        }),
+                        "{theme} {mode} {} has an outer rim",
+                        layer.key
+                    );
+                }
+            }
             assert!(d.panel_rect("apps").unwrap().height >= 68.);
             assert_eq!(
                 d.actions.iter().any(|h| h.action == "dockSearch"),
@@ -2137,6 +2155,82 @@ mod observation_tests {
         assert_eq!(pixels.len(), 1700 * 800 * 4);
         if let Some(path) = std::env::var_os("GLASS_THEME_FIXTURES") {
             std::fs::write(std::path::Path::new(&path).join("shelves.bgra"), pixels).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "offscreen native layout on two synthetic displays"]
+    fn trial_companion_stays_stable_across_windows_work_area_notifications() {
+        use glass_platform::{Display, Host};
+        for theme in [
+            "Dark",
+            "Light",
+            "System",
+            "Afterglow",
+            "Mac",
+            "Linux",
+            "Drive",
+            "Minimalist",
+            "Clean",
+            "Modern",
+            "Frosted",
+            "Metro",
+        ] {
+            let mut d = Desktop::new();
+            d.overlay = true;
+            d.cfg = Settings::default();
+            d.cfg.set_text("theme", theme);
+            if !d.cfg.enabled("both") {
+                d.cfg.toggle("both");
+            }
+            d.bind_display(Some(Display {
+                id: 1,
+                primary: true,
+            }));
+            d.open("");
+            let second = Display {
+                id: 2,
+                primary: false,
+            };
+            for fixed in [false, true] {
+                if fixed {
+                    d.cfg.set_text("hide", "Never");
+                }
+                let mut previous = None;
+                for i in 0..8 {
+                    let mut first = View::new(2560., 1440., (1280., 1439.), true);
+                    d.draw(&mut first);
+                    let mut v = View::new(1920., 1080., (-1., -1.), true);
+                    v.reserved = if i % 2 == 0 { (0., 48.) } else { (0., 0.) };
+                    if matches!(theme, "Dark" | "Light" | "Afterglow" | "System") {
+                        v.reserved = (0., 48.);
+                    }
+                    d.draw_companion(&mut v, second);
+                    let rects = v
+                        .layers
+                        .iter()
+                        .filter(|l| {
+                            l.key.starts_with("bar:")
+                                || l.key == "theme-shelf"
+                                || l.key == "menu-strip"
+                        })
+                        .map(|l| (l.key.clone(), l.bounds))
+                        .collect::<Vec<_>>();
+                    if fixed {
+                        assert!(
+                            rects.iter().any(|(key, _)| key == "bar:apps"),
+                            "{theme} has no visible launcher"
+                        );
+                    }
+                    if matches!(theme, "Mac" | "Linux") {
+                        let area = v.work_area.unwrap();
+                        assert!(area.top >= 32. && (fixed || area.bottom == 0.));
+                    }
+                    if let Some(prev) = previous.replace((v.work_area, rects)) {
+                        assert_eq!(previous.as_ref().unwrap(), &prev, "{theme} frame {i}");
+                    }
+                }
+            }
         }
     }
 

@@ -407,6 +407,7 @@ fn draw_marker(
         "Linux" if on => Some((3., h / scale - 9., 12.)),
         "Clean" if hover => Some((0., h / scale * 0.84, 12.)),
         "Modern" if on => Some((0., h / scale * 0.82, 9.)),
+        "Metro" if on => Some((6., (h / scale - 14.).min(w / scale - 6.), 10.)),
         "Drive" if hover => Some((0., w / scale, w / scale * 0.5)),
         _ => None,
     };
@@ -420,7 +421,12 @@ fn draw_marker(
             height * scale,
         );
         v.layer(format!("marker:highlight:{key}"), area);
-        let (color, opacity) = if active && theme == "Linux" {
+        let (color, opacity) = if theme == "Metro" {
+            (
+                if active { v.accent } else { 0xffffff },
+                if active { 0.28 } else { 0.16 },
+            )
+        } else if active && theme == "Linux" {
             (v.accent, 0.2)
         } else {
             (v.ink, 0.1)
@@ -447,6 +453,12 @@ fn draw_marker(
             if on { accent } else { v.dim },
         ),
         "Drive" => (12., 2., 6., accent),
+        "Metro" => (
+            if on { 18. } else { 6. },
+            3.,
+            5.,
+            if on { accent } else { v.dim },
+        ),
         _ => (
             if active && theme == "Afterglow" {
                 20.

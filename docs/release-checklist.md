@@ -1,4 +1,13 @@
-# Glass 0.1.44 release checklist
+# Glass 0.1.45 release checklist
+
+**Private test build.** Register fixed edges with Windows, stop repeated work-area writes and use separate pill popouts by default. Remove the doubled white edge on Metro and Frosted. Use a blue tile treatment on Metro.
+
+- [x] Formatting, strict Clippy, 867 standard tests and 47 additional offline checks. Simulate both screen sizes, default and fixed docks, altered Windows work areas, negative origins and all twelve themes.
+- [x] Inspect both modes of Metro and Frosted offscreen and check outer strokes and panel anchors. The catalogue uses synthetic icons.
+- [x] Verify the signed update (2,883,975 bytes), portable archive (2,570,884 bytes), installer (3,088,152 bytes) and simulated recovery.
+- [ ] Verify real Explorer registration and reflow, including maximised apps open before the theme changes. Watch monitor two with a stationary pointer, then test edge reveals, full-screen video, exit and recovery.
+
+## Previous release 0.1.44
 
 **Private test build.** Frosted and Metro support System, Light and Dark modes. Standard and large Start menus include cards, two columns and a solid footer. External launches share the taskbar bounce.
 

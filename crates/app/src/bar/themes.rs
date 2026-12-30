@@ -489,13 +489,10 @@ pub(super) fn shelf(d: &Desktop, v: &mut View) -> bool {
     if cfg.text("background") == "Wallpaper" {
         v.blur = None;
     }
-    v.glass(shelf, radius, opacity as f32 / 100., d.shadow());
+    material(v, shelf, theme, radius, opacity as f32 / 100., d.shadow());
     v.blur = blur;
     if theme == "Minimalist" {
         v.outline(shelf.inset(0.5), radius, v.ink, 0.14, 1.);
-    }
-    if matches!(theme, "Metro" | "Frosted") {
-        finish(v, shelf, theme, radius, opacity as f32 / 100.);
     }
     if drive && side {
         v.rect(
@@ -534,31 +531,21 @@ pub(super) fn shelf(d: &Desktop, v: &mut View) -> bool {
     true
 }
 
-fn finish(v: &mut View, r: Rect, theme: &str, radius: f32, opacity: f32) {
-    let frost = theme == "Frosted";
-    let amount = opacity.min(0.65);
-    v.gradient(
-        r,
-        radius,
-        if frost { 0xffffff } else { v.accent },
-        if frost { 0.15 } else { 0.2 } * amount,
-        0.,
-    );
-    v.outline(
-        r.inset(0.5),
-        radius,
-        0xffffff,
-        amount * if frost { 0.83 } else { 0.46 },
-        1.,
-    );
-    if frost && r.width > 2. * radius {
-        v.rect(
-            r.at(radius, 0.5, r.width - 2. * radius, 1.),
-            0.5,
-            0xffffff,
-            amount * 0.55,
-        );
-    }
+pub(crate) fn material(v: &mut View, r: Rect, theme: &str, radius: f32, opacity: f32, shadow: f32) {
+    let (tone, strength) = match theme {
+        "Frosted" => (
+            if v.light_surface() {
+                0xffffff
+            } else {
+                0xb7c8ef
+            },
+            0.11,
+        ),
+        "Metro" => (v.accent, 0.19),
+        _ => return v.glass(r, radius, opacity, shadow),
+    };
+    v.seamless_glass(r, radius, opacity, shadow);
+    v.gradient(r, radius, tone, strength * opacity, 0.);
 }
 
 pub(super) fn surface(d: &Desktop, v: &mut View, name: &str, r: Rect, radius: f32, shared: bool) {
@@ -595,14 +582,15 @@ pub(super) fn surface(d: &Desktop, v: &mut View, name: &str, r: Rect, radius: f3
             };
             v.rect(rule, 0., v.ink, 0.23);
         }
+        if theme == "Metro" && name == "apps" {
+            let inset = r.inset(5.);
+            v.rect(inset, (radius - 4.).max(2.), v.accent, 0.12 * opacity);
+        }
         if name != "apps" && v.over(r) {
             v.rect(r.inset(2.), radius.min(9.), v.ink, 0.09);
         }
     } else {
-        v.glass(r, radius, opacity, d.shadow());
-        if matches!(theme, "Frosted" | "Metro") {
-            finish(v, r, theme, radius, opacity);
-        }
+        material(v, r, theme, radius, opacity, d.shadow());
         if theme == "Clean" {
             v.outline(r.inset(0.5), radius, 0xffffff, 0.65, 1.);
         }

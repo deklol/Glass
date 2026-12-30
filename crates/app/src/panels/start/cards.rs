@@ -310,6 +310,16 @@ pub(super) fn draw(d: &Desktop, v: &mut View, body: Rect, list: &List) {
         (body.width - 24.) * 0.49
     };
     let left = body.at(0., -d.scroll, width, height(list.pinned.len()));
+    if d.cfg.text("theme") == "Metro" && width < body.width {
+        let rail = body.at(
+            width + 16.,
+            -d.scroll,
+            body.width - width - 16.,
+            left.height,
+        );
+        v.rect(rail, 12., v.accent, 0.08);
+        v.gradient(rail, 12., 0xffffff, 0.095, 0.);
+    }
     let title = if list.pinned.is_empty() {
         "Today"
     } else {

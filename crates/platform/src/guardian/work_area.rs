@@ -6,7 +6,14 @@ use windows::{
     Win32::{
         Foundation::{HANDLE, HWND, LPARAM, RECT, WPARAM},
         Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
-        UI::{HiDpi::*, WindowsAndMessaging::*},
+        UI::{
+            HiDpi::*,
+            Shell::{
+                ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
+                ABM_WINDOWPOSCHANGED, ABN_POSCHANGED, APPBARDATA, SHAppBarMessage,
+            },
+            WindowsAndMessaging::*,
+        },
     },
     core::{PCWSTR, w},
 };
@@ -180,7 +187,6 @@ struct Saved {
     monitor: RECT,
     original: RECT,
     applied: RECT,
-    active: bool,
 }
 
 impl Saved {
@@ -193,76 +199,366 @@ impl Saved {
     }
 }
 
+// The shaped overlay covers a whole monitor, so it cannot itself be an appbar.
+// A non-activating supervisor-owned window represents each fixed edge to Explorer.
+// Never register the bottom edge a second time over Explorer's hidden taskbar.
+const APPBAR_EVENT: u32 = WM_APP + 93;
+
+struct AppBar {
+    hwnd: HWND,
+    edge: u32,
+    width: i32,
+    bounds: RECT,
+}
+
+impl AppBar {
+    fn attach(monitor: RECT, edge: u32, width: i32) -> Option<Self> {
+        // SAFETY: Built-in class on the supervisor thread. Never visible, never takes input.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                None,
+                WS_POPUP | WS_DISABLED,
+                monitor.left,
+                monitor.top,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .ok()?;
+        let mut bar = Self {
+            hwnd,
+            edge,
+            width,
+            bounds: RECT::default(),
+        };
+        if bar.send(ABM_NEW, monitor).is_none() || !bar.position(monitor) {
+            return None;
+        }
+        Some(bar)
+    }
+
+    fn send(&self, message: u32, rc: RECT) -> Option<RECT> {
+        let mut data = APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            hWnd: self.hwnd,
+            uCallbackMessage: APPBAR_EVENT,
+            uEdge: self.edge,
+            rc,
+            ..Default::default()
+        };
+        // SAFETY: The shell copies a sized structure with our own window handle.
+        (unsafe { SHAppBarMessage(message, &mut data) } != 0).then_some(data.rc)
+    }
+
+    fn position(&mut self, monitor: RECT) -> bool {
+        let Some(desired) = edge_rect(monitor, self.edge, self.width) else {
+            return false;
+        };
+        let Some(query) = self.send(ABM_QUERYPOS, desired) else {
+            return false;
+        };
+        let Some(bounds) = edge_rect(query, self.edge, self.width) else {
+            return false;
+        };
+        if bounds == self.bounds {
+            return true;
+        }
+        if bounds.left < monitor.left
+            || bounds.top < monitor.top
+            || bounds.right > monitor.right
+            || bounds.bottom > monitor.bottom
+        {
+            return false;
+        }
+        let Some(r) = self.send(ABM_SETPOS, bounds) else {
+            return false;
+        };
+        // SAFETY: Only position our reservation proxy and never activate it.
+        if unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            )
+        }
+        .is_err()
+        {
+            return false;
+        }
+        self.bounds = r;
+        self.send(ABM_WINDOWPOSCHANGED, r);
+        true
+    }
+
+    fn refresh(&mut self, monitor: RECT) {
+        let mut msg = MSG::default();
+        let mut changed = false;
+        // SAFETY: Filter to our callback and this proxy. Leave the emergency shortcut alone.
+        while unsafe {
+            PeekMessageW(
+                &mut msg,
+                Some(self.hwnd),
+                APPBAR_EVENT,
+                APPBAR_EVENT,
+                PM_REMOVE,
+            )
+        }
+        .as_bool()
+        {
+            changed |= msg.wParam.0 == ABN_POSCHANGED as usize;
+        }
+        if changed && !self.position(monitor) {
+            crate::diagnostics::failure("guardian.appbar_position", self.edge.into());
+        }
+    }
+}
+
+impl Drop for AppBar {
+    fn drop(&mut self) {
+        self.send(ABM_REMOVE, self.bounds);
+        // SAFETY: The supervisor creates and owns this window, including on error paths.
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+fn edge_rect(mut rect: RECT, edge: u32, width: i32) -> Option<RECT> {
+    if width <= 0 {
+        return None;
+    }
+    match edge {
+        ABE_TOP => rect.bottom = rect.top.checked_add(width)?,
+        ABE_LEFT => rect.right = rect.left.checked_add(width)?,
+        ABE_RIGHT => rect.left = rect.right.checked_sub(width)?,
+        _ => return None,
+    }
+    (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Request {
+    id: isize,
+    monitor: RECT,
+    hwnd: HWND,
+    insets: Insets,
+    tray: Option<RECT>,
+}
+
+impl Request {
+    // Compare only geometry supplied by Glass. rcWork is an output, and may
+    // be changed independently by Explorer or a third-party desktop toolbar.
+    fn matches(&self, id: isize, monitor: RECT, hwnd: HWND, insets: Insets) -> bool {
+        self.id == id && self.monitor == monitor && self.hwnd == hwnd && self.insets == insets
+    }
+}
+
 #[derive(Default)]
-pub(super) struct Reservations(Vec<Saved>);
+pub(super) struct Reservations {
+    current: Vec<Request>,
+    next: Vec<Request>,
+    fixed: Vec<(isize, AppBar)>,
+    saved: Vec<Saved>,
+}
 
 impl Reservations {
     pub(super) fn restore(&mut self) -> bool {
-        self.0.retain(|s| !s.restore());
-        self.0.is_empty()
+        self.saved.retain(|s| !s.restore());
+        self.fixed.clear();
+        self.current.clear();
+        self.saved.is_empty()
     }
 
     pub(super) fn sync(&mut self, overlays: &[Window], bars: &[Window]) {
-        for entry in &mut self.0 {
-            entry.active = false;
-        }
+        self.next.clear();
         for &window in overlays {
             if !window.ready() {
                 continue;
             }
-            let Some(request) = read(window.hwnd, REQUEST) else {
+            let Some(insets) = read(window.hwnd, REQUEST) else {
                 continue;
             };
             let id = window.display();
             let Some(m) = info(id) else { continue };
-            let mut existing = self.0.iter_mut().find(|s| s.id == id && s.owns(&m));
-            let original = existing.as_ref().map_or(m.rcWork, |s| s.original);
+            if self.next.iter().any(|r| r.id == id) {
+                continue;
+            }
+            if let Some(prev) = self
+                .current
+                .iter()
+                .find(|r| r.matches(id, m.rcMonitor, window.hwnd, insets))
+            {
+                self.next.push(*prev);
+                continue;
+            }
             let tray = bars.iter().find(|b| b.display() == id).and_then(|b| {
                 let mut r = RECT::default();
-                // SAFETY: The hidden tray is only queried for its bounds.
+                // SAFETY: Read only the hidden Explorer taskbar's rectangle.
                 unsafe { GetWindowRect(b.hwnd, &mut r) }.ok().map(|_| r)
             });
-            let Some(target) = plan(m.rcMonitor, original, tray, request) else {
+            if plan(m.rcMonitor, m.rcWork, tray, insets).is_some() {
+                self.next.push(Request {
+                    id,
+                    monitor: m.rcMonitor,
+                    hwnd: window.hwnd,
+                    insets,
+                    tray,
+                });
+            }
+        }
+        if self.next == self.current {
+            for (id, bar) in &mut self.fixed {
+                if let Some(r) = self.current.iter().find(|r| r.id == *id) {
+                    bar.refresh(r.monitor);
+                }
+            }
+            return;
+        }
+
+        // Update fixed edges before reclaiming the hidden Explorer strip.
+        // A shell appbar change can recalculate work areas on every screen.
+        // Do not chase a rejected request on every supervisor heartbeat.
+        self.saved.retain(|s| !s.restore());
+        if !self.saved.is_empty() {
+            crate::diagnostics::failure("guardian.work_area_restore", 1);
+            return;
+        }
+        self.fixed.retain(|(id, _)| {
+            self.current
+                .iter()
+                .any(|old| old.id == *id && self.next.contains(old))
+        });
+        for r in &self.next {
+            if self.current.contains(r) {
+                continue;
+            }
+            let [left, top, right, _] = r.insets.0;
+            for (edge, size) in [(ABE_TOP, top), (ABE_LEFT, left), (ABE_RIGHT, right)] {
+                if size > 0 {
+                    if let Some(bar) = AppBar::attach(r.monitor, edge, size) {
+                        self.fixed.push((r.id, bar));
+                    } else {
+                        crate::diagnostics::failure("guardian.appbar_register", i64::from(edge));
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut self.current, &mut self.next);
+        for r in &self.current {
+            let Some(m) = info(r.id).filter(|m| m.rcMonitor == r.monitor) else {
                 continue;
             };
-            if target == original {
+            let Some(target) = plan(r.monitor, m.rcWork, r.tray, r.insets) else {
+                continue;
+            };
+            if target == m.rcWork {
                 continue;
             }
-            if let Some(s) = existing.as_mut()
-                && s.applied == target
-            {
-                s.active = true;
-                continue;
-            }
-            if !write(
-                window.hwnd,
-                ORIGINAL,
-                Insets::between(m.rcMonitor, original),
-            ) || !write(window.hwnd, APPLIED, Insets::between(m.rcMonitor, target))
+            if !write(r.hwnd, ORIGINAL, Insets::between(r.monitor, m.rcWork))
+                || !write(r.hwnd, APPLIED, Insets::between(r.monitor, target))
                 || !set(target)
             {
                 continue;
             }
-            let saved = Saved {
-                id,
-                monitor: m.rcMonitor,
-                original,
+            self.saved.push(Saved {
+                id: r.id,
+                monitor: r.monitor,
+                original: m.rcWork,
                 applied: target,
-                active: true,
-            };
-            if let Some(s) = existing {
-                *s = saved;
-            } else {
-                self.0.push(saved);
-            }
+            });
         }
-        self.0.retain(|s| s.active || !s.restore());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fixed_edges_follow_monitor_coordinates_and_reject_invalid_edges() {
+        for x in [-1920, 0, 2560] {
+            let monitor = RECT {
+                left: x,
+                top: -180,
+                right: x + 1920,
+                bottom: 900,
+            };
+            assert_eq!(
+                edge_rect(monitor, ABE_TOP, 36),
+                Some(RECT {
+                    bottom: -144,
+                    ..monitor
+                })
+            );
+            assert_eq!(
+                edge_rect(monitor, ABE_LEFT, 82),
+                Some(RECT {
+                    right: x + 82,
+                    ..monitor
+                })
+            );
+            assert_eq!(
+                edge_rect(monitor, ABE_RIGHT, 82),
+                Some(RECT {
+                    left: x + 1838,
+                    ..monitor
+                })
+            );
+            assert_eq!(edge_rect(monitor, 3, 48), None);
+            assert_eq!(edge_rect(monitor, ABE_TOP, 0), None);
+        }
+    }
+
+    #[test]
+    fn a_changed_work_area_is_not_a_new_layout_request() {
+        let monitor = RECT {
+            left: 2560,
+            top: 0,
+            right: 4480,
+            bottom: 1080,
+        };
+        let hwnd = HWND::default();
+        let insets = Insets([0, 32, 0, 0]);
+        let req = Request {
+            id: 2,
+            monitor,
+            hwnd,
+            insets,
+            tray: Some(RECT {
+                top: 1032,
+                ..monitor
+            }),
+        };
+        let mut work = RECT {
+            bottom: 1032,
+            ..monitor
+        };
+        for i in 0..50 {
+            let area = plan(monitor, work, req.tray, insets).unwrap();
+            assert_eq!(area, RECT { top: 32, ..monitor });
+            assert!(req.matches(2, monitor, hwnd, insets));
+            work = if i % 2 == 0 {
+                area
+            } else {
+                RECT {
+                    bottom: 1032,
+                    ..monitor
+                }
+            };
+        }
+        assert!(!req.matches(2, monitor, hwnd, Insets([82, 36, 0, 0])));
+        assert!(!req.matches(2, RECT { left: 0, ..monitor }, hwnd, insets));
+    }
+
     #[test]
     fn request_roundtrips_and_never_treats_no_property_as_a_request() {
         for a in [
@@ -317,7 +613,6 @@ mod tests {
                 monitor: m,
                 original,
                 applied,
-                active: true,
             };
             let mut now = MONITORINFO {
                 rcMonitor: m,

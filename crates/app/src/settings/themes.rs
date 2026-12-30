@@ -41,9 +41,9 @@ pub(super) fn design(name: &str) -> Option<&'static Design> {
         },
         Design {
             name: "Metro",
-            surface: 0xc2e3f7,
+            surface: 0xa4dcf3,
             accent: 0x2385ec,
-            dimensions: [68, 36, 58, 14, 12, 121, 78, 32, 32, 5],
+            dimensions: [70, 38, 61, 12, 12, 121, 63, 36, 26, 6],
         },
         Design {
             name: "Mac",

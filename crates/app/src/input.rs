@@ -3840,9 +3840,7 @@ mod tests {
         use glass_ui::view::{Application, Effect, View};
         let mut desktop = Desktop::new();
         desktop.cfg = crate::settings::Settings::default();
-        if desktop.cfg.enabled("floating") {
-            desktop.cfg.toggle("floating");
-        }
+        assert!(desktop.cfg.enabled("floating"));
         let draw = |d: &mut Desktop| {
             let mut view = View::new(2560., 1440., (-1., -1.), false);
             d.draw(&mut view);
@@ -3888,13 +3886,19 @@ mod tests {
                         .any(|h| h.action.starts_with("home") || h.action == "clockHome")
                 );
             }
+            assert!(matches!(panel.effect, Effect::Popup { .. }), "{action}");
+            assert!(panel.bounds.y + panel.bounds.height < pill.y, "{action}");
+            assert!(
+                opened
+                    .layers
+                    .iter()
+                    .any(|layer| layer.key == format!("bar:{owner}") && layer.bounds == pill)
+            );
             if action.starts_with("widget:") {
                 assert!(
                     (panel.bounds.x + panel.bounds.width / 2. - pill.x - pill.width / 2.).abs()
                         <= 1.
                 );
-            } else {
-                assert!(matches!(panel.effect, Effect::Attached { anchor } if anchor == pill));
             }
             desktop.open("");
             assert!(

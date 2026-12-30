@@ -350,11 +350,7 @@ const FORMS: [&[Field]; PAGES.len()] = [
             "Alignment",
             Choice(&["Left", "Centre", "Right"], 1),
         ),
-        (
-            "floating",
-            "Open panels with a gap from the bar",
-            Toggle(false),
-        ),
+        ("floating", "Open pill panels separately", Toggle(true)),
         ("hide", "Hide the taskbar", Choice(HIDE_MODES, 0)),
         (
             "reserve",

@@ -905,6 +905,23 @@ impl View {
         shadow: f32,
         own_theme: bool,
     ) {
+        self.glass_surface(r, radius, opacity, shadow, own_theme, true);
+    }
+
+    /// A single continuous material for bars whose edges are defined by tint and blur.
+    pub fn seamless_glass(&mut self, r: Rect, radius: f32, opacity: f32, shadow: f32) {
+        self.glass_surface(r, radius, opacity, shadow, false, false);
+    }
+
+    fn glass_surface(
+        &mut self,
+        r: Rect,
+        radius: f32,
+        opacity: f32,
+        shadow: f32,
+        own_theme: bool,
+        rimmed: bool,
+    ) {
         if let Some(layer) = self.layers.last_mut() {
             layer.radius = radius.max(0.).min(r.width.min(r.height) * 0.5);
         }
@@ -924,21 +941,23 @@ impl View {
         }
         self.rect(r, radius, self.base, backing.opacity);
         let light = self.light_surface();
-        let rim = match (own_theme, light) {
-            (true, true) => 145.,
-            (true, false) => 51.,
-            (false, true) => 166.,
-            (false, false) => 40.,
-        };
-        self.push(
-            r.inset(0.5),
-            Paint::Rim(
-                (radius - 0.5).max(0.),
-                self.effects.rim.filter(|_| !own_theme).unwrap_or(0xffffff),
-                rim / 255.,
-                1.,
-            ),
-        );
+        if rimmed {
+            let rim = match (own_theme, light) {
+                (true, true) => 145.,
+                (true, false) => 51.,
+                (false, true) => 166.,
+                (false, false) => 40.,
+            };
+            self.push(
+                r.inset(0.5),
+                Paint::Rim(
+                    (radius - 0.5).max(0.),
+                    self.effects.rim.filter(|_| !own_theme).unwrap_or(0xffffff),
+                    rim / 255.,
+                    1.,
+                ),
+            );
+        }
         if let Some(layer) = self.layers.last_mut() {
             if self.blur.is_some() && backing.opacity < 1. {
                 layer.backdrop = Some(Backdrop {

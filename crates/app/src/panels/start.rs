@@ -667,11 +667,21 @@ fn field(d: &Desktop, v: &mut View, r: Rect) {
         "Search apps and settings"
     };
     let light = v.light_surface();
-    v.rect(r, 16., 0xffffff, if light { 0.267 } else { 0.051 });
-    v.outline(r.inset(0.5), 15.5, v.ink, 0.15, 1.);
+    let metro = d.cfg.text("theme") == "Metro";
+    let radius = if metro { 9. } else { 16. };
+    let strength = match (metro, light) {
+        (true, true) => 0.58,
+        (true, false) => 0.135,
+        (false, true) => 0.267,
+        _ => 0.051,
+    };
+    v.rect(r, radius, 0xffffff, strength);
+    if !metro {
+        v.outline(r.inset(0.5), radius - 0.5, v.ink, 0.15, 1.);
+    }
     if d.focus.is_none() {
         v.clip(Some(r.at(0., r.height - 2., r.width, 2.)));
-        v.outline(r.inset(1.), 15., v.accent_text(), 1., 2.);
+        v.outline(r.inset(1.), radius - 1., v.accent_text(), 1., 2.);
         v.clip(None);
     }
     v.icon(
@@ -710,6 +720,12 @@ fn app_tile(d: &Desktop, v: &mut View, tile: Rect, clip: Rect, section: &str, in
     let side = 37. * r.height / tile.height;
     let top = (r.height - side - 23.) / 2.;
     let icon = r.at((r.width - side) / 2., top - 3. * lift, side, side);
+    if section == "Pinned" && d.cfg.text("theme") == "Metro" {
+        let pad = 4. * r.height / tile.height;
+        let plate = icon.inset(-pad);
+        v.rect(plate, 10., v.accent, 0.16 + 0.08 * hover);
+        v.gradient(plate, 10., 0xffffff, 0.16, 0.);
+    }
     let (name, action) = if section == "Pinned" {
         if over {
             folders::drop_hint(d, v, tile, index);

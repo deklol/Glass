@@ -153,12 +153,7 @@ pub(crate) fn placement(d: &Desktop, v: &View) -> (Rect, Effect, f32) {
     let split = crate::bar::themes::split(d.cfg.text("theme"));
     let side = owner.is_some_and(|id| crate::bar::themes::on_side(&d.cfg, id));
     let at_button = start_at_button(d);
-    let floating = split
-        || side
-        || at_button
-        || d.panel == "switch"
-        || d.cfg.enabled("floating")
-        || d.panel.starts_with("widget:");
+    let floating = split || side || at_button || d.panel == "switch" || d.cfg.enabled("floating");
     let start_button = if at_button {
         let action = if owner == Some("menubar") {
             "menuStart"
@@ -285,8 +280,10 @@ pub fn draw(d: &mut Desktop, v: &mut View) {
             } else {
                 0.77_f32
             };
-            v.glass(
+            crate::bar::themes::material(
+                v,
                 r,
+                d.cfg.text("theme"),
                 match d.cfg.text("theme") {
                     "Mac" => 23.,
                     "Linux" => 16.,
