@@ -1,4 +1,4 @@
-Glass Portable 0.1.49
+Glass Portable 0.1.50
 Windows 11 x64  /  Private test build
 
 Get started

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.49 · Windows 11 x64 · Rust · MIT licence" />
+  <img src="docs/images/details.svg" width="502" alt="Private build 0.1.50 · Windows 11 x64 · Rust · MIT licence" />
 </p>
 
 <p align="center">
@@ -196,17 +196,17 @@ Removal retains recovery copies and saved setup files. Unlink accounts before re
 
 ## File size and RAM
 
-The **0.1.49 Windows x64 installer** contains the compressed package, which includes the application. These sizes overlap.
+The **0.1.50 Windows x64 installer** contains the compressed package, which includes the application. These sizes overlap.
 
 | File | Size |
 | --- | ---: |
 | Download from Glass | **2.79 MiB** |
 | Standalone installer | 2.98 MiB |
-| Signed Windows package | 2.71 MiB |
+| Signed Windows package | 2.72 MiB |
 | Portable download | 2.49 MiB |
 | Main executable, uncompressed | 5.89 MiB |
 
-**How much RAM does the full desktop use?** We haven’t measured the complete 0.1.49 desktop yet. An isolated offscreen test of the 0.1.38 media pill reached **22.7 MiB** of sampled private working set and **66.7 MiB** of peak total working set. The total includes shareable pages. Neither figure predicts your desktop’s memory use.
+**How much RAM does the full desktop use?** We haven’t measured the complete 0.1.50 desktop yet. An isolated offscreen test of the 0.1.38 media pill reached **22.7 MiB** of sampled private working set and **66.7 MiB** of peak total working set. The total includes shareable pages. Neither figure predicts your desktop’s memory use.
 
 That test submitted 480 frames in four seconds at 125% scaling. Frame preparation took **0.493 ms at the 95th percentile**. Displayed frame rate, GPU usage and latency still need a live desktop test. [Test conditions and release checklist](docs/release-checklist.md)
 

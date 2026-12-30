@@ -113,6 +113,9 @@ const MAX_FACES: usize = 5;
 const OVERLAP: f32 = 5.;
 const FACE_GAP: f32 = 6.;
 const LABEL_WIDTH: f32 = 150.;
+const MAX_PROFILE_WIDTH: f32 = 105.;
+const STATE_SIZE: f32 = 12.;
+const AVATAR_GAP: f32 = 8.;
 pub const LABEL_SHRINK: f32 = LABEL_WIDTH - 136.;
 
 fn pile_width(count: usize, size: f32) -> f32 {
@@ -125,18 +128,28 @@ fn pile_width(count: usize, size: f32) -> f32 {
     }
 }
 
+fn title_size(height: f32) -> f32 {
+    if height < 30. { 12. } else { 12.5 }
+}
+
 pub fn pill_width(d: &Desktop, height: f32, inset: f32) -> f32 {
-    let voice = d.discord.snapshot();
+    measured_width(d.discord.snapshot(), d.cfg.compact_layout(), height, inset)
+}
+
+fn measured_width(voice: &Snapshot, compact: bool, height: f32, inset: f32) -> f32 {
     let size = diameter(height);
-    if d.cfg.compact_layout() && voice.in_voice && !voice.members.is_empty() {
+    if compact && voice.in_voice && !voice.members.is_empty() {
         return 2. * inset + 29. + pile_width(voice.members.len(), size);
     }
     let details = if voice.in_voice {
         LABEL_WIDTH + 8. + pile_width(voice.members.len(), size)
     } else {
-        105.
+        // Match the two rendered lines. Guard against fractional advances at display scale.
+        let name = text_width(channel(voice), title_size(height), true);
+        let status = text_width(state_label(voice), STATE_SIZE, false);
+        (name.max(status).ceil() + 1.).min(MAX_PROFILE_WIDTH)
     };
-    inset * 2. + size + 8. + details
+    inset * 2. + size + AVATAR_GAP + details
 }
 
 fn avatars<'a>(v: &mut View, r: Rect, members: &'a [Member]) -> Option<&'a Member> {
@@ -313,7 +326,7 @@ fn draw_pill(voice: &VoiceView<'_>, v: &mut View, r: Rect, inset: f32) -> f32 {
     let mid = r.height * 0.5;
     let top = mid - size * 0.5;
     identity(s, voice.app, v, r.at(inset, top, size, size));
-    let x = inset + size + 8.;
+    let x = inset + size + AVATAR_GAP;
     let available = r.width - x - inset;
     let h = mid.min(16.);
     let mut text = r.at(x, mid - h, available, h);
@@ -333,14 +346,20 @@ fn draw_pill(voice: &VoiceView<'_>, v: &mut View, r: Rect, inset: f32) -> f32 {
         description
     } else {
         let label = state_label(s);
-        v.text(text.at(0., h, text.width, h), label, 12., v.dim, false);
+        v.text(
+            text.at(0., h, text.width, h),
+            label,
+            STATE_SIZE,
+            v.dim,
+            false,
+        );
         if v.collect_access {
             label.into()
         } else {
             String::new()
         }
     };
-    v.media_title(text, channel(s), if h < 15. { 12. } else { 12.5 });
+    v.media_title(text, channel(s), title_size(r.height));
     if v.collect_access {
         v.labels.insert(
             "openDiscord".into(),
@@ -870,6 +889,44 @@ mod tests {
     }
 
     #[test]
+    fn idle_pill_fits_the_wider_line_and_reserves_no_voice_space() {
+        use glass_platform::discord::Presence;
+        let mut s = signed_in();
+        for (name, presence) in [
+            ("Kai", Some(Presence::Busy)),
+            ("Alexandra", Some(Presence::Away)),
+            ("A", None),
+            ("A long display name with spaces", Some(Presence::Online)),
+        ] {
+            std::sync::Arc::make_mut(s.profile.as_mut().unwrap())
+                .user
+                .name = name.into();
+            s.presence = presence;
+            for (height, inset) in [(28., 8.), (44., 20.), (60., 12.)] {
+                let width = measured_width(&s, false, height, inset);
+                let lane = width - 2. * inset - diameter(height) - 8.;
+                let text = text_width(name, if height < 30. { 12. } else { 12.5 }, true)
+                    .max(text_width(state_label(&s), 12., false));
+                assert!(
+                    (text.min(105.)..=text.ceil().min(105.) + 1.).contains(&lane),
+                    "{name} at {height}: {lane} for {text} of text"
+                );
+                assert_eq!(width, measured_width(&s, true, height, inset));
+            }
+        }
+        s.in_voice = true;
+        s.members = members(8);
+        assert_eq!(
+            measured_width(&s, false, 44., 12.),
+            24. + 24. + 8. + LABEL_WIDTH + 8. + pile_width(8, 24.)
+        );
+        assert_eq!(
+            measured_width(&s, true, 44., 12.),
+            24. + 29. + pile_width(8, 24.)
+        );
+    }
+
+    #[test]
     fn profile_is_only_used_outside_voice_and_unavailable_presence_is_neutral() {
         use glass_platform::discord::Presence;
         let mut state = signed_in();
@@ -888,7 +945,8 @@ mod tests {
             };
             let mut v = View::new(384., 450., (-1., -1.), false);
             v.collect_access = true;
-            draw_pill(&voice, &mut v, Rect::new(0., 0., 170., 44.), 12.);
+            let width = measured_width(&state, false, 44., 12.);
+            draw_pill(&voice, &mut v, Rect::new(0., 0., width, 44.), 12.);
             assert_eq!(
                 v.labels["openDiscord"],
                 format!("Discord · River · {label}")
@@ -953,6 +1011,7 @@ mod tests {
                 profile.accent = Some(0x198fae);
             }
             if i == 2 {
+                profile.user.name = "Kai".into();
                 profile.tag = None;
                 profile.public_flags = 0;
                 profile.user.avatar = Some(std::sync::Arc::from(
@@ -973,7 +1032,8 @@ mod tests {
             let panel = Rect::new(x + 8., 8., 384., height);
             crate::bar::themes::material(&mut v, panel, theme, 22., 1., 0.);
             draw_panel(&voice, &mut v, panel, 0., 0.);
-            let pill = Rect::new(x + 119., 376., 162., 44.);
+            let width = measured_width(&state, false, 44., 12.);
+            let pill = Rect::new(x + (400. - width) * 0.5, 376., width, 44.);
             crate::bar::themes::material(&mut v, pill, theme, 22., 1., 0.);
             draw_pill(&voice, &mut v, pill, 12.);
             items.extend(v.layers.pop().unwrap().items);

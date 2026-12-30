@@ -1,4 +1,14 @@
-# Glass 0.1.49 release checklist
+# Glass 0.1.50 release checklist
+
+**Private test build.** Fit the horizontal Discord pill to the wider of the two lines outside voice.
+
+- [x] Reproduce the short name and Busy status case. Before the fix the text used 24.57 of 105 logical pixels. Verify both compact and regular layouts at three bar heights with a short, medium and long name, a missing status and an eight-person voice call.
+- [x] Inspect Dark, Light and Metro offscreen profiles using the production width calculation. Verify equal configured insets, a bounded long title and preserved avatar stacks.
+- [x] Formatting, strict Clippy, 889 standard tests, 54 additional app tests and six offscreen Windows Composition tests passed.
+- [x] Verify the signed update (2,924,029 bytes), portable archive (2,612,771 bytes), installer (3,128,600 bytes) and simulated recovery.
+- [ ] Verify status changes, transitions into and out of voice and title scrolling on a connected live account.
+
+## Previous release 0.1.49
 
 **Private test build.** Native notification bell, Discord profile outside calls, update notices and an uninstall entry under About.
 
